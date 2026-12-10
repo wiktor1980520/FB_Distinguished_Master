@@ -21,6 +21,11 @@ client/config.json
 *.db
 *.log
 
+# 本地归档（不入库）
+release/
+docs/
+client/packaging/
+
 # 工具与编辑器
 .trae/
 .vscode/
