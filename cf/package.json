@@ -1,0 +1,25 @@
+{
+  "name": "wangpai-mvp-cf",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "check": "wrangler check",
+    "typecheck": "tsc --noEmit",
+    "db:create": "wrangler d1 create wangpai_mvp",
+    "db:migrate:local": "wrangler d1 migrations apply wangpai_mvp --local",
+    "db:migrate": "wrangler d1 migrations apply wangpai_mvp --remote",
+    "r2:create": "wrangler r2 bucket create wangpai-assets",
+    "assets:upload": "node scripts/upload-assets.mjs"
+  },
+  "dependencies": {
+    "hono": "^4.0.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.0.0",
+    "typescript": "^5.0.0",
+    "wrangler": "^4.0.0"
+  }
+}

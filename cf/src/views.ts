@@ -1,0 +1,2387 @@
+/** 服务端渲染页面（视觉与原 Python MVP 保持一致） */
+import {
+  APP_URL,
+  PROMO_URL,
+  Account,
+  PublishPolicy,
+  Episode,
+  Plan,
+  Post,
+  accountDailyLimitOn,
+  assetFolder,
+  computeStats,
+  DEFAULT_PLAN_SLOTS,
+  DEFAULT_PLAN_STAGES,
+  PUBLISH_TIMEZONES,
+  beijingToMarketText,
+  dateStrOffset,
+  detectLanguage,
+  fmtOrDash,
+  getPublishPolicy,
+  nowTs,
+  planDayNo,
+  stageDaily,
+  todayStr,
+} from "./data";
+
+import type { User } from "./auth";
+
+export interface Env {
+  DB: D1Database;
+  ASSETS: R2Bucket;
+  UPLOAD_TOKEN?: string;
+  SESSION_SECRET?: string;
+  ADMIN_EMAIL?: string;
+  ADMIN_PASSWORD?: string;
+  INVITE_CODE?: string;
+  META_PAGE_ID?: string;
+  META_PAGE_ACCESS_TOKEN?: string;
+  META_APP_ID?: string;
+  META_APP_SECRET?: string;
+  IG_BUSINESS_ACCOUNT_ID?: string;
+  YD_ACCOUNT?: string;
+  AI?: Ai;
+}
+
+const NAV: Array<[string, string]> = [
+  ["/", "看板"],
+  ["/accounts", "主页账号"],
+  ["/account-plans", "运营计划"],
+  ["/episodes", "剧集素材"],
+  ["/queue", "发布队列"],
+  ["/package", "今日发布包"],
+  ["/logs", "运行日志"],
+  ["/manual", "操作手册"],
+];
+
+const IMG_EXT = [".jpg", ".jpeg", ".png", ".webp"];
+const VIDEO_EXT = [".mp4", ".mov", ".webm", ".m4v"];
+
+const CSS = `
+:root{--bg:#0a0e13;--panel:#111821;--panel2:#0d141c;--line:#1e2a36;--txt:#e8eef6;--muted:#8b9bb0;--gold:#e9b95c;--green:#43d9a3;--red:#ff7a7a;--blue:#6aa8ff}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(1100px 550px at 15% -10%,#16202b 0%,#0a0e13 55%) fixed;color:var(--txt);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC",sans-serif;font-size:14px;line-height:1.55}
+a{color:inherit;text-decoration:none}
+header{position:sticky;top:0;z-index:10;display:flex;align-items:center;gap:24px;padding:12px 28px;background:rgba(10,14,19,.88);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;letter-spacing:.3px;white-space:nowrap}
+.acct{margin-left:auto;display:flex;align-items:center;gap:8px;white-space:nowrap}
+.logo{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,#e9b95c,#b97a2b);color:#1a1206;display:grid;place-items:center;font-size:16px;font-weight:800}
+nav{display:flex;gap:6px;flex-wrap:wrap}
+.navlink{padding:6px 12px;border-radius:999px;color:var(--muted);font-size:13px}
+.navlink:hover{color:var(--txt);background:#18222e}
+.navlink.active{color:#1a1206;background:var(--gold);font-weight:600}
+main{max-width:1180px;margin:0 auto;padding:24px 24px 60px}
+h1{font-size:22px;margin:0 0 4px}
+h2{font-size:14px;margin:0 0 12px;letter-spacing:.3px}
+.sub{color:var(--muted);font-size:13px;margin-bottom:18px}
+.banner{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;background:linear-gradient(90deg,#2a1f0d,#141b23);border:1px solid #4a3a1c;border-radius:12px;padding:13px 18px;margin-bottom:18px}
+.banner strong{color:var(--gold)}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:0 0 18px}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
+.kpi .label{color:var(--muted);font-size:12px}
+.kpi .val{font-size:26px;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums}
+.kpi .hint{color:var(--muted);font-size:11px;margin-top:2px}
+.kpi.gold .val{color:var(--gold)}
+.kpi.green .val{color:var(--green)}
+.grid2{display:grid;grid-template-columns:1.55fr 1fr;gap:16px;align-items:start}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:16px}
+.card.nopad{padding:6px 12px 8px}
+table{width:100%;border-collapse:collapse}
+th{text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--muted);padding:8px 10px;border-bottom:1px solid var(--line);font-weight:600;white-space:nowrap}
+td{padding:10px;border-bottom:1px solid #16202b;vertical-align:top}
+tr:last-child td{border-bottom:none}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;border:1px solid transparent;white-space:nowrap}
+.badge.facebook{background:#1877f21f;color:#8ab4ff;border-color:#1877f240}
+.badge.facebook_profile{background:#1877f21f;color:#8ab4ff;border-color:#1877f240}
+.badge.facebook_page{background:#43d9a31f;color:var(--green);border-color:#43d9a340}
+.badge.instagram{background:#d6297620;color:#ff9ac4;border-color:#d6297640}
+.badge.published{background:#43d9a31f;color:var(--green);border-color:#43d9a340}
+.badge.draft{background:#e9b95c1a;color:var(--gold);border-color:#e9b95c40}
+.badge.planned{background:#6aa8ff1a;color:var(--blue);border-color:#6aa8ff33}
+.badge.failed{background:#ff7a7a1a;color:var(--red);border-color:#ff7a7a40}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:#64748b}
+.dot.on{background:#22c55e}.dot.warn{background:#f59e0b}.dot.off{background:#ef4444}
+.muted{color:var(--muted)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;word-break:break-all}
+.btn{display:inline-block;padding:7px 13px;border-radius:8px;border:1px solid var(--line);background:#18222e;color:var(--txt);cursor:pointer;font-size:13px;font-family:inherit}
+.btn:hover{background:#1f2b39}
+.btn.primary{background:var(--gold);color:#1a1206;border-color:var(--gold);font-weight:600}
+.btn.primary:hover{filter:brightness(1.06)}
+.btn.sm{padding:4px 10px;font-size:12px}
+.btn.danger{background:#3a1a1e;color:var(--red);border-color:#5a2530}
+.btn.danger:hover{background:#4a2026}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.dramagrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(208px,1fr));gap:16px;margin-bottom:20px}
+.dramacard{position:relative;display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden;transition:transform .16s,border-color .16s,box-shadow .16s;color:inherit}
+.dramacard:hover{transform:translateY(-2px);border-color:#4a3a1c;box-shadow:0 12px 28px #0007}
+.poster{position:relative;aspect-ratio:3/4;background:#0e151d;overflow:hidden}
+.poster img{position:relative;z-index:1;width:100%;height:100%;object-fit:cover;display:block}
+.poster .ph{position:absolute;inset:0;display:grid;place-items:center;font-size:30px;font-weight:800;color:#3b4a5c;background:radial-gradient(circle at 30% 20%,#243140,#0d141b 72%)}
+.poster .share{position:absolute;z-index:2;top:8px;left:8px;background:#0b1016cc;border:1px solid #e9b95c55;color:var(--gold);font-size:11px;font-weight:700;padding:2px 7px;border-radius:999px}
+.poster .up{position:absolute;z-index:2;top:8px;right:8px;max-width:96px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:#0b1016cc;border:1px solid var(--line);color:var(--muted);font-size:10px;padding:2px 7px;border-radius:999px}
+.dramacard .body{padding:10px 12px 12px}
+.dramacard .name{font-weight:600;font-size:13px;line-height:1.35;height:2.7em;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.dramacard .sub{color:var(--muted);font-size:11px;margin:4px 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dramacard .foot{display:flex;gap:10px;align-items:center;margin-top:9px;font-size:11px;color:var(--muted)}
+.dramacard .foot b{color:var(--txt);font-weight:600}
+.detailhead{display:grid;grid-template-columns:196px 1fr;gap:22px;align-items:start;margin:6px 0 18px}
+.detailhead .poster{border-radius:12px;border:1px solid var(--line)}
+.detailhead h1{margin:0 0 6px;font-size:21px}
+.detailhead .pills{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 0}
+.pill{font-size:11px;color:var(--muted);border:1px solid var(--line);background:var(--panel2);padding:3px 9px;border-radius:999px}
+.searchbar{display:flex;gap:10px;align-items:center;margin-bottom:14px;flex-wrap:wrap}
+.searchbar input{max-width:300px}
+@media (max-width:720px){.detailhead{grid-template-columns:1fr}.detailhead .poster{max-width:220px}}
+input,select,textarea{background:var(--panel2);border:1px solid var(--line);border-radius:8px;color:var(--txt);padding:8px 10px;font-size:13px;width:100%;font-family:inherit}
+textarea{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.55;resize:vertical}
+label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
+.formrow{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;align-items:end;margin-bottom:6px}
+.formrow.wide{grid-template-columns:1.2fr 1fr 1fr .8fr}
+.post{display:grid;grid-template-columns:1fr 250px;gap:18px;border-bottom:1px solid #16202b;padding:16px 0}
+.post:last-child{border-bottom:none}
+.post .meta{font-size:12px;color:var(--muted);margin-bottom:6px}
+.post .side{font-size:12px;color:var(--muted)}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.envlist{list-style:none;padding:0;margin:0}
+.envlist li{display:flex;justify-content:space-between;gap:10px;padding:7px 0;border-bottom:1px solid #16202b;font-size:12px}
+.envlist li:last-child{border-bottom:none}
+.ok{color:var(--green)}
+.miss{color:#ff9a9a}
+.hr{height:1px;background:var(--line);margin:14px 0}
+.tag{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:6px;padding:1px 7px}
+.tiles{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.tile{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px}
+.tile .k{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px}
+.tile .v{margin-top:4px;font-size:13px;word-break:break-all}
+.thumb{height:52px;border-radius:6px;border:1px solid var(--line);display:block}
+.mt0{margin-top:0}.mb0{margin-bottom:0}
+.livebar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:-4px 0 14px}
+.livebar .tag{font-variant-numeric:tabular-nums}
+html:fullscreen header{display:none}
+html:fullscreen main{max-width:none;padding:18px 22px 48px}
+html:fullscreen body{background:var(--bg)}
+@media(max-width:920px){.kpis{grid-template-columns:1fr 1fr}.grid2{grid-template-columns:1fr}.post{grid-template-columns:1fr}.formrow,.formrow.wide{grid-template-columns:1fr 1fr}.tiles{grid-template-columns:1fr}}
+.ms{position:relative;display:inline-block;min-width:220px;vertical-align:bottom}
+.ms>summary{list-style:none;cursor:pointer;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;color:var(--txt);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ms>summary::-webkit-details-marker{display:none}
+.ms[open]>summary{border-color:var(--gold)}
+.ms .ms-panel{position:absolute;z-index:30;top:calc(100% + 6px);left:0;min-width:100%;max-height:240px;overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px;box-shadow:0 10px 30px rgba(0,0,0,.45)}
+.ms label{display:flex;align-items:center;gap:8px;padding:4px 2px;font-size:13px;white-space:nowrap}
+`;
+
+const JS = `
+document.addEventListener('click', function (e) {
+  var b = e.target.closest('[data-copy]');
+  if (!b) return;
+  var el = document.getElementById(b.getAttribute('data-copy'));
+  if (!el) return;
+  var text = ('value' in el && el.value !== undefined && el.value !== '') ? el.value : el.textContent;
+  var done = function () {
+    var old = b.getAttribute('data-label') || b.textContent;
+    b.textContent = '已复制';
+    setTimeout(function () { b.textContent = old; }, 1200);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done, function () { el.select && el.select(); });
+  } else if (el.select) { el.select(); document.execCommand('copy'); done(); }
+});
+
+(function () {
+  var KEY = 'wp_dash_autorefresh';
+  var ZKEY = 'wp_dash_zoom';
+  var LEVELS = [1, 1.25, 1.5, 1.75, 2, 2.5, 3];
+  var zoom = parseFloat(localStorage.getItem(ZKEY) || '2');
+  if (LEVELS.indexOf(zoom) < 0) zoom = 2;
+  var on = localStorage.getItem(KEY) !== '0';
+  var total = 180;
+  var left = 180;
+  function bar() { return document.querySelector('[data-autorefresh]'); }
+  function applyZoom() {
+    var m = document.querySelector('main');
+    if (m) { m.style.zoom = zoom; m.style.maxWidth = zoom > 1 ? 'none' : ''; }
+    var b = bar();
+    var lb = b && b.querySelector('[data-zoom-label]');
+    if (lb) lb.textContent = Math.round(zoom * 100) + '%';
+  }
+  function paint() {
+    var b = bar();
+    if (!b) return;
+    var label = b.querySelector('[data-af-label]');
+    var toggle = b.querySelector('[data-af-toggle]');
+    if (label) label.textContent = on ? (left + ' 秒后自动刷新') : '自动刷新已暂停';
+    if (toggle) toggle.textContent = on ? '暂停刷新' : '开启刷新';
+  }
+  function bind() {
+    var b = bar();
+    if (!b) return;
+    total = parseInt(b.getAttribute('data-autorefresh'), 10) || 180;
+    var toggle = b.querySelector('[data-af-toggle]');
+    var fsBtn = b.querySelector('[data-fs]');
+    if (toggle) toggle.onclick = function () {
+      on = !on;
+      localStorage.setItem(KEY, on ? '1' : '0');
+      left = total;
+      paint();
+    };
+    if (fsBtn) fsBtn.onclick = function () {
+      if (document.fullscreenElement) { document.exitFullscreen(); }
+      else if (document.documentElement.requestFullscreen) { document.documentElement.requestFullscreen(); }
+    };
+    var zoomOut = b.querySelector('[data-zoom-out]');
+    var zoomIn = b.querySelector('[data-zoom-in]');
+    function step(d) {
+      var i = LEVELS.indexOf(zoom);
+      if (i < 0) i = LEVELS.indexOf(2);
+      i = Math.min(LEVELS.length - 1, Math.max(0, i + d));
+      zoom = LEVELS[i];
+      localStorage.setItem(ZKEY, String(zoom));
+      applyZoom();
+    }
+    if (zoomOut) zoomOut.onclick = function () { step(-1); };
+    if (zoomIn) zoomIn.onclick = function () { step(1); };
+    applyZoom();
+    paint();
+  }
+  // 局部刷新，避免整页 reload 导致全屏退出
+  function refresh() {
+    fetch(location.href, { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.text() : ''; })
+      .then(function (html) {
+        if (!html) return;
+        var doc = new DOMParser().parseFromString(html, 'text/html');
+        var next = doc.querySelector('main');
+        var cur = document.querySelector('main');
+        if (next && cur) { cur.innerHTML = next.innerHTML; bind(); }
+      })
+      .catch(function () { location.reload(); });
+  }
+  setInterval(function () {
+    if (!on || document.hidden) return;
+    left -= 1;
+    if (left > 0) { paint(); return; }
+    left = total;
+    refresh();
+  }, 1000);
+  bind();
+})();
+`;
+
+export function e(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+export function platformBadge(platform: string): string {
+  const labels: Record<string, string> = {
+    facebook: "Facebook",
+    facebook_profile: "Facebook 个人",
+    facebook_page: "FB 主页（已建）",
+    instagram: "Instagram",
+  };
+  return `<span class="badge ${e(platform)}">${e(labels[platform] ?? platform)}</span>`;
+}
+
+export function statusBadge(status: string): string {
+  const labels: Record<string, string> = {
+    planned: "待生成",
+    generated: "已生成",
+    draft: "待发布",
+    published: "已发布",
+    failed: "发布失败",
+  };
+  return `<span class="badge ${e(status)}">${e(labels[status] ?? status)}</span>`;
+}
+
+export function humanSize(n: number): string {
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1)} GB`;
+  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${n} B`;
+}
+
+export function page(title: string, active: string, body: string, user?: User | null): string {
+  const nav = NAV.map(
+    ([href, label]) =>
+      `<a class="navlink${href === active ? " active" : ""}" href="${href}">${label}</a>`,
+  ).join("");
+  const account = user
+    ? `<div class="acct"><span class="tag">${e(user.name || user.email)}</span>` +
+      `<a class="navlink" href="/download">客户端下载</a>` +
+      `<a class="navlink" href="/settings">设置</a>` +
+      (user.role === "admin" ? '<a class="navlink" href="/admin/users">用户</a>' : "") +
+      '<form method="post" action="/logout" style="display:inline">' +
+      '<button class="btn sm" type="submit">退出</button></form></div>'
+    : "";
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${e(title)} · 海外短剧分发</title>
+<style>${CSS}</style>
+</head>
+<body>
+<header>
+  <a class="brand" href="/"><span class="logo">發</span><span>海外短剧分发</span></a>
+  <nav>${nav}</nav>
+  ${account}
+</header>
+<main>
+${body}
+</main>
+<script>${JS}</script>
+</body>
+</html>`;
+}
+
+function banner(): string {
+  return (
+    '<div class="banner">' +
+    '<div><strong>发布通道</strong> <span class="muted">AI 规划 → 客户端领取任务 → 自动发布；Facebook 主页也可走 Graph API。</span></div>' +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+    '<form method="post" action="/plans/ai-generate">' +
+    `<input type="hidden" name="date" value="${todayStr()}">` +
+    '<input type="hidden" name="per_account" value="1">' +
+    '<button class="btn primary" type="submit">AI 规划今日发布</button></form>' +
+    '<form method="post" action="/package/generate">' +
+    '<button class="btn" type="submit">补充今日文案</button></form>' +
+    "</div>" +
+    "</div>"
+  );
+}
+
+function envStatus(env: Env): Array<[string, boolean]> {
+  const items: Array<[string, string]> = [
+    ["META_PAGE_ID", "Facebook 主页 ID"],
+    ["META_PAGE_ACCESS_TOKEN", "Facebook 主页令牌"],
+    ["META_APP_ID", "Meta 应用 ID"],
+    ["META_APP_SECRET", "Meta 应用密钥"],
+    ["IG_BUSINESS_ACCOUNT_ID", "Instagram 商业账户 ID"],
+    ["YD_ACCOUNT", "王牌智媒账号"],
+  ];
+  const raw = env as unknown as Record<string, unknown>;
+  return items.map(([key]) => [key, Boolean(raw[key])]);
+}
+
+// ---------------------------------------------------------------- 看板
+export async function viewDashboard(env: Env, user: User): Promise<string> {
+  const db = env.DB;
+  const userId = user.id;
+  const s = await computeStats(db, userId);
+  const d = todayStr();
+  const recent = await db
+    .prepare(
+      "SELECT k.ts, k.ua, k.country, k.city, k.colo, l.code, a.platform, a.name AS account_name FROM clicks k" +
+        " JOIN links l ON k.link_id=l.id LEFT JOIN accounts a ON l.account_id=a.id" +
+        " WHERE k.user_id=? ORDER BY k.id DESC LIMIT 8",
+    )
+    .bind(userId)
+    .all<{
+      ts: string;
+      ua: string | null;
+      country: string | null;
+      city: string | null;
+      colo: string | null;
+      code: string;
+      platform: string | null;
+      account_name: string | null;
+    }>();
+  const plans = await db
+    .prepare(
+      "SELECT p.*, a.name AS account_name FROM plans p JOIN accounts a ON p.account_id=a.id" +
+        " WHERE p.user_id=? AND p.scheduled_at LIKE ? ORDER BY p.scheduled_at",
+    )
+    .bind(userId, d + "%")
+    .all<Plan & { account_name: string }>();
+  const posts = await db
+    .prepare("SELECT plan_id, status FROM posts WHERE user_id=?")
+    .bind(userId)
+    .all<{ plan_id: number; status: string }>();
+  const links = await db
+    .prepare(
+      "SELECT l.*, a.name AS account_name, (SELECT COUNT(*) FROM clicks k WHERE k.link_id=l.id) AS clicks" +
+        " FROM links l LEFT JOIN accounts a ON l.account_id=a.id WHERE l.user_id=? ORDER BY l.kind, l.id",
+    )
+    .bind(userId)
+    .all<{ code: string; kind: string; account_name: string | null; clicks: number }>();
+  const machines = await db
+    .prepare(
+      "SELECT cs.machine, cs.version, cs.speed, cs.last_error, cs.last_publish_at," +
+        " cs.updated_at, cs.pages, cs.role, cs.last_ip," +
+        " (SELECT COUNT(*) FROM accounts a WHERE a.user_id=cs.user_id AND a.machine=cs.machine" +
+        "   AND a.status='active') AS accounts," +
+        " (SELECT COUNT(*) FROM posts p JOIN accounts a ON p.account_id=a.id" +
+        "   WHERE p.user_id=cs.user_id AND a.machine=cs.machine" +
+        "   AND p.status IN ('draft','failed')) AS pending," +
+        " (SELECT COUNT(*) FROM posts p JOIN accounts a ON p.account_id=a.id" +
+        "   WHERE p.user_id=cs.user_id AND a.machine=cs.machine AND p.status='published'" +
+        "   AND substr(p.published_at,1,10)=?) AS published_today," +
+        " (SELECT COUNT(*) FROM posts p JOIN accounts a ON p.account_id=a.id" +
+        "   WHERE p.user_id=cs.user_id AND a.machine=cs.machine AND p.status='failed') AS failed" +
+        " FROM client_status cs WHERE cs.user_id=? ORDER BY cs.updated_at DESC LIMIT 100",
+    )
+    .bind(d, userId)
+    .all<{
+      machine: string;
+      version: string;
+      accounts: number;
+      pending: number;
+      published_today: number;
+      failed: number;
+      speed: string;
+      last_error: string;
+      last_publish_at: string;
+      updated_at: string;
+      pages: string;
+      role: string;
+      last_ip: string;
+    }>();
+  const machineAgeMin = (iso: string): number => {
+    const t = new Date(iso).getTime();
+    return Number.isFinite(t) ? (Date.now() - t) / 60000 : 99999;
+  };
+  const onlineMachines = machines.results.filter((r) => machineAgeMin(r.updated_at) <= 10).length;
+
+  const policy = await getPublishPolicy(db, userId);
+  const accountPlanRows = await db
+    .prepare(
+      "SELECT COALESCE(NULLIF(t.stages,''),ap.stages) AS stages, ap.start_date, a.machine," +
+        " a.created_at AS account_created_at FROM account_plans ap" +
+        " JOIN accounts a ON a.id=ap.account_id" +
+        " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
+        " WHERE ap.user_id=? AND ap.status='active' AND a.status='active'",
+    )
+    .bind(userId)
+    .all<{ stages: string; start_date: string; machine: string; account_created_at: string }>();
+  const planTargets = new Map<string, number>();
+  for (const p of accountPlanRows.results) {
+    const target = Math.min(
+      stageDaily(p.stages, planDayNo(p.start_date, d)),
+      accountDailyLimitOn(policy, p.account_created_at, d),
+    );
+    planTargets.set(p.machine, (planTargets.get(p.machine) ?? 0) + Math.max(0, target));
+  }
+
+  const postStatus = new Map(posts.results.map((r) => [r.plan_id, r.status]));
+
+  const rows =
+    recent.results
+      .map(
+        (r) =>
+          `<tr><td>${platformBadge(r.platform ?? "")}</td><td>${e(r.account_name ?? "-")}</td>` +
+          `<td class="mono">${e(fmtOrDash(r.ts))}</td>` +
+          `<td class="mono">${e([r.country, r.city, r.colo].filter(Boolean).join(" · ") || "-")}</td>` +
+          `<td class="muted" style="max-width:220px">${e((r.ua ?? "").slice(0, 60))}</td></tr>`,
+      )
+      .join("") || '<tr><td colspan="5" class="muted">还没有点击。可点下方「模拟一次点击」查看数据链路。</td></tr>';
+
+  const planRows =
+    plans.results
+      .map(
+        (p) =>
+          `<tr><td class="mono">${e(p.scheduled_at.slice(11, 16))}</td><td>${platformBadge(p.platform)}</td>` +
+          `<td>${e(p.account_name)}</td><td>${statusBadge(postStatus.get(p.id) ?? "planned")}</td></tr>`,
+      )
+      .join("") || '<tr><td colspan="4" class="muted">今日没有计划。</td></tr>';
+
+  const linkRows = links.results
+    .map(
+      (l) =>
+        `<tr><td class="mono">${e(l.code)}</td><td>${e(l.kind === "episode" ? "推广" : "APP")}</td>` +
+        `<td>${e(l.account_name ?? "-")}</td><td class="mono muted">/l/${e(l.code)}</td>` +
+        `<td>${l.clicks}</td>` +
+        `<td><a class="btn sm" href="/l/${e(l.code)}" target="_blank" rel="noopener">打开</a></td></tr>`,
+    )
+    .join("");
+
+  const accRows =
+    s.by_account
+      .map(
+        (r) =>
+          `<tr><td>${platformBadge(r.platform)}</td><td>${e(r.name)}</td>` +
+          `<td>${r.published}</td><td>${r.clicks}</td></tr>`,
+      )
+      .join("") || '<tr><td colspan="4" class="muted">还没有主页。</td></tr>';
+
+  const epRows =
+    s.by_episode
+      .map(
+        (r) =>
+          `<tr><td>${e(r.title)}</td>` +
+          `<td>${r.published}</td><td>${r.clicks}</td></tr>`,
+      )
+      .join("") || '<tr><td colspan="3" class="muted">还没有登记剧集。</td></tr>';
+
+  const machineRows =
+    machines.results
+      .map((r) => {
+        const age = machineAgeMin(r.updated_at);
+        const state = age <= 10 ? ["on", "在线"] : age <= 30 ? ["warn", "延迟"] : ["off", "离线"];
+        const err = r.last_error || "-";
+        return (
+          `<tr><td>${e(r.machine)}<div class="muted mono">${e(r.role || "publish")}</div></td>` +
+          `<td><span class="dot ${state[0]}"></span>${state[1]}</td>` +
+          `<td class="mono">${e(r.version || "-")}</td>` +
+          `<td class="mono">${e(r.last_ip || "-")}</td>` +
+          `<td>${r.accounts}</td><td>${r.pending}</td><td>${r.published_today}</td>` +
+          `<td>${r.published_today}/${planTargets.get(r.machine) ?? 0}</td><td>${r.failed}</td>` +
+          `<td class="muted" style="max-width:220px" title="${e(r.speed)}">${e(r.speed || "-")}</td>` +
+          `<td class="muted" style="max-width:260px" title="${e(err)}">${e(err.slice(0, 50))}</td>` +
+          `<td class="mono">${e(fmtOrDash(r.updated_at))}</td></tr>`
+        );
+      })
+      .join("") ||
+    '<tr><td colspan="12" class="muted">还没有客户端上报，启动客户端后约 10 秒出现。</td></tr>';
+
+  const clientPageRows =
+    machines.results
+      .flatMap((m) => {
+        let list: Array<{ name?: string; url?: string; platform?: string; status?: string }> = [];
+        try {
+          const parsed = JSON.parse(m.pages || "[]");
+          if (Array.isArray(parsed)) list = parsed;
+        } catch {
+          list = [];
+        }
+        const platformText = (p: string) =>
+          p === "facebook_profile" ? "FB 个人主页" : p === "facebook_page" ? "FB 主页" : p || "-";
+        return list.map(
+          (p) =>
+            `<tr><td>${e(m.machine)}</td><td>${e(p.name || "-")}</td>` +
+            `<td class="mono" style="max-width:260px">${e(p.url || "-")}</td>` +
+            `<td>${e(platformText(p.platform || ""))}</td>` +
+            `<td>${e(p.status || "-")}</td>` +
+            `<td class="mono">${e(fmtOrDash(m.updated_at))}</td></tr>`,
+        );
+      })
+      .join("") || '<tr><td colspan="6" class="muted">还没有客户端上报主页信息。</td></tr>';
+
+  const envRows = envStatus(env)
+    .map(
+      ([key, ok]) =>
+        `<li><span class="mono">${e(key)}</span>` +
+        `<span class="${ok ? "ok" : "miss"}">${ok ? "已配置" : "未配置"}</span></li>`,
+    )
+    .join("");
+
+  const todayPlanIds = new Set(plans.results.map((p) => p.id));
+  const planPosts = posts.results.filter((p) => todayPlanIds.has(p.plan_id));
+  const postStatusCount = (status: string) => planPosts.filter((p) => p.status === status).length;
+  const planStat = {
+    total: plans.results.length,
+    waiting: plans.results.filter((p) => p.status === "planned").length,
+    generated: plans.results.filter((p) => p.status === "generated").length,
+    published: plans.results.filter((p) => p.status === "published").length,
+    draft: postStatusCount("draft"),
+    failed: postStatusCount("failed"),
+  };
+
+  const body = `
+<h1>运营看板</h1>
+<div class="sub">多剧分发 · 短链按「主页 × 剧」归因 · 主页与个人主页均可参与规划</div>
+<div class="livebar" data-autorefresh="180">
+  <span class="tag" data-af-label>180 秒后自动刷新</span>
+  <button class="btn sm" type="button" data-af-toggle>暂停刷新</button>
+  <button class="btn sm" type="button" data-fs>全屏查看</button>
+  <span style="display:inline-flex;gap:6px;align-items:center;margin-left:auto">
+    <button class="btn sm" type="button" data-zoom-out>A−</button>
+    <span class="tag" data-zoom-label>200%</span>
+    <button class="btn sm" type="button" data-zoom-in>A+</button>
+  </span>
+</div>
+<div class="kpis">
+  <div class="kpi"><div class="label">今日点击</div><div class="val">${s.today_clicks}</div>
+    <div class="hint">短链真实入库</div></div>
+  <div class="kpi"><div class="label">累计点击</div><div class="val">${s.total_clicks}</div>
+    <div class="hint">全部主页合计</div></div>
+  <div class="kpi"><div class="label">已发布内容</div><div class="val">${s.published_total}</div>
+    <div class="hint">今日 ${s.published_today} 条</div></div>
+  <div class="kpi gold"><div class="label">在线客户端</div><div class="val">${onlineMachines}</div>
+    <div class="hint">共 ${machines.results.length} 台 · 10 分钟内有上报</div></div>
+</div>
+<div class="card">
+  <h2>发布计划概览</h2>
+  <div class="tiles" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr))">
+    <div class="tile"><div class="k">今日计划</div><div class="v">${planStat.total}</div></div>
+    <div class="tile"><div class="k">待生成文案</div><div class="v">${planStat.waiting}</div></div>
+    <div class="tile"><div class="k">已生成</div><div class="v">${planStat.generated}</div></div>
+    <div class="tile"><div class="k">待发布</div><div class="v">${planStat.draft}</div></div>
+    <div class="tile"><div class="k">已发布</div><div class="v">${planStat.published}</div></div>
+    <div class="tile"><div class="k">失败</div><div class="v">${planStat.failed}</div></div>
+  </div>
+  <div class="actions"><a class="btn sm" href="/queue">去发布队列</a></div>
+</div>
+<div class="card" id="machines">
+  <h2>客户端机器</h2>
+  <div class="muted" style="font-size:12px;margin-bottom:8px">账号 / 待发 / 今日已发 / 失败由服务端实时统计；版本、FB 网络、最近错误与在线状态来自客户端上报（5 分钟一次，10 分钟内算在线）。</div>
+  <div style="overflow-x:auto">
+  <table><thead><tr><th>机器</th><th>状态</th><th>版本</th><th>IP</th><th>账号</th><th>待发</th><th>今日已发</th><th>计划</th><th>失败</th><th>FB 网络</th><th>最近错误</th><th>更新时间</th></tr></thead>
+  <tbody>${machineRows}</tbody></table>
+  </div>
+</div>
+<div class="card">
+  <h2>客户端主页（本机登记）</h2>
+  <div class="muted" style="font-size:12px;margin-bottom:8px">仅展示各客户端本机登录/创建的主页；要参与服务端规划与发布，需在客户端点「同步账号并绑定本机」。</div>
+  <div style="overflow-x:auto">
+  <table><thead><tr><th>机器</th><th>主页名称</th><th>主页链接</th><th>类型</th><th>本地状态</th><th>上报时间</th></tr></thead>
+  <tbody>${clientPageRows}</tbody></table>
+  </div>
+</div>
+<div class="grid2">
+  <div>
+    <div class="card">
+      <h2>最近点击</h2>
+      <table><thead><tr><th>平台</th><th>主页</th><th>时间</th><th>地区 / 节点</th><th>User-Agent</th></tr></thead>
+      <tbody>${rows}</tbody></table>
+      <div class="actions">
+        <form method="post" action="/demo/click"><button class="btn" type="submit">模拟一次点击</button></form>
+      </div>
+    </div>
+    <div class="card">
+      <h2>今日发布计划</h2>
+      <table><thead><tr><th>时间</th><th>平台</th><th>主页</th><th>状态</th></tr></thead>
+      <tbody>${planRows}</tbody></table>
+      <div class="actions"><a class="btn" href="/queue">去发布队列</a><a class="btn" href="/package">查看今日发布包</a></div>
+    </div>
+    <div class="card">
+      <h2>按主页归因</h2>
+      <table><thead><tr><th>平台</th><th>主页</th><th>已发布</th><th>点击</th></tr></thead>
+      <tbody>${accRows}</tbody></table>
+      <div class="muted" style="font-size:12px;margin-top:8px">每个主页使用独立短链，点击自动归因到该主页。</div>
+    </div>
+    <div class="card">
+      <h2>短链（点击归因）</h2>
+      <table><thead><tr><th>代码</th><th>类型</th><th>归属主页</th><th>路径</th><th>点击</th><th></th></tr></thead>
+      <tbody>${linkRows}</tbody></table>
+    </div>
+  </div>
+  <div>
+    <div class="card">
+      <h2>分剧表现</h2>
+      <table><thead><tr><th>剧集</th><th>已发布</th><th>点击</th></tr></thead>
+      <tbody>${epRows}</tbody></table>
+    </div>
+    <div class="card">
+      <h2>平台 API 接入状态</h2>
+      <ul class="envlist">${envRows}</ul>
+      <div class="hr"></div>
+      <div class="muted" style="font-size:12px">密钥用 <span class="mono">wrangler secret put</span> 配置；当前发布仍走 mock，
+      需要按 Meta Graph / IG Content Publishing 实现适配器调用。</div>
+    </div>
+    <div class="card">
+      <h2>真实素材与链接</h2>
+      <div class="meta muted" style="font-size:12px;line-height:1.9">
+        推广短链：<span class="mono">${e(PROMO_URL)}</span><br>
+        APP 链接：<span class="mono">${e(APP_URL)}</span><br>
+        口令：981146386 · 剧方 28512 · 上游 StardustTV
+      </div>
+    </div>
+  </div>
+</div>
+`;
+  return page("运营看板", "/", body, user);
+}
+
+// ---------------------------------------------------------------- 主页账号
+export async function viewAccounts(env: Env, user: User): Promise<string> {
+  const rows = await env.DB.prepare(
+    "SELECT a.*, (SELECT COUNT(*) FROM clicks k JOIN links l ON k.link_id=l.id WHERE l.account_id=a.id) AS clicks," +
+      " (SELECT COUNT(*) FROM posts p WHERE p.account_id=a.id AND p.status='published') AS published" +
+      " FROM accounts a WHERE a.user_id=? AND a.platform IN ('facebook','facebook_profile') ORDER BY a.id",
+  )
+    .bind(user.id)
+    .all<Account & { clicks: number; published: number }>();
+
+  const trs = rows.results
+    .map((r) => {
+      const authorized = Boolean(r.external_id && r.access_token);
+      const tokenHint = r.access_token ? `••••${e(r.access_token.slice(-4))}` : "未保存";
+      const authCell =
+        r.platform === "facebook_profile"
+          ? '<span class="badge">浏览器发布</span><div class="mono muted">客户端自动登录发布</div>'
+          : (authorized ? '<span class="badge published">已授权</span>' : '<span class="badge draft">未配置</span>') +
+            `<div class="mono muted">ID ${e(r.external_id || "-")} · Token ${tokenHint}</div>`;
+      return (
+        `<tr><td>${platformBadge(r.platform)}</td><td><strong>${e(r.name)}</strong>` +
+        `<div class="muted mono">${e(r.handle ?? "")}</div></td>` +
+        `<td class="mono">${e(r.machine || "-")}</td>` +
+        `<td>${authCell}</td>` +
+        `<td class="mono muted" style="max-width:200px">${e(r.page_url ?? "")}</td>` +
+        `<td>${r.published}</td><td>${r.clicks}</td>` +
+        `<td>${statusBadge(r.status === "active" ? "published" : "planned")
+          .replace("已发布", "启用")
+          .replace("待生成", "停用")}</td>` +
+        `<td><form method="post" action="/accounts/${r.id}/toggle" style="display:inline">` +
+        `<button class="btn sm" type="submit">${r.status === "active" ? "停用" : "启用"}</button></form> ` +
+        `<form method="post" action="/accounts/${r.id}/delete" style="display:inline"` +
+        ` onsubmit="return confirm('删除该主页？它的短链、点击记录、计划和文案都会一并删除。')">` +
+        `<button class="btn sm danger" type="submit">删除</button></form></td></tr>`
+      );
+    })
+    .join("");
+
+  const authForms = rows.results
+    .map(
+      (r) =>
+        `<form method="post" action="/accounts/${r.id}/update"` +
+        ` style="border-top:1px solid var(--line);padding-top:12px;margin-top:12px">` +
+        `<div class="formrow">` +
+        `<div><label>主页名称</label><input name="name" value="${e(r.name)}"></div>` +
+        `<div><label>主页 ID（Page ID）</label><input name="external_id" value="${e(r.external_id ?? "")}" placeholder="1234567890"></div>` +
+        `<div><label>Page Access Token</label><input name="access_token" type="password"` +
+        ` placeholder="${r.access_token ? `已保存 ••••${e(r.access_token.slice(-4))}，留空不改` : "粘贴长期令牌"}"></div>` +
+        `<div><label>主页 URL</label><input name="page_url" value="${e(r.page_url ?? "")}" placeholder="https://facebook.com/..."></div>` +
+        `</div><div class="actions"><button class="btn sm primary" type="submit">保存授权</button>` +
+        `${platformBadge(r.platform)}<span class="tag">${e(r.name)}</span></div></form>`,
+    )
+    .join("");
+
+  const body = `
+${banner()}
+<h1>主页账号</h1>
+<div class="sub">服务端管理 Facebook 主页与个人主页：主页可走 Graph API，个人主页由客户端浏览器自动发布；每个账号 1 条独立短链，点击自动归因。</div>
+<div class="card nopad">
+<table><thead><tr><th>平台</th><th>主页</th><th>机器</th><th>发布授权</th><th>链接</th><th>已发布</th><th>点击</th><th>状态</th><th></th></tr></thead>
+<tbody>${trs}</tbody></table>
+</div>
+<div class="card">
+  <h2>新增主页</h2>
+  <form method="post" action="/accounts/add">
+    <input type="hidden" name="platform" value="facebook">
+    <div class="formrow">
+      <div><label>平台</label><input value="Facebook 主页（Graph API）" disabled></div>
+      <div><label>主页名称</label><input name="name" required placeholder="Alpha King Official"></div>
+      <div><label>Handle</label><input name="handle" placeholder="@alphaking.official"></div>
+      <div><label>主页 URL</label><input name="page_url" placeholder="https://facebook.com/..."></div>
+    </div>
+    <div class="formrow">
+      <div><label>主页 ID（Page ID）</label><input name="external_id" placeholder="可稍后填写"></div>
+      <div><label>Page Access Token</label><input name="access_token" type="password" placeholder="可稍后填写"></div>
+      <div></div><div></div>
+    </div>
+    <div class="actions"><button class="btn primary" type="submit">添加主页并生成短链</button></div>
+  </form>
+</div>
+<div class="card">
+  <h2>Facebook 发布授权</h2>
+  <div class="sub" style="margin-bottom:4px">
+    服务端只管理 <strong>Facebook 主页</strong> 的 API 发布。个人主页没有发帖 API，不在服务端管理，
+    请在桌面客户端本地使用浏览器自动化。<br>
+    在 Meta 开发者后台创建应用并获取<strong>主页 ID</strong>和长期 <strong>Page Access Token</strong>（需要
+    <span class="mono">pages_manage_posts</span>、<span class="mono">pages_read_engagement</span>、<span class="mono">pages_show_list</span> 权限）。
+    令牌只保存在 D1，页面仅显示后 4 位；留空表示不修改。
+  </div>
+  ${authForms || '<div class="muted" style="font-size:12px">还没有主页，请先新增。</div>'}
+</div>
+`;
+  return page("主页账号", "/accounts", body, user);
+}
+
+// ---------------------------------------------------------------- 剧集素材
+interface AssetItem {
+  name: string;
+  size: number;
+}
+
+export async function listAssets(
+  bucket: R2Bucket,
+  episode: Episode,
+  userId: number,
+): Promise<AssetItem[]> {
+  const listPrefix = async (prefix: string): Promise<AssetItem[]> => {
+    const out: AssetItem[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const listed = await bucket.list({ prefix, cursor });
+      for (const obj of listed.objects) {
+        const name = obj.key.slice(prefix.length);
+        if (name && !name.includes("/")) out.push({ name, size: obj.size });
+      }
+      if (!listed.truncated) break;
+      cursor = listed.cursor;
+    }
+    return out;
+  };
+
+  let out = await listPrefix(`assets/${assetFolder(episode, userId)}/`);
+  // 兼容迁移前的公共目录（仅首个管理员）
+  if (!out.length && userId === 1) {
+    out = await listPrefix(`assets/${String(episode.external_id || episode.id)}/`);
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export async function scanAssets(env: Env, episode: Episode, user: User): Promise<void> {
+  const files = await listAssets(env.ASSETS, episode, user.id);
+  const imgs = files.filter((f) => IMG_EXT.some((ext) => f.name.toLowerCase().endsWith(ext)));
+  const vids = files.filter((f) => VIDEO_EXT.some((ext) => f.name.toLowerCase().endsWith(ext)));
+  const largest = (list: AssetItem[]) => list.reduce((a, b) => (b.size > a.size ? b : a)).name;
+  const cover = imgs.length ? largest(imgs) : episode.cover_file;
+  const video = vids.length ? largest(vids) : episode.video_file;
+  await env.DB.prepare("UPDATE episodes SET cover_file=?, video_file=? WHERE user_id=? AND id=?")
+    .bind(cover, video, user.id, episode.id)
+    .run();
+}
+
+/** 统计当前用户各剧 R2 目录里的分集视频数量（按集号去重，兼容旧公共目录）。 */
+async function episodeVideoCounts(bucket: R2Bucket, userId: number): Promise<Map<string, Set<string>>> {
+  const counts = new Map<string, Set<string>>();
+  const mark = (folder: string, name: string) => {
+    const key = name.toLowerCase();
+    const set = counts.get(folder);
+    if (set) set.add(key);
+    else counts.set(folder, new Set([key]));
+  };
+  const scan = async (prefix: string, legacy: boolean) => {
+    let cursor: string | undefined;
+    for (;;) {
+      const listed = await bucket.list({ prefix, cursor });
+      for (const obj of listed.objects) {
+        const rest = obj.key.slice(prefix.length);
+        const slash = rest.indexOf("/");
+        if (slash <= 0) continue;
+        const folder = rest.slice(0, slash);
+        if (legacy && /^u\d+$/.test(folder)) continue;
+        const name = rest.slice(slash + 1);
+        if (name.includes("/") || !/^ep\d+\.(mp4|mov|webm|m4v)$/i.test(name)) continue;
+        mark(folder, name);
+      }
+      if (!listed.truncated) break;
+      cursor = listed.cursor;
+    }
+  };
+  await scan(`assets/u${userId}/`, false);
+  if (userId === 1) await scan("assets/", true);
+  return counts;
+}
+
+/** 剧封面：R2 直出；没有封面时由卡片里的占位层兜底。 */
+function posterUrl(ep: Episode, userId: number): string {
+  if (!ep.cover_file) return "";
+  return `/assets/${assetFolder(ep, userId).split("/").map(encodeURIComponent).join("/")}/${encodeURIComponent(ep.cover_file)}`;
+}
+
+function posterBlock(ep: Episode, userId: number): string {
+  const url = posterUrl(ep, userId);
+  const initial = (ep.title || "剧").trim().slice(0, 1).toUpperCase() || "剧";
+  return (
+    '<div class="poster">' +
+    (url ? `<img src="${e(url)}" alt="${e(ep.title)}" loading="lazy">` : "") +
+    `<div class="ph">${e(initial)}</div>` +
+    (ep.share_rate ? `<span class="share">${e(ep.share_rate)}%</span>` : "") +
+    (ep.upstream ? `<span class="up">${e(ep.upstream)}</span>` : "") +
+    "</div>"
+  );
+}
+
+export async function viewEpisodes(env: Env, origin: string, user: User): Promise<string> {
+  const eps = await env.DB.prepare("SELECT * FROM episodes WHERE user_id=? ORDER BY id DESC")
+    .bind(user.id)
+    .all<Episode>();
+  const linkCounts = await env.DB.prepare(
+    "SELECT episode_id AS id, COUNT(*) AS n FROM links WHERE user_id=? GROUP BY episode_id",
+  )
+    .bind(user.id)
+    .all<{ id: number; n: number }>();
+  const linkMap = new Map(linkCounts.results.map((r) => [r.id, r.n]));
+  const videoCounts = await episodeVideoCounts(env.ASSETS, user.id);
+  const videoCountFor = (ep: Episode) => {
+    const folder = String(ep.external_id || ep.id);
+    const set = videoCounts.get(folder);
+    return set ? set.size : ep.video_file ? 1 : 0;
+  };
+
+  const cards = eps.results
+    .map((ep) => {
+      const q = [ep.title, ep.external_id, ep.upstream, ep.series_name]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      const hasCopy = Boolean(ep.promo_copy);
+      const parts = videoCountFor(ep);
+      const lang = ep.language || detectLanguage(ep.title, ep.promo_copy ?? "");
+      return (
+        `<a class="dramacard" data-ep href="/episodes/${ep.id}" data-q="${e(q)}">` +
+        posterBlock(ep, user.id) +
+        '<div class="body">' +
+        `<div class="name">${e(ep.title)}</div>` +
+        `<div class="sub">ID ${e(ep.external_id || "-")}${lang ? ` · ${e(lang)}` : ""}${ep.series_name ? ` · ${e(ep.series_name)}` : ""}</div>` +
+        '<div class="foot">' +
+        `<span><b>${parts}</b> 集</span>` +
+        `<span>短链 <b>${linkMap.get(ep.id) ?? 0}</b></span>` +
+        `<span class="${hasCopy ? "ok" : "miss"}" style="margin-left:auto">${hasCopy ? "文案 ✓" : "缺文案"}</span>` +
+        "</div></div></a>"
+      );
+    })
+    .join("");
+
+  const body = `
+${banner()}
+<h1>选剧与素材</h1>
+<div class="sub">点击剧卡片进入「剧内容」查看封面、推广文案与分发短链。素材由客户端拉取上传后自动登记。</div>
+<div class="searchbar">
+  <input id="epq" placeholder="搜索剧名 / 剧 ID / 上游" autocomplete="off">
+  <span class="tag">共 ${eps.results.length} 部剧</span>
+</div>
+<div class="dramagrid">${cards}</div>
+<div id="epempty" class="card" style="display:none"><span class="muted">没有匹配的剧，换个关键词试试。</span></div>
+<div class="card">
+  <h2>登记新剧</h2>
+  <form method="post" action="/episodes/add">
+    <div class="formrow">
+      <div><label>剧 ID</label><input name="external_id" placeholder="462421"></div>
+      <div><label>剧名</label><input name="title" required placeholder="Fated to Be the Alpha King's Family"></div>
+      <div><label>剧方 ID</label><input name="publisher_id" placeholder="28512"></div>
+      <div><label>上游平台</label><input name="upstream" placeholder="StardustTV"></div>
+    </div>
+    <div class="formrow">
+      <div><label>推广短链（官方）</label><input name="promo_url" required placeholder="https://abroad.yd126.com/ab_short/..."></div>
+      <div><label>APP 链接（官方）</label><input name="app_url" placeholder="https://abroad.yd126.com/ab_short/..."></div>
+      <div><label>分成 %</label><input name="share_rate" type="number" step="0.1" value="57.6"></div>
+      <div><label>封面文件名</label><input name="cover_file" placeholder="cover_3x4.jpg"></div>
+    </div>
+    <div class="actions">
+      <button class="btn primary" type="submit">登记剧集</button>
+      <span class="tag">短链会按「主页 × 剧」自动生成</span>
+    </div>
+  </form>
+</div>
+${
+  eps.results.length
+    ? ""
+    : '<div class="card"><span class="muted">还没有登记剧。用下方表单登记，或运行桌面客户端拉取上传后自动登记。</span></div>'
+}
+<script>
+(function () {
+  var q = document.getElementById('epq');
+  if (!q) return;
+  q.addEventListener('input', function () {
+    var v = q.value.trim().toLowerCase();
+    var cards = document.querySelectorAll('[data-ep]');
+    var shown = 0;
+    cards.forEach(function (c) {
+      var hit = !v || (c.getAttribute('data-q') || '').indexOf(v) >= 0;
+      c.style.display = hit ? '' : 'none';
+      if (hit) shown++;
+    });
+    var empty = document.getElementById('epempty');
+    if (empty) empty.style.display = shown ? 'none' : 'block';
+  });
+})();
+</script>
+`;
+  return page("选剧与素材", "/episodes", body, user);
+}
+
+// ---------------------------------------------------------------- 剧内容（单剧详情）
+export async function viewEpisodeDetail(
+  env: Env,
+  origin: string,
+  id: number,
+  user: User,
+): Promise<string> {
+  const ep = await env.DB.prepare("SELECT * FROM episodes WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<Episode>();
+  if (!ep) {
+    return page(
+      "剧集不存在",
+      "/episodes",
+      '<div class="card"><h1>剧集不存在</h1><p class="muted">该剧可能已被删除。</p>' +
+        '<a class="btn" href="/episodes">返回剧列表</a></div>',
+      user,
+    );
+  }
+
+  const assetDir = assetFolder(ep, user.id);
+  const links = await env.DB.prepare(
+    "SELECT l.*, a.platform, a.name, (SELECT COUNT(*) FROM clicks k WHERE k.link_id=l.id) AS clicks" +
+      " FROM links l LEFT JOIN accounts a ON l.account_id=a.id WHERE l.user_id=? AND l.episode_id=? ORDER BY l.id",
+  )
+    .bind(user.id, ep.id)
+    .all<{
+      code: string;
+      kind: string;
+      platform: string | null;
+      name: string | null;
+      clicks: number;
+    }>();
+
+  const linkRows = links.results
+    .map(
+      (r) =>
+        `<tr><td>${platformBadge(r.platform ?? "")}</td><td>${e(r.name ?? "-")}</td>` +
+        `<td>${e(r.kind === "episode" ? "推广" : "APP")}</td>` +
+        `<td class="mono muted">/l/${e(r.code)}</td><td>${r.clicks}</td>` +
+        `<td><button class="btn sm" data-copy="copy-${e(r.code)}" data-label="复制短链">复制短链</button>` +
+        `<span id="copy-${e(r.code)}" hidden>${e(origin)}/l/${e(r.code)}</span></td></tr>`,
+    )
+    .join("");
+
+  const assets = await listAssets(env.ASSETS, ep, user.id);
+  const parts =
+    assets.filter((a) => /^ep\d+\.(mp4|mov|webm|m4v)$/i.test(a.name)).length || (ep.video_file ? 1 : 0);
+  const lang = ep.language || detectLanguage(ep.title, ep.promo_copy ?? "");
+  let assetHtml: string;
+  if (assets.length) {
+    const assetRows = assets
+      .map(({ name, size }) => {
+        const src = `/assets/${assetDir.split("/").map(encodeURIComponent).join("/")}/${encodeURIComponent(name)}`;
+        const low = name.toLowerCase();
+        const kind = VIDEO_EXT.some((x) => low.endsWith(x))
+          ? "视频"
+          : IMG_EXT.some((x) => low.endsWith(x))
+            ? "图片"
+            : "其他";
+        const preview =
+          kind === "图片"
+            ? `<img class="thumb" src="${e(src)}" alt="${e(name)}" loading="lazy">`
+            : kind === "视频"
+              ? `<a class="btn sm" href="${e(src)}" target="_blank" rel="noopener">播放</a>`
+              : '<span class="muted">-</span>';
+        return `<tr><td>${preview}</td><td class="mono">${e(name)}</td><td>${humanSize(size)}</td><td>${kind}</td></tr>`;
+      })
+      .join("");
+    assetHtml = `<table><thead><tr><th>预览</th><th>文件</th><th>大小</th><th>类型</th></tr></thead><tbody>${assetRows}</tbody></table>`;
+  } else {
+    assetHtml = `<div class="muted" style="font-size:12px">R2 目录 <span class="mono">assets/${e(assetDir)}/</span> 下暂无文件。
+      用桌面客户端拉取并上传会自动登记整部剧（剧名 / 上游 / 分成 / 推广链接 / 封面 / 视频），也可运行
+      <span class="mono">npm run assets:upload</span> 后点「扫描 R2 素材」。</div>`;
+  }
+
+  const body = `
+<div style="margin-bottom:14px"><a class="btn sm" href="/episodes">← 返回剧列表</a></div>
+<div class="detailhead">
+  ${posterBlock(ep, user.id)}
+  <div>
+    <h1>${e(ep.title)}</h1>
+    <div class="sub" style="margin-bottom:0">${e(ep.series_name || "未填写系列 / 来源")}</div>
+    <div class="pills">
+      <span class="pill">剧 ID ${e(ep.external_id || "-")}</span>
+      <span class="pill">语言 ${e(lang || "未识别")}</span>
+      <span class="pill">剧方 ${e(ep.publisher_id || "-")}</span>
+      <span class="pill">上游 ${e(ep.upstream || "-")}</span>
+      <span class="pill">分成 ${e(ep.share_rate)}%</span>
+      <span class="pill">分集 ${parts}</span>
+      <span class="pill">短链 ${links.results.length}</span>
+      <span class="pill">R2 素材 ${assets.length}</span>
+      <span class="pill">${ep.promo_copy ? "推广文案已拉取" : "缺推广文案"}</span>
+    </div>
+    <div class="actions">
+      <form method="post" action="/episodes/${ep.id}/scan" style="display:inline">
+        <button class="btn sm" type="submit">扫描 R2 素材</button>
+      </form>
+      <form method="post" action="/episodes/${ep.id}/delete" style="display:inline"
+        onsubmit="return confirm('确定删除这部剧？相关短链、发布计划、文案以及 R2 素材会一并删除，无法恢复。')">
+        <button class="btn sm danger" type="submit">删除剧</button>
+      </form>
+      <span class="tag">扫描只补充封面/视频；剧名等由客户端上传时同步</span>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>剧信息与推广文案</h2>
+  <form method="post" action="/episodes/${ep.id}/update">
+    <div class="formrow">
+      <div><label>封面文件名</label><input name="cover_file" value="${e(ep.cover_file)}"></div>
+      <div><label>视频文件名</label><input name="video_file" value="${e(ep.video_file)}"></div>
+      <div><label>分成 %</label><input name="share_rate" type="number" step="0.1" value="${e(ep.share_rate)}"></div>
+      <div><label>备注</label><input name="note" value="${e(ep.note)}"></div>
+    </div>
+    <div class="formrow">
+      <div><label>推广短链（官方）</label><input name="promo_url" value="${e(ep.promo_url)}"></div>
+      <div><label>APP 链接（官方）</label><input name="app_url" value="${e(ep.app_url)}"></div>
+      <div><label>系列 / 来源</label><input name="series_name" value="${e(ep.series_name)}"></div>
+      <div><label>上游</label><input name="upstream" value="${e(ep.upstream)}"></div>
+    </div>
+    <div class="formrow">
+      <div style="grid-column:1/-1"><label>官方推广文案（生成时自动替换成该主页短链）</label>
+        <textarea name="promo_copy" rows="6" placeholder="从推广列表拉取时自动填充">${e(ep.promo_copy)}</textarea></div>
+    </div>
+    <div class="actions">
+      <button class="btn primary" type="submit">保存</button>
+      <span class="tag">保存后新计划才会使用新链接</span>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <h2>R2 素材目录</h2>
+  ${assetHtml}
+</div>
+
+<div class="card">
+  <h2>分发短链</h2>
+  <table><thead><tr><th>平台</th><th>主页</th><th>类型</th><th>路径</th><th>点击</th><th></th></tr></thead>
+  <tbody>${linkRows || '<tr><td colspan="6" class="muted">还没有短链。新增主页或保存推广链接后会自动生成。</td></tr>'}</tbody></table>
+</div>
+`;
+  return page(ep.title, "/episodes", body, user);
+}
+
+// ---------------------------------------------------------------- 发布队列
+export async function viewQueue(env: Env, user: User, note = ""): Promise<string> {
+  const plans = await env.DB.prepare(
+    "SELECT p.*, a.name AS account_name, e.title AS ep_title," +
+      " (SELECT id FROM posts x WHERE x.plan_id=p.id) AS post_id," +
+      " (SELECT status FROM posts x WHERE x.plan_id=p.id) AS post_status," +
+      " (SELECT COUNT(*) FROM posts x WHERE x.plan_id=p.id) AS post_parts" +
+      " FROM plans p JOIN accounts a ON p.account_id=a.id JOIN episodes e ON p.episode_id=e.id" +
+      " WHERE p.user_id=? ORDER BY p.scheduled_at DESC, p.id DESC",
+  )
+    .bind(user.id)
+    .all<
+    Plan & {
+      account_name: string;
+      ep_title: string;
+      post_id: number | null;
+      post_status: string | null;
+      post_parts: number;
+    }
+  >();
+
+  let rows = "";
+  for (const p of plans.results) {
+    const del = `<form method="post" action="/plans/${p.id}/delete" style="display:inline"` +
+      ` onsubmit="return confirm('删除该发布计划及其文案？')">` +
+      `<button class="btn sm danger" type="submit">删除</button></form>`;
+    const fb = p.platform === "facebook";
+    const profile = p.platform === "facebook_profile";
+    const publishAll = `<form method="post" action="/plans/${p.id}/publish" style="display:inline">` +
+      `<button class="btn sm primary" type="submit">发布全部 ${p.post_parts} 集${fb ? "到 Facebook" : ""}</button></form>`;
+    const publishOne = `<form method="post" action="/posts/${p.post_id}/publish" style="display:inline">` +
+      `<button class="btn sm primary" type="submit">${fb ? "发布到 Facebook" : "模拟发布"}</button></form>`;
+    const markAll = `<form method="post" action="/plans/${p.id}/mark-published" style="display:inline">` +
+      `<button class="btn sm primary" type="submit">标记全部 ${p.post_parts} 集已发布</button></form>`;
+    const markOne = `<form method="post" action="/posts/${p.post_id}/mark-published" style="display:inline">` +
+      `<button class="btn sm primary" type="submit">标记已发布</button></form>`;
+    const action = (p.post_status
+      ? `<a class="btn sm" href="/package">查看文案</a> ` +
+        `<form method="post" action="/plans/${p.id}/regenerate" style="display:inline">` +
+        `<button class="btn sm" type="submit">重新生成</button></form> ` +
+        (profile ? (p.post_parts > 1 ? markAll : markOne) : p.post_parts > 1 ? publishAll : publishOne)
+      : `<form method="post" action="/plans/${p.id}/generate" style="display:inline">` +
+        `<button class="btn sm" type="submit">生成文案</button></form>`) + " " + del;
+    rows +=
+      `<tr><td class="mono">${e(p.scheduled_at)}</td><td>${platformBadge(p.platform)}</td>` +
+      `<td>${e(p.account_name)}</td>` +
+      `<td class="muted" style="max-width:260px">${e(p.ep_title)}` +
+      `${p.post_parts > 1 ? ` · ${p.post_parts} 集` : ""}</td>` +
+      `<td>${statusBadge(p.post_status ?? p.status)}</td><td>${action}</td></tr>`;
+  }
+  if (!rows) rows = '<tr><td colspan="6" class="muted">暂无计划。</td></tr>';
+
+  const accounts = await env.DB.prepare(
+    "SELECT id, platform, name FROM accounts WHERE user_id=? AND status='active'" +
+      " AND platform IN ('facebook','facebook_profile') ORDER BY id",
+  )
+    .bind(user.id)
+    .all<{ id: number; platform: string; name: string }>();
+  const episodes = await env.DB.prepare("SELECT id, title FROM episodes WHERE user_id=? ORDER BY id")
+    .bind(user.id)
+    .all<{
+    id: number;
+    title: string;
+  }>();
+  const accOpts = accounts.results
+    .map((a) => `<option value="${a.id}">${e(a.name)} · ${
+      a.platform === "facebook_profile" ? "个人主页（浏览器发布）" : "主页 API"
+    }</option>`)
+    .join("");
+  const epOpts = episodes.results.map((ep) => `<option value="${ep.id}">${e(ep.title)}</option>`).join("");
+
+  const aiNote = note
+    ? `<div class="card" style="border-color:#2f6f4f"><strong>${e(note)}</strong></div>`
+    : "";
+  const body = `
+${banner()}
+<h1>发布队列</h1>
+<div class="sub">生成文案 → 检查链接 → 有授权走 API 发布，未授权由客户端自动发布。</div>
+${aiNote}
+<div class="card">
+  <h2>AI 智能规划</h2>
+  <div class="sub">大模型根据剧集点击表现、语言和系列，自动把剧集分配到主页并排好发布时段；生成后可直接被客户端领取。</div>
+  <form method="post" action="/plans/ai-generate">
+    <div class="formrow wide">
+      <div><label>日期</label><input type="date" name="date" value="${todayStr()}"></div>
+      <div><label>每主页计划数</label>
+        <select name="per_account">
+          <option value="1">1 条</option>
+          <option value="2">2 条</option>
+          <option value="3">3 条</option>
+        </select>
+      </div>
+      <div><label>发布时段</label><input name="windows" value="09:00-12:00,18:00-22:00"></div>
+    </div>
+    <div class="actions"><button class="btn primary" type="submit">AI 生成规划</button></div>
+  </form>
+</div>
+<div class="card nopad">
+<table><thead><tr><th>计划时间</th><th>平台</th><th>主页</th><th>剧集</th><th>状态</th><th>操作</th></tr></thead>
+<tbody>${rows}</tbody></table>
+</div>
+<div class="card">
+  <h2>新增发布计划</h2>
+  <form method="post" action="/plans/add">
+    <div class="formrow wide">
+      <div><label>主页</label><select name="account_id">${accOpts}</select></div>
+      <div><label>剧集</label><select name="episode_id">${epOpts}</select></div>
+      <div><label>日期（默认今天）</label><input type="date" name="date" value="${todayStr()}"></div>
+      <div><label>时间</label><input type="time" name="time" value="20:00"></div>
+    </div>
+    <div class="actions"><button class="btn primary" type="submit">加入队列</button></div>
+  </form>
+</div>
+`;
+  return page("发布队列", "/queue", body, user);
+}
+
+// ---------------------------------------------------------------- 今日发布包
+export interface PackagePost extends Post {
+  account_name: string;
+  account_page_url: string | null;
+  ep_title: string;
+  ep_language: string | null;
+  ep_external_id: string | null;
+  scheduled_at: string;
+  parts: number;
+}
+
+export async function packagePosts(db: D1Database, userId: number): Promise<PackagePost[]> {
+  const rows = await db
+    .prepare(
+      "SELECT p.*, a.name AS account_name, a.page_url AS account_page_url," +
+        " e.title AS ep_title, e.language AS ep_language, e.external_id AS ep_external_id," +
+        " pl.scheduled_at AS scheduled_at," +
+        " (SELECT COUNT(*) FROM posts x WHERE x.plan_id=p.plan_id) AS parts FROM posts p" +
+        " JOIN plans pl ON p.plan_id=pl.id JOIN accounts a ON p.account_id=a.id JOIN episodes e ON p.episode_id=e.id" +
+        " WHERE p.user_id=? AND pl.scheduled_at LIKE ? ORDER BY pl.scheduled_at, p.part",
+    )
+    .bind(userId, todayStr() + "%")
+    .all<PackagePost>();
+  return rows.results;
+}
+
+export async function viewPackage(env: Env, user: User): Promise<string> {
+  const s = await computeStats(env.DB, user.id);
+  const posts = await packagePosts(env.DB, user.id);
+
+  let cards = "";
+  for (const p of posts) {
+    const epLabel = `EP${String(p.part).padStart(2, "0")}`;
+    const fbPage = p.platform === "facebook";
+    const fbProfile = p.platform === "facebook_profile";
+    const publishLabel =
+      p.parts > 1
+        ? `发布全部 ${p.parts} 集${fbPage ? "到 Facebook" : ""}`
+        : fbPage
+          ? "发布到 Facebook"
+          : "模拟发布";
+    const pub =
+      p.status === "published"
+        ? '<span class="badge published">已发布</span>'
+        : fbProfile
+          ? p.parts > 1
+            ? `<form method="post" action="/plans/${p.plan_id}/mark-published">` +
+              `<button class="btn sm primary" type="submit">标记全部 ${p.parts} 集已发布</button></form>`
+            : `<form method="post" action="/posts/${p.id}/mark-published">` +
+              '<button class="btn sm primary" type="submit">标记已发布</button></form>'
+          : p.parts > 1
+            ? `<form method="post" action="/plans/${p.plan_id}/publish">` +
+              `<button class="btn sm primary" type="submit">${publishLabel}</button></form>`
+            : `<form method="post" action="/posts/${p.id}/publish">` +
+              `<button class="btn sm primary" type="submit">${publishLabel}</button></form>`;
+    const videoUrl =
+      p.video_file && p.ep_external_id
+        ? `/assets/u${p.user_id}/${encodeURIComponent(p.ep_external_id)}/${encodeURIComponent(p.video_file)}`
+        : "";
+    const manualTools =
+      (videoUrl
+        ? `<a class="btn sm" href="${videoUrl}" download="${e(p.video_file ?? "video.mp4")}">下载视频</a>`
+        : "") +
+      (fbPage || fbProfile
+        ? `<a class="btn sm" href="${e(p.account_page_url || "https://www.facebook.com/")}"` +
+          ' target="_blank" rel="noopener">打开 Facebook</a>'
+        : "");
+    const fcLabel =
+      p.platform === "facebook" || p.platform === "facebook_profile"
+        ? "首评（发布后置顶 · 放推广链接）"
+        : "Bio 链接（写入主页简介）";
+    const fc = p.first_comment ?? "";
+    const fcBlock = fc
+      ? `<div class="meta" style="margin-top:8px">${e(fcLabel)}：</div>` +
+        `<textarea id="fc-${p.id}" rows="2" readonly>${e(fc)}</textarea>`
+      : "";
+    const fcCopy = fc
+      ? `<button class="btn sm" data-copy="fc-${p.id}" data-label="复制首评">复制首评</button>`
+      : "";
+
+    const postLink =
+      p.status === "published" && p.post_url
+        ? `<div class="meta">已发布帖子：<a class="mono" href="${e(p.post_url)}"` +
+          ` target="_blank" rel="noopener">${e(p.post_url)}</a></div>`
+        : p.status === "published" &&
+            p.platform === "facebook" &&
+            p.external_post_id &&
+            !p.external_post_id.startsWith("mock_")
+          ? `<div class="meta">FB 帖子：<a class="mono" href="https://www.facebook.com/${encodeURIComponent(p.external_post_id)}"` +
+            ` target="_blank" rel="noopener">${e(p.external_post_id)}</a></div>`
+          : "";
+    const errLine =
+      p.status === "failed" && p.error
+        ? `<div class="miss" style="font-size:12px;margin-top:4px">发布失败：${e(p.error)}</div>`
+        : "";
+    cards += `
+<div class="post">
+  <div>
+    <div class="meta">${platformBadge(p.platform)} <strong>${e(p.account_name)}</strong>
+      · ${p.parts > 1 ? `${epLabel} / 共 ${p.parts} 集 · ` : ""}计划 ${e(fmtOrDash(p.scheduled_at))} · ${statusBadge(p.status)}</div>
+    ${errLine}${postLink}
+    <textarea id="cap-${p.id}" rows="9" readonly>${e(p.caption)}</textarea>
+    ${fcBlock}
+    <div class="meta" style="margin-top:8px">链接：<span class="mono">${e(p.link_url)}</span></div>
+  </div>
+  <div class="side">
+    <div class="tile" style="margin-bottom:10px"><div class="k">剧集</div>
+      <div class="v">${e(p.ep_title)}${p.parts > 1 ? ` · ${epLabel}` : ""}</div></div>
+    <div class="tile" style="margin-bottom:10px"><div class="k">语言</div>
+      <div class="v">${e(p.ep_language || detectLanguage(p.ep_title, p.caption))}</div></div>
+    <div class="tile" style="margin-bottom:10px"><div class="k">${p.parts > 1 ? "本集视频" : "视频文件"}</div>
+      <div class="v mono">${e(p.video_file ?? "-")}</div></div>
+    <div class="tile" style="margin-bottom:10px"><div class="k">短链</div>
+      <div class="v mono"><a href="${e(p.link_url)}" target="_blank" rel="noopener">${e(p.link_url)}</a></div></div>
+    <div class="tile" style="margin-bottom:10px"><div class="k">依据</div>
+      <div class="v">${p.platform === "facebook" || p.platform === "facebook_profile" ? "评论区置顶推广链接" : "bio 放 APP 链接"}</div></div>
+    <div class="actions">
+      <button class="btn sm" data-copy="cap-${p.id}" data-label="复制文案">复制文案</button>
+      ${fcCopy}
+      ${manualTools}
+      ${pub}
+    </div>
+  </div>
+</div>`;
+  }
+
+  if (!posts.length) {
+    cards =
+      '<div class="card"><div class="muted">今天还没有生成发布包。' +
+      "点上方「一键生成今日发布包」按今日计划生成 Facebook / Instagram 文案。</div></div>";
+  }
+
+  const body = `
+${banner()}
+<h1>今日发布包 · ${e(todayStr())}</h1>
+<div class="sub">共 ${posts.length} 条 · 已发布 ${s.published_today} 条 · 下载后可交给任何发布执行人直接使用</div>
+<div class="card">
+  <div class="actions" style="margin-top:0">
+    <form method="post" action="/package/generate"><button class="btn primary" type="submit">一键生成 / 补充今日发布包</button></form>
+    <a class="btn" href="/package/download">下载发布包 (.txt)</a>
+  </div>
+</div>
+<div class="card">${cards}</div>
+`;
+  return page("今日发布包", "/package", body, user);
+}
+
+export async function packageText(db: D1Database, userId: number): Promise<string> {
+  const posts = await packagePosts(db, userId);
+  const titles: string[] = [];
+  for (const p of posts) if (!titles.includes(p.ep_title)) titles.push(p.ep_title);
+
+  const lines = [
+    `海外短剧分发 · 今日发布包 ${todayStr()}`,
+    `剧集：${titles.length ? titles.join("、") : "-"}`,
+    "",
+  ];
+  for (const p of posts) {
+    const epLabel = `EP${String(p.part).padStart(2, "0")}`;
+    lines.push(
+      "=".repeat(48),
+      `平台：${p.platform}  主页：${p.account_name}`,
+      `剧集：${p.ep_title}${p.parts > 1 ? `  ${epLabel} / 共 ${p.parts} 集` : ""}`,
+      `语言：${p.ep_language || detectLanguage(p.ep_title, p.caption)}`,
+      `视频：${p.video_file || "-"}`,
+      `链接：${p.link_url}`,
+      `状态：${p.status}`,
+      "",
+      p.caption,
+      "",
+    );
+    if (p.first_comment) {
+      const label = p.platform === "facebook" ? "首评（发布后置顶）" : "Bio 链接";
+      lines.push(`${label}：${p.first_comment}`, "");
+    }
+  }
+  return lines.join("\n");
+}
+
+export function viewDownload(): string {
+  const body = `
+<div class="hero">
+  <div>
+    <div class="eyebrow">CLIENT DOWNLOAD</div>
+    <h1>桌面客户端下载</h1>
+    <div class="sub">选剧与发布已拆成两个独立程序：选剧程序装在中心机器，发布程序装在云电脑。</div>
+  </div>
+</div>
+<div class="grid2">
+  <div class="card">
+    <h2>选剧程序</h2>
+    <p class="muted">登录上游王牌智媒，拉取剧集、封面与 1–3 集视频，并自动上传服务端素材库。</p>
+    <p class="muted">建议只部署 1 台中心机器。</p>
+    <a class="btn primary" href="/download/wangpai-pull.exe">下载 wangpai-pull.exe</a>
+  </div>
+  <div class="card">
+    <h2>发布程序</h2>
+    <p class="muted">本地视频库、FB 主页管理、发布计划、自动领取服务端任务并发布。</p>
+    <p class="muted">发布策略与防封号规则由服务端统一下发，状态上报常开，运行日志先上传后清屏。</p>
+    <a class="btn primary" href="/download/wangpai-publish.exe">下载 wangpai-publish.exe</a>
+  </div>
+</div>
+<div class="card">
+  <h3>安装说明</h3>
+  <ul class="bullets">
+    <li>两个 exe 放在各自机器上运行即可；首次启动会自动准备 Playwright 浏览器。</li>
+    <li>选剧程序填写服务器地址与 API Token，拉取完成后在「上传状态」确认全部成功。</li>
+    <li>发布程序填写服务器地址、API Token 与机器名，登录 FB 主页后点「同步账号并绑定本机」。</li>
+    <li>每台机器首次启动会用主 Token 自动注册一个独立机器 Token，并在设置页记录最近 IP；机器名重复会被拒绝，请按 PC-01、PC-02 区分。</li>
+    <li>旧版单程序客户端升级后会自动变成发布程序；选剧程序请在本页单独下载。</li>
+  </ul>
+</div>
+`;
+  return page("客户端下载", "", body, null);
+}
+
+// ---------------------------------------------------------------- 登录 / 账号 / 用户管理
+export function viewLogin(error?: string): string {
+  const body = `
+<div class="card" style="max-width:420px;margin:60px auto">
+  <h1 style="font-size:20px">登录分发后台</h1>
+  <div class="sub" style="margin-bottom:14px">每个账号的剧、主页、短链、点击和发布包相互隔离。</div>
+  ${error ? `<div class="miss" style="margin-bottom:12px">${e(error)}</div>` : ""}
+  <form method="post" action="/login">
+    <div style="margin-bottom:10px"><label>邮箱</label>
+      <input name="email" type="email" required autocomplete="username" placeholder="admin@wp.local"></div>
+    <div style="margin-bottom:14px"><label>密码</label>
+      <input name="password" type="password" required autocomplete="current-password"></div>
+    <button class="btn primary" type="submit" style="width:100%">登录</button>
+  </form>
+  <div class="sub" style="margin:14px 0 0;font-size:12px">
+    还没有账号？<a href="/register" style="color:var(--gold)">使用邀请码注册</a>
+  </div>
+  <div class="sub" style="margin:8px 0 0;font-size:12px">
+    还没有客户端？<a href="/download" style="color:var(--gold)">下载桌面客户端</a>
+  </div>
+</div>`;
+  return page("登录", "", body, null);
+}
+
+export function viewRegister(error?: string, email = "", name = ""): string {
+  const body = `
+<div class="card" style="max-width:420px;margin:60px auto">
+  <h1 style="font-size:20px">注册新用户</h1>
+  <div class="sub" style="margin-bottom:14px">仅限邀请注册；注册后自动登录，数据按账号完全隔离。</div>
+  ${error ? `<div class="miss" style="margin-bottom:12px">${e(error)}</div>` : ""}
+  <form method="post" action="/register">
+    <div style="margin-bottom:10px"><label>邀请码（6 位）</label>
+      <input name="invite" required maxlength="32" autocomplete="off" placeholder="填写 6 位邀请码"></div>
+    <div style="margin-bottom:10px"><label>邮箱</label>
+      <input name="email" type="email" required autocomplete="username"
+        value="${e(email)}" placeholder="you@example.com"></div>
+    <div style="margin-bottom:10px"><label>名称（可选）</label>
+      <input name="name" autocomplete="nickname" value="${e(name)}" placeholder="显示名称"></div>
+    <div style="margin-bottom:10px"><label>密码（至少 8 位）</label>
+      <input name="password" type="password" required minlength="8" autocomplete="new-password"></div>
+    <div style="margin-bottom:14px"><label>确认密码</label>
+      <input name="confirm" type="password" required minlength="8" autocomplete="new-password"></div>
+    <button class="btn primary" type="submit" style="width:100%">注册并登录</button>
+  </form>
+  <div class="sub" style="margin:14px 0 0;font-size:12px">
+    已有账号？<a href="/login" style="color:var(--gold)">返回登录</a>
+  </div>
+</div>`;
+  return page("注册", "", body, null);
+}
+
+export function viewSettings(
+  user: User,
+  policy: PublishPolicy,
+  clients: Array<{
+    id: number;
+    machine: string;
+    instance_id: string;
+    last_ip: string;
+    last_seen_at: string;
+    created_at: string;
+  }> = [],
+): string {
+  const body = `
+${banner()}
+<h1>账号设置</h1>
+<div class="sub">${e(user.email)} · ${user.role === "admin" ? "管理员" : "普通用户"}</div>
+<div class="card">
+  <h2>客户端主 Token（注册机器用）</h2>
+  <div class="sub">客户端首次连接时用这个 Token 注册，服务端会给每台机器发一个独立 Token；主 Token 不要填到日常发布机器上共用。</div>
+  <div class="formrow">
+    <div style="grid-column:1/3"><label>主 Token</label>
+      <input id="api-token" readonly value="${e(user.api_token)}"></div>
+    <div><button class="btn" type="button" data-copy="api-token" data-label="复制 Token">复制 Token</button></div>
+    <div><form method="post" action="/settings/token"
+      onsubmit="return confirm('重新生成后旧主 Token 立即失效；各机器还需重新填写主 Token 注册。继续？')">
+      <button class="btn danger" type="submit">重新生成</button></form></div>
+  </div>
+  <div class="sub" style="margin:10px 0 0">
+    客户端 config.json：<span class="mono">"api_token": "${e(user.api_token)}"</span>
+  </div>
+</div>
+<div class="card">
+  <h2>客户端机器凭证</h2>
+  <div class="sub">每台机器一条独立 Token，并记录最近上报 IP。同一机器名来自不同安装实例会被拒绝，需要换一个机器名。</div>
+  ${clients.length
+    ? `<div style="overflow-x:auto"><table><thead><tr><th>机器名</th><th>最近 IP</th><th>安装实例</th><th>最近上报</th><th>注册时间</th><th>操作</th></tr></thead><tbody>` +
+      clients
+        .map(
+          (m) =>
+            `<tr><td><strong>${e(m.machine)}</strong></td>` +
+            `<td class="mono">${e(m.last_ip || "-")}</td>` +
+            `<td class="mono muted">${e((m.instance_id || "").slice(0, 10) || "-")}</td>` +
+            `<td class="mono">${e(fmtOrDash(m.last_seen_at))}</td>` +
+            `<td class="mono">${e(fmtOrDash(m.created_at))}</td>` +
+            `<td><form method="post" action="/settings/client-token/reset" style="display:inline"` +
+            ` onsubmit="return confirm('重置后该机器旧 Token 立即失效，客户端会自动重新注册。继续？')">` +
+            `<input type="hidden" name="id" value="${m.id}">` +
+            `<button class="btn sm" type="submit">重置 Token</button></form> ` +
+            `<form method="post" action="/settings/client-token/delete" style="display:inline"` +
+            ` onsubmit="return confirm('移除后该机器需重新注册才能发布。继续？')">` +
+            `<input type="hidden" name="id" value="${m.id}">` +
+            `<button class="btn sm danger" type="submit">移除</button></form></td></tr>`,
+        )
+        .join("") +
+      `</tbody></table></div>`
+    : `<div class="muted">还没有客户端注册。客户端填好主 Token 和机器名后启动即可。</div>`}
+</div>
+<div class="card">
+  <h2>发布策略（统一下发客户端）</h2>
+  <div class="sub">发布程序启动、每 10 分钟和每次发布前拉取此策略；客户端不再本地配置节奏。</div>
+  <form method="post" action="/settings/policy">
+    <div class="formrow">
+      <div><label>发布时段</label><input name="windows" value="${e(policy.windows)}" placeholder="09:00-12:00,18:00-22:00"></div>
+      <div><label>每账号每日上限</label><input name="daily_limit" type="number" min="1" max="50" value="${policy.daily_limit}"></div>
+      <div><label>最小间隔（分钟）</label><input name="interval_min" type="number" min="1" max="240" value="${policy.interval_min}"></div>
+      <div><label>最大间隔（分钟）</label><input name="interval_max" type="number" min="1" max="240" value="${policy.interval_max}"></div>
+    </div>
+    <div class="formrow">
+      <div><label>新号养号天数</label><input name="new_account_days" type="number" min="0" max="30" value="${policy.new_account_days}"></div>
+      <div><label>新号每日上限</label><input name="new_account_daily" type="number" min="1" max="10" value="${policy.new_account_daily}"></div>
+      <div><label>连续失败暂停阈值</label><input name="fail_pause_count" type="number" min="1" max="20" value="${policy.fail_pause_count}"></div>
+      <div><label>暂停冷却（分钟）</label><input name="fail_cooldown_min" type="number" min="5" max="1440" value="${policy.fail_cooldown_min}"></div>
+    </div>
+    <div class="formrow">
+      <div><label>状态上报间隔（秒）</label><input name="report_interval_sec" type="number" min="60" max="3600" value="${policy.report_interval_sec}"></div>
+    </div>
+    <div class="actions"><button class="btn primary" type="submit">保存策略</button></div>
+  </form>
+</div>
+<div class="card">
+  <h2>我的邀请码</h2>
+  <div class="sub">6 位邀请码，可分享给新用户注册；重新生成后旧码立即失效。</div>
+  ${user.invite_code
+    ? `<div class="formrow">
+    <div style="grid-column:1/3"><label>当前邀请码</label>
+      <input id="invite-code" readonly value="${e(user.invite_code)}"></div>
+    <div><button class="btn" type="button" data-copy="invite-code" data-label="复制邀请码">复制邀请码</button></div>
+    <div><form method="post" action="/settings/invite"
+      onsubmit="return confirm('重新生成后旧邀请码立即失效，继续？')">
+      <button class="btn danger" type="submit">重新生成</button></form></div>
+  </div>`
+    : `<form method="post" action="/settings/invite">
+      <button class="btn primary" type="submit">生成邀请码</button></form>`}
+</div>
+<div class="card">
+  <h2>修改密码</h2>
+  <form method="post" action="/settings/password">
+    <div class="formrow">
+      <div><label>当前密码</label><input name="current" type="password" required></div>
+      <div><label>新密码（至少 8 位）</label><input name="password" type="password" minlength="8" required></div>
+      <div><label>确认新密码</label><input name="confirm" type="password" minlength="8" required></div>
+      <div><button class="btn primary" type="submit">更新密码</button></div>
+    </div>
+  </form>
+</div>
+<div class="card">
+  <h2>当前数据范围</h2>
+  <div class="tiles">
+    <div class="tile"><div class="k">用户 ID</div><div class="v">${user.id}</div></div>
+    <div class="tile"><div class="k">角色</div><div class="v">${e(user.role)}</div></div>
+    <div class="tile"><div class="k">R2 素材目录</div><div class="v mono">assets/u${user.id}/</div></div>
+    <div class="tile"><div class="k">短链</div><div class="v">/l/&lt;code&gt;（全局唯一，点击按用户归因）</div></div>
+  </div>
+</div>`;
+  return page("账号设置", "/settings", body, user);
+}
+
+export function viewUsers(users: User[], me: User, inviteCode = ""): string {
+  const rows = users
+    .map(
+      (u) =>
+        `<tr><td>${u.id}</td><td><strong>${e(u.name || "-")}</strong>` +
+        `<div class="muted mono">${e(u.email)}</div></td>` +
+        `<td>${u.role === "admin" ? '<span class="badge published">管理员</span>' : '<span class="badge planned">用户</span>'}</td>` +
+        `<td class="mono muted">${e(u.api_token.slice(0, 8))}…${e(u.api_token.slice(-4))}</td>` +
+        `<td>${u.status === "active" ? '<span class="badge published">启用</span>' : '<span class="badge failed">停用</span>'}</td>` +
+        `<td>${u.id === me.id ? '<span class="tag">当前账号</span>' :
+          `<form method="post" action="/admin/users/${u.id}/toggle" style="display:inline">` +
+          `<button class="btn sm" type="submit">${u.status === "active" ? "停用" : "启用"}</button></form>`}</td>` +
+        `<td><form method="post" action="/admin/users/${u.id}/password" style="display:inline">` +
+        `<input name="password" type="password" minlength="8" placeholder="新密码" style="width:120px;display:inline-block"> ` +
+        `<button class="btn sm" type="submit">重置</button></form></td></tr>`,
+    )
+    .join("");
+  const body = `
+<h1>用户管理</h1>
+<div class="sub">新用户的数据完全独立：剧、主页、短链、计划、发布包互不可见。</div>
+<div class="card nopad">
+<table><thead><tr><th>ID</th><th>用户</th><th>角色</th><th>API Token</th><th>状态</th><th></th><th>重置密码</th></tr></thead>
+<tbody>${rows || '<tr><td colspan="7" class="muted">暂无用户。</td></tr>'}</tbody></table>
+</div>
+<div class="card">
+  <h2>邀请码</h2>
+  <div class="sub">注册页需要填写邀请码。每个用户可在「设置」页生成自己的 6 位邀请码，下面的全局码作为兜底。</div>
+  <div class="formrow">
+    <div style="grid-column:1/3"><label>当前邀请码</label>
+      <input id="invite-code" readonly value="${e(inviteCode)}" placeholder="未配置，注册已关闭"></div>
+    <div><button class="btn" type="button" data-copy="invite-code" data-label="复制邀请码">复制邀请码</button></div>
+  </div>
+</div>
+<div class="card">
+  <h2>新增用户</h2>
+  <form method="post" action="/admin/users">
+    <div class="formrow">
+      <div><label>邮箱</label><input name="email" type="email" required placeholder="user@example.com"></div>
+      <div><label>名称</label><input name="name" placeholder="运营 A"></div>
+      <div><label>初始密码</label><input name="password" type="password" minlength="8" required></div>
+      <div><label>角色</label><select name="role">
+        <option value="user">普通用户</option><option value="admin">管理员</option></select></div>
+    </div>
+    <div class="actions"><button class="btn primary" type="submit">创建用户</button>
+      <span class="tag">创建后把 API Token 交给对方填进客户端</span></div>
+  </form>
+</div>`;
+  return page("用户管理", "/admin/users", body, me);
+}
+
+// ---------------------------------------------------------------- 操作手册 / 运营方案 / 养号规范
+const DOC_CSS = `
+.docs{display:grid;grid-template-columns:216px minmax(0,1fr);gap:22px;align-items:start}
+.docs .toc{position:sticky;top:76px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 12px}
+.docs .toc .t{font-size:11px;letter-spacing:.6px;text-transform:uppercase;color:var(--muted);margin:0 0 8px 6px}
+.docs .toc a{display:block;padding:5px 8px;border-radius:7px;color:var(--muted);font-size:12.5px;line-height:1.4}
+.docs .toc a:hover{color:var(--txt);background:#18222e}
+.docs .toc a.lv2{padding-left:20px;font-size:12px}
+.docsec{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px 22px;margin-bottom:16px;scroll-margin-top:80px}
+.docsec h2{font-size:17px;margin:0 0 4px;letter-spacing:0}
+.docsec h3{font-size:13.5px;margin:20px 0 8px;color:var(--gold)}
+.docsec p{color:#c8d4e3;margin:6px 0;font-size:13px}
+.docsec ul,.docsec ol{margin:6px 0;padding-left:20px;color:#c8d4e3;font-size:13px}
+.docsec li{margin:5px 0}
+.docsec .lead{color:var(--muted);font-size:12.5px;margin:0 0 14px}
+.docsec strong{color:#f0e2c4;font-weight:600}
+.docsec table{margin:8px 0 4px}
+.docsec td{font-size:12.5px;color:#c8d4e3}
+.docnote{border:1px solid #4a3a1c;background:#2a1f0d55;border-radius:10px;padding:10px 14px;font-size:12.5px;color:#e7d3ab;margin:12px 0}
+.docwarn{border:1px solid #5a2530;background:#3a1a1e55;border-radius:10px;padding:10px 14px;font-size:12.5px;color:#ffc9c9;margin:12px 0}
+.docok{border:1px solid #1f5c45;background:#12352a55;border-radius:10px;padding:10px 14px;font-size:12.5px;color:#a9f0d4;margin:12px 0}
+.steps{counter-reset:s;list-style:none;margin:10px 0 0;padding:0}
+.steps li{position:relative;padding:9px 0 9px 36px;border-bottom:1px dashed #22303e;font-size:13px;color:#c8d4e3}
+.steps li:last-child{border-bottom:none}
+.steps li::before{counter-increment:s;content:counter(s);position:absolute;left:0;top:9px;width:22px;height:22px;border-radius:50%;background:#1d2a38;border:1px solid #34485e;color:var(--gold);display:grid;place-items:center;font-size:11px;font-weight:700}
+@media(max-width:900px){.docs{grid-template-columns:1fr}.docs .toc{position:static}}
+`;
+
+export function viewManual(user: User): string {
+  const body = `
+<style>${DOC_CSS}</style>
+<div class="docs">
+  <aside class="toc">
+    <div class="t">目录</div>
+    <a href="#overview">一、系统概览</a>
+    <a href="#quickstart">二、快速开始</a>
+    <a href="#manual">三、操作手册</a>
+    <a class="lv2" href="#m-account">主页账号</a>
+    <a class="lv2" href="#m-episode">剧集素材</a>
+    <a class="lv2" href="#m-queue">发布队列</a>
+    <a class="lv2" href="#m-package">今日发布包</a>
+    <a class="lv2" href="#m-link">短链与数据</a>
+    <a class="lv2" href="#m-policy">运营计划与策略</a>
+    <a class="lv2" href="#m-client">客户端</a>
+    <a class="lv2" href="#m-faq">故障排查</a>
+    <a href="#ops">四、运营方案</a>
+    <a href="#notice">五、注意事项</a>
+    <a href="#fb">六、Facebook 养号规范</a>
+    <a href="#checklist">七、检查清单</a>
+  </aside>
+  <div>
+    <div class="docsec" id="overview">
+      <h2>一、系统概览</h2>
+      <p class="lead">面向海外短剧的 Facebook 矩阵分发平台：拉取素材、生成文案与短链、多账号发布、点击归因一体化。服务端统一管理 Facebook 主页与个人主页，发布节奏由服务端策略下发。本手册适用于管理员与运营人员。</p>
+      <h3>模块与入口</h3>
+      <table>
+        <thead><tr><th>模块</th><th>路径</th><th>用途</th></tr></thead>
+        <tbody>
+          <tr><td>运营看板</td><td class="mono">/</td><td>点击与发布数据、发布计划概览、客户端机器状态；支持自动刷新、全屏与字号缩放</td></tr>
+          <tr><td>主页账号</td><td class="mono">/accounts</td><td>登记 Facebook 主页与个人主页，查看所属机器与账号短链</td></tr>
+          <tr><td>剧集素材</td><td class="mono">/episodes</td><td>管理剧集、封面、视频、语言、官方推广文案与素材扫描</td></tr>
+          <tr><td>发布队列</td><td class="mono">/queue</td><td>为「账号 × 剧集」建计划、生成文案、发布或标记</td></tr>
+          <tr><td>今日发布包</td><td class="mono">/package</td><td>集中下载视频、复制文案、打开 Facebook，用于人工补发与备份</td></tr>
+          <tr><td>设置</td><td class="mono">/settings</td><td>API Token、发布策略、客户端机器凭证、邀请码与密码</td></tr>
+          <tr><td>运行日志</td><td class="mono">/logs</td><td>按机器与时间查看客户端运行日志，保留 30 天</td></tr>
+          <tr><td>用户管理</td><td class="mono">/admin/users</td><td>仅管理员：创建/停用用户、重置密码、查看全局邀请码</td></tr>
+          <tr><td>客户端下载</td><td class="mono">/download</td><td>选剧程序（拉取+上传素材）与发布程序（发布+日志）</td></tr>
+        </tbody>
+      </table>
+      <h3>数据链路</h3>
+      <ol>
+        <li>选剧程序（1 台中心机器）登录王牌智媒，拉取每部剧第 1–3 集与封面，自动上传服务端并登记剧集。</li>
+        <li>系统为「账号 × 剧集」生成推广短链与文案，短链格式为 /l/&lt;code&gt;。</li>
+        <li>发布程序（多台云电脑）用同一账号的不同机器凭证领取任务：主页有 API 授权可走 Graph API，个人主页由浏览器自动化发布。</li>
+        <li>发布时段、每日上限、发布间隔、新号限额与失败暂停全部由服务端策略下发，客户端不可本地修改。</li>
+        <li>用户点击短链后 302 跳转并入库，记录地区、User-Agent 与来源，点击按账号与剧集归因。</li>
+        <li>看板按账号与剧集展示发布量和点击，用于判断素材与账号效率；不做收入估算。</li>
+      </ol>
+      <h3>账号类型</h3>
+      <table>
+        <thead><tr><th>类型</th><th>发布方式</th><th>说明</th></tr></thead>
+        <tbody>
+          <tr><td>Facebook 主页</td><td>API 或浏览器</td><td>填写 Page ID + Page Access Token 后由服务端直接发布；未授权时由客户端浏览器发布；令牌仅显示后 4 位</td></tr>
+          <tr><td>Facebook 个人主页</td><td>客户端浏览器</td><td>FB 未开放个人主页发帖 API；可参与服务端计划与 AI 规划，由客户端浏览器自动化发布，页面标注「浏览器发布」</td></tr>
+        </tbody>
+      </table>
+      <div class="docnote">Facebook 主页与个人主页都会进入服务端账号列表、AI 规划与发布队列；Instagram 不进入。</div>
+    </div>
+
+    <div class="docsec" id="quickstart">
+      <h2>二、快速开始</h2>
+      <p class="lead">从零到发出第一条内容的完整流程。</p>
+      <ol class="steps">
+        <li>打开 <span class="mono">https://wp.1024byte.net/login</span> 登录。管理员账号为 <span class="mono">admin@wp.local</span>，初始密码由交付方提供，首次登录后请在设置页修改。</li>
+        <li>进入「主页账号」新增账号：填写名称与 URL；需要系统直接发布的 Facebook 主页再补 Page ID 与 Page Access Token；个人主页只填 URL，由发布程序浏览器发布。</li>
+        <li>在「设置 → 发布策略」确认发布时段、每日上限、发布间隔与新号限额；默认策略可直接使用，后续按风险调整。</li>
+        <li>在「运营计划」页按需创建计划模板（可限定全部或指定剧集），为每个账号选择模板并设置开始日期；不需要自动排期的账号可暂停。</li>
+        <li>在中心机器运行选剧程序：填服务器地址与 API Token，登录王牌智媒后拉取剧集、封面与前 3 集，自动上传服务端并登记剧集。</li>
+        <li>在「发布队列」为账号和剧集建计划并生成文案，检查每条短链可以正常打开。</li>
+        <li>在云电脑运行发布程序：服务器地址与 API Token 相同、机器名各不相同；登录 FB 后点「同步账号并绑定本机」，再开启 Agent 自动领取任务。</li>
+        <li>次日看看板与运行日志：点击是否入库、任务是否按策略执行，按结果调整排期与账号。</li>
+      </ol>
+    </div>
+
+    <div class="docsec" id="manual">
+      <h2>三、操作手册</h2>
+
+      <h3 id="m-account">3.1 主页账号</h3>
+      <ul>
+        <li>新增账号可选 Facebook 主页或个人主页；客户端同步时按真实类型登记（检测到主页则为「主页」），系统为每个账号生成独立短链。</li>
+        <li>Facebook 主页发布授权需要 <span class="mono">pages_manage_posts</span>、<span class="mono">pages_read_engagement</span>、<span class="mono">pages_show_list</span> 权限；令牌只保存在数据库，页面仅展示后 4 位，留空表示不修改。</li>
+        <li>停用账号后该账号不再出现在可选计划中；删除账号会连带删除它的短链、点击记录、计划与文案，操作前请确认。</li>
+        <li>客户端同步的账号会自动记录所属机器；同一账号也可由人工在页面补建，重复 URL 会幂等复用。</li>
+        <li>个人主页没有 Page ID / Token，发布列显示「浏览器发布」，只能由绑定机器的客户领取并在浏览器中完成。</li>
+      </ul>
+
+      <h3 id="m-episode">3.2 剧集素材</h3>
+      <ul>
+        <li>选剧程序固定拉取每部剧的第 1、2、3 集，统一命名为 <span class="mono">ep01.mp4 / ep02.mp4 / ep03.mp4</span>，封面固定为 <span class="mono">cover.jpg</span>，避免重复文件。</li>
+        <li>素材存储路径为 <span class="mono">assets/u&lt;用户ID&gt;/&lt;剧ID&gt;/</span>，不同用户互相不可见。</li>
+        <li>系统会自动识别剧集语言并写入语言字段，剧卡片、详情页、发布包与导出文本都会带上语言。</li>
+        <li>官方推广文案随拉取自动写入，作为生成帖文文案的基础；可在剧集详情页人工修订。</li>
+        <li>在页面手动上传或扫描素材时，上传接口必须携带有效的 <span class="mono">X-Api-Token</span> 请求头。</li>
+      </ul>
+
+      <h3 id="m-queue">3.3 发布队列</h3>
+      <ul>
+        <li>新增计划：选择主页、剧集、日期与时间；多集的剧会为每集生成独立帖子。</li>
+        <li>生成文案后可单条或整套重新生成；确认短链、语言与标签无误后再发布。</li>
+        <li>Facebook 主页账号可使用「发布到 Facebook」直接 API 发布；主页未填令牌或个人主页，交给客户端领取任务用浏览器发布并回传结果。</li>
+        <li>计划到点后是否下发由服务端策略决定：需在发布时段内、到达计划时间、账号未达当日上限、未被暂停。</li>
+        <li>计划状态依次为：待生成 → 待发布 → 已发布。发布失败会保留记录，请人工核对主页后再标记。</li>
+      </ul>
+
+      <h3 id="m-package">3.4 今日发布包</h3>
+      <ul>
+        <li>点击「一键生成今日发布包」汇总当天全部待发布内容（发布包页可随时重新生成）。</li>
+        <li>每张卡片包含封面、剧名、语言、集数、短链与完整文案，可直接下载视频、复制文案、打开 Facebook。</li>
+        <li>导出 txt 会包含语言字段，便于交接给其他运营人员执行。</li>
+        <li>发布完成后务必回到系统标记，避免重复发布与数据失真。</li>
+      </ul>
+
+      <h3 id="m-link">3.5 短链与数据</h3>
+      <ul>
+        <li>短链使用 <span class="mono">/l/&lt;code&gt;</span> 形式，访问后 302 跳转并记录地区、城市、节点、User-Agent 与来源页。</li>
+        <li>看板核心指标：今日点击、累计点击、已发布内容、发布计划概览（待生成/已生成/待发布/已发布/失败）与在线客户端；并分账号、分剧集展示发布量与点击。</li>
+        <li>看板支持 180 秒自动刷新（可暂停）、全屏查看与字号缩放；账号/待发/今日已发/失败由服务端统计，版本与在线状态来自客户端上报。</li>
+        <li>短链按「主页 × 剧」归因，是判断素材质量与账号效率的主要依据。</li>
+        <li>投放时建议把短链放在主页简介、置顶评论与视频描述中，保持每条内容对应正确短链。</li>
+      </ul>
+
+      <h3 id="m-policy">3.6 账号运营计划与发布策略</h3>
+      <ul>
+        <li>模板可选择「发布时区」（美东、美西、英国、UTC、北京）：每日时段与策略时段都按该时区解释，任务页同时显示市场时间与北京时间。</li>
+        <li>支持多套「计划模板」：每套定义名称、阶段、每日时段、发布时区与剧集范围（全部剧集或指定多部），同一模板可被多个账号复用。</li>
+        <li>时区切换：每套模板可独立选择发布时区（美东、美西、英国、UTC、北京，默认美东）。每日时段、策略发布窗口与「次日」都按该时区解释；任务写入数据库时统一转成北京时间，运营计划页同时显示市场时间与北京时间。</li>
+        <li>修改模板（包括开始日期、时段、时区、剧集范围）会清掉使用该模板账号尚未发布的自动任务，并按新设置立即重排；修改账号所选模板同理。已发布内容不受影响。</li>
+        <li>账号上线后在「运营计划」页选择模板并设置开始日期（决定当前阶段）；没有手动选择的账号默认使用「默认计划（全部剧集）」。</li>
+        <li>默认阶段 <span class="mono">3:1,7:2,14:3,0:2</span>：前 3 天每天 1 条、4–7 天 2 条、8–14 天 3 条、之后每天 2 条；默认时段 <span class="mono">10:00,20:00</span>。</li>
+        <li>系统每天自动生成次日任务：按剧集拉取顺序追更（EP01→EP02→EP03→下一部），已发布过的集自动跳过；素材不足时当日少排。</li>
+        <li>每日条数 = min(阶段条数, 策略每日上限, 新号限额)；人工在发布队列建的计划优先占当日名额，自动计划自动扣减。</li>
+        <li>发布策略在「设置 → 发布策略」统一维护，客户端每 5 分钟同步一次，本地不可修改。包含：发布时段、每账号每日上限、发布间隔区间、新号前 N 天每天上限、连续失败 N 次暂停与冷却分钟、状态上报间隔。</li>
+        <li>发布时段按账号模板所选时区判断；不在时段内时任务接口返回 <span class="mono">outside_window</span>，客户端只上报状态，不领取任务。</li>
+        <li>每日上限按账号统计当天已发布条数；新号判定依据账号创建时间，前 N 天内每天最多 N 条。</li>
+        <li>连续失败达到阈值后账号自动暂停到冷却结束；任意一次发布成功即清零失败计数。</li>
+        <li>运行日志：客户端「运行日志」页支持自动清屏，清屏前会先上传服务端，上传失败则不清屏；服务端 <span class="mono">/logs</span> 可按机器、时间筛选，保留 30 天。</li>
+        <li>状态上报始终开启、不可关闭，上报间隔由策略控制（默认 300 秒）。</li>
+      </ul>
+
+      <h3>3.7 设置与用户</h3>
+      <ul>
+        <li>API Token 用于客户端登录，重新生成后旧令牌立即失效，需要同步更新客户端配置。</li>
+        <li>API Token 与邀请码均属敏感信息，不要发到公开群聊或截图外传。</li>
+        <li>邀请码为 6 位，重新生成后旧邀请码立即失效；注册页需填写有效邀请码，未配置邀请码时注册关闭。</li>
+        <li>管理员可创建子用户、停用账号、重置密码；所有业务数据按用户完全隔离，子用户看不到他人数据。</li>
+        <li>「客户端机器凭证」列出每台机器的机器名、最近 IP、实例 ID 与最近上报时间；可重置单台机器 Token（客户端会自动重新注册）或移除记录。</li>
+        <li>多台客户端共用同一个 API Token，靠机器名区分。机器名必须唯一，同名不同实例会注册失败（409）。</li>
+      </ul>
+
+      <h3 id="m-client">3.8 客户端（选剧程序 / 发布程序）</h3>
+      <p class="lead" style="margin-bottom:8px">客户端拆成两个独立程序，共用同一服务器地址与 API Token。</p>
+      <table>
+        <thead><tr><th>程序</th><th>部署</th><th>主要功能</th></tr></thead>
+        <tbody>
+          <tr><td>选剧程序 <span class="mono">wangpai-pull.exe</span></td><td>1 台中心机器</td><td>登录王牌智媒，拉取剧集、封面与前 3 集，自动上传服务端并登记剧集；含「上传状态」与运行日志</td></tr>
+          <tr><td>发布程序 <span class="mono">wangpai-publish.exe</span></td><td>多台云电脑</td><td>本地视频库、FB 主页管理、发布计划、本机设置、Agent 自动发布、状态上报、运行日志</td></tr>
+        </tbody>
+      </table>
+      <ul>
+        <li>首次运行自动生成实例 ID，填好服务器地址与 API Token 保存后自动注册，换取该机器独立凭证；后续请求只用机器凭证，主 Token 不再随请求传输。</li>
+        <li>机器名默认取计算机名，建议按 <span class="mono">PC-01…PC-08</span> 规划；同名冲突会提示并拒绝注册，必须改为唯一名称。</li>
+        <li>发布程序登录 FB 后自动检测名下主页：有主页按主页登记，无主页登记为个人主页；点「同步账号并绑定本机」后服务端即可给该机器分配任务。</li>
+        <li>每个 Facebook 账号使用独立浏览器环境目录，避免串号；发布失败截图保存在 <span class="mono">.state/screenshots/</span>。</li>
+        <li>同一账号两条任务之间按策略随机等待；新号限额、每日上限与失败暂停由服务端拦截，客户端无法绕过。</li>
+        <li>手动发布窗口：客户端「手动发布」用云电脑本机时区判断（通常为北京时间），与服务端自动任务的市场时区可能不同。自动任务不受影响；手动发布前请以运营计划页显示的市场时间/北京时间为准。</li>
+        <li>程序目录内的 <span class="mono">config.json</span>、<span class="mono">.state</span> 与 <span class="mono">downloads</span> 需整体备份与迁移，不要只拷 exe。</li>
+        <li>自动更新按角色读取 <span class="mono">version.json</span> 的 <span class="mono">publish</span> / <span class="mono">pull</span> 条目，各自替换并重启；两个程序都从「客户端下载」页获取。</li>
+      </ul>
+
+      <h3 id="m-faq">3.9 故障排查</h3>
+      <table>
+        <thead><tr><th>现象</th><th>常见原因</th><th>处理方式</th></tr></thead>
+        <tbody>
+          <tr><td>点登录王牌智媒后浏览器启动失败，提示 executable doesn't exist</td><td>系统环境变量 PLAYWRIGHT_BROWSERS_PATH 被设为 0</td><td>升级到最新客户端；或删除该环境变量并点「修复浏览器」</td></tr>
+          <tr><td>识别主页失败：name 'log' is not defined</td><td>旧版本缺陷</td><td>升级到 2026-12-09.7 及以上版本</td></tr>
+          <tr><td>账号同步后看不到主页</td><td>账号没有创建过公共主页</td><td>无主页会自动登记为个人主页；在发布程序重新登录 FB 后点「同步账号并绑定本机」</td></tr>
+          <tr><td>Reel 创建窗口一直显示载入</td><td>短时间内频繁创建/删除触发平台临时限制</td><td>停止操作 30–60 分钟，降低当日发布量</td></tr>
+          <tr><td>程序显示发布成功但主页没有内容</td><td>发布后的推广弹窗未关闭</td><td>点击「稍後再說」关闭弹窗；新版客户端已自动处理</td></tr>
+          <tr><td>客户端接口返回 401</td><td>主 Token 被重置，或机器 Token 在设置页被重置</td><td>升级到 2026-12-10.3 及以上，客户端会自动重新注册；仍失败则重新保存主 Token</td></tr>
+          <tr><td>提示「机器名已被其他实例占用」</td><td>两台机器用了同一个机器名</td><td>改成唯一机器名（如 PC-01…PC-08）后保存，会自动重新注册</td></tr>
+          <tr><td>点【登录王牌智媒】没有反应</td><td>旧版按钮状态缺陷</td><td>升级到 2026-12-10.4 及以上</td></tr>
+          <tr><td>计划到点但客户端不领任务</td><td>不在发布时段、未到计划时间、达到每日/新号上限，或账号被暂停</td><td>核对设置页策略与运行日志；新号前 3 天每天 1 条属正常</td></tr>
+          <tr><td>运营计划没有生成明日任务</td><td>计划被暂停、账号无可用素材、时段不在策略窗口内</td><td>在「运营计划」页恢复计划、补充素材或调整时段；可手动点「生成明日」</td></tr>
+          <tr><td>改了模板时区，明天的任务时间没变</td><td>保存模板会清掉未发布的自动任务并重排，但页面/客户端有缓存</td><td>刷新运营计划页确认；仍未更新时点一次「生成明日」</td></tr>
+          <tr><td>手动发布提示不在发布时段</td><td>手动发布按云电脑本机时区判断，不是模板的市场时区</td><td>核对本机时区与策略时段；以运营计划页显示的市场时间为准，或改用自动任务</td></tr>
+          <tr><td>看板机器数据与客户端不一致</td><td>旧版看板显示客户端本地上报值</td><td>服务端升级后账号/待发/已发/失败均由服务端统计，刷新即可</td></tr>
+          <tr><td>大视频上传失败</td><td>单次请求体上限约 100MB</td><td>压缩视频或使用客户端本地上传与发布</td></tr>
+          <tr><td>发布后账号被限流或要求验证</td><td>操作频率过高或环境异常</td><td>立即暂停自动化，按养号规范降频并人工完成验证</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="docsec" id="ops">
+      <h2>四、运营方案</h2>
+      <p class="lead">以「有效点击」为北极星指标，用账号矩阵放大内容供给，用短链归因持续淘汰低效素材。</p>
+
+      <h3>4.1 目标与指标</h3>
+      <table>
+        <thead><tr><th>层级</th><th>指标</th><th>参考目标</th></tr></thead>
+        <tbody>
+          <tr><td>北极星</td><td>有效点击（短链入库且停留符合预期）</td><td>按周环比增长 10%–20%</td></tr>
+          <tr><td>供给</td><td>日发布条数、账号活跃率</td><td>活跃账号占比 ≥ 80%</td></tr>
+          <tr><td>质量</td><td>发布成功率、点击率（点击/曝光）</td><td>发布成功率 ≥ 95%</td></tr>
+          <tr><td>风险</td><td>限流率、封号率、验证触发次数</td><td>周封号率 &lt; 5%</td></tr>
+        </tbody>
+      </table>
+
+      <h3>4.2 账号矩阵</h3>
+      <ul>
+        <li>起步阶段一部主推剧配 1–2 个账号，验证内容与发布时间后再横向复制。</li>
+        <li>服务端统一管理 FB 主页与个人主页：主页有授权走 API，未授权与个人主页由客户端浏览器自动化发布。</li>
+        <li>一个账号一套独立浏览器环境与网络地区，避免同 IP 批量注册、批量发布。</li>
+        <li>账号定位区分：主号做全集追更，辅号做单集切片、混剪或同类型剧合集，避免内容完全同质。</li>
+      </ul>
+
+      <h3>4.3 内容排期</h3>
+      <table>
+        <thead><tr><th>时段（目标市场当地）</th><th>动作</th></tr></thead>
+        <tbody>
+          <tr><td>08:00–10:00</td><td>发布 1 条轻量内容，测试当日流量与账号状态</td></tr>
+          <tr><td>12:00–14:00</td><td>发布主推剧第 1 集钩子内容，重点维护评论</td></tr>
+          <tr><td>19:00–23:00</td><td>黄金时段，发布 1–2 条追更或高潮片段，投放短链</td></tr>
+          <tr><td>次日</td><td>复盘点击与评论，淘汰低于基准的素材</td></tr>
+        </tbody>
+      </table>
+
+      <h3>4.4 内容与文案</h3>
+      <ul>
+        <li>前 3 秒必须出现冲突、反转或强情绪钩子，封面统一风格并保留剧名信息。</li>
+        <li>前 3 集可连发建立追更预期，之后按日更或隔日更节奏推进。</li>
+        <li>文案语言与剧集语言一致：首行钩子，中间 2–3 行剧情，结尾引导点击主页短链，附 3–5 个相关话题。</li>
+        <li>避免夸大收益、虚假承诺与敏感题材；不同账号不要复制粘贴完全相同的文案。</li>
+      </ul>
+
+      <h3>4.5 转化与复盘</h3>
+      <ul>
+        <li>转化路径：短视频 → 主页/个人主页 → 简介或置顶评论短链 → 落地页 → 付费。</li>
+        <li>每条内容使用对应账号与剧集的短链，避免混用导致归因失真。</li>
+        <li>日检查：发布是否成功、短链是否可打开、评论是否有负面反馈。</li>
+        <li>周复盘：按账号与剧集对比点击，连续 7 天零点击的素材或账号暂停并整改。</li>
+        <li>月评估：核算单账号产出与风险，决定扩号、换剧或收缩。</li>
+      </ul>
+
+      <h3>4.6 阶段目标</h3>
+      <table>
+        <thead><tr><th>阶段</th><th>重点</th><th>产出</th></tr></thead>
+        <tbody>
+          <tr><td>第 1–30 天</td><td>跑通流程、完成养号、沉淀首批素材</td><td>3–5 个稳定账号，发布成功率 ≥ 90%</td></tr>
+          <tr><td>第 31–60 天</td><td>放大有效素材，建立日更排期</td><td>单账号日均 2–3 条，点击周环比增长</td></tr>
+          <tr><td>第 61–90 天</td><td>矩阵复制与风险控制</td><td>账号梯队稳定，形成可复用的素材库与文案模板</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="docsec" id="notice">
+      <h2>五、注意事项</h2>
+      <div class="docwarn"><strong>合规红线：</strong>仅使用获得授权的剧集素材与推广链接，不发布违规、侵权、虚假或诱导性内容。账号因违规被封无法通过技术手段恢复。</div>
+      <ul>
+        <li><strong>账号安全：</strong>使用强密码并开启二次验证；不在公共电脑登录；API Token 与邀请码仅限内部传递，人员离职及时修改密码与重置 Token。</li>
+        <li><strong>操作节奏：</strong>新账号前 3 天按策略每天最多 1 条；发布间隔、每日上限与失败暂停以服务端策略为准；避免短时间大量关注、点赞、建主页或反复删除内容。</li>
+        <li><strong>技术边界：</strong>单次上传请求体上限约 100MB，超大视频请压缩或走客户端；Facebook Reel 时长上限 3 分钟；触发临时限制需等待 30–60 分钟。</li>
+        <li><strong>发布质检：</strong>系统状态不能替代真实校验，发布后抽查主页是否真实存在内容，尤其是客户端自动化发布的任务。</li>
+        <li><strong>数据管理：</strong>主管理员账号只用于管理与授权，日常运营使用子用户；不同用户数据相互隔离，不要共用账号。</li>
+        <li><strong>对外口径：</strong>页面与对外材料不展示底层技术栈信息，不承诺具体收益。</li>
+        <li><strong>版本更新：</strong>选剧程序、发布程序与网页端都保持最新版本；旧版本可能存在已修复的登录无响应、机器凭证与主页识别问题。</li>
+      </ul>
+    </div>
+
+    <div class="docsec" id="fb">
+      <h2>六、Facebook 养号规范</h2>
+      <p class="lead">养号的核心是「像真人一样稳定使用」：环境固定、资料完整、行为渐进、内容合规。</p>
+
+      <h3>6.1 环境与设备</h3>
+      <ul>
+        <li>一个 Facebook 账号对应一个独立浏览器环境（profile）与固定网络地区，不与其他账号混用。</li>
+        <li>尽量固定设备与登录地点，避免频繁切换 IP、时区或语言；不要频繁清理 Cookie 导致反复触发验证。</li>
+        <li>同一账号避免多设备同时在线；确需切换时先退出旧设备。</li>
+      </ul>
+
+      <h3>6.2 资料完善</h3>
+      <ul>
+        <li>头像、封面、简介、分类完整，名称与内容定位一致；主页名称与简介使用英文。</li>
+        <li>自动创建主页时主题固定为短剧，分类固定为 Reel creator，简介固定为「Daily picks of trending overseas short dramas. New episodes every day.」</li>
+        <li>每个 Facebook 账号每天最多创建 1 个主页；遇到验证码、手机验证或身份确认时暂停，等待人工完成，不自动重试。</li>
+      </ul>
+
+      <h3>6.3 分阶段养号</h3>
+      <table>
+        <thead><tr><th>阶段</th><th>时间</th><th>每日动作</th><th>发布量</th></tr></thead>
+        <tbody>
+          <tr><td>冷启动</td><td>第 1–3 天</td><td>登录浏览 10–15 分钟，完善资料，不发布</td><td>0 条</td></tr>
+          <tr><td>适应期</td><td>第 4–7 天</td><td>浏览同领域内容，点赞/关注 3–5 个，发布 1 条低风险内容</td><td>1 条</td></tr>
+          <tr><td>成长期</td><td>第 2–3 周</td><td>正常互动 10–15 次，稳定发布 Reel</td><td>1–2 条</td></tr>
+          <tr><td>稳定期</td><td>第 4 周起</td><td>维持互动，按排期放量，周增幅不超过 30%</td><td>2–3 条</td></tr>
+        </tbody>
+      </table>
+
+      <h3>6.4 行为配额（单账号每日参考）</h3>
+      <table>
+        <thead><tr><th>动作</th><th>建议上限</th><th>说明</th></tr></thead>
+        <tbody>
+          <tr><td>点赞 / 表情</td><td>20–30 次</td><td>分散在不同时段，不集中刷</td></tr>
+          <tr><td>评论</td><td>5–10 条</td><td>与内容相关，避免模板化复制</td></tr>
+          <tr><td>关注</td><td>5–10 个</td><td>优先同领域账号</td></tr>
+          <tr><td>发布 Reel / 帖子</td><td>2–3 条</td><td>间隔 2 小时以上</td></tr>
+          <tr><td>创建主页</td><td>1 个</td><td>仅在确有需要时创建</td></tr>
+          <tr><td>修改资料</td><td>尽量不修改</td><td>频繁改名改图易触发审核</td></tr>
+        </tbody>
+      </table>
+
+      <h3>6.5 内容规范</h3>
+      <ul>
+        <li>使用已授权素材，竖屏 9:16，单条 3 分钟以内，封面清晰、字幕完整。</li>
+        <li>文案使用目标市场语言，钩子明确，话题标签 3–5 个，外链不超过 1 条。</li>
+        <li>同一素材在不同账号间调整封面、剪辑顺序与文案，避免被判定为重复内容。</li>
+        <li>不发布政治、暴力、色情、赌博等敏感内容，不使用误导性标题与虚假承诺。</li>
+      </ul>
+
+      <h3>6.6 红线行为</h3>
+      <ul>
+        <li>不购买账号、不买卖粉丝、不使用刷量或群控工具制造虚假互动。</li>
+        <li>不在同一环境登录多个账号，不频繁切换 IP 或设备指纹。</li>
+        <li>不批量复制相同文案、相同视频、相同链接进行刷屏。</li>
+        <li>不短时间内大量建主页、删内容、改资料或重复提交验证。</li>
+      </ul>
+
+      <h3>6.7 风险信号与处置</h3>
+      <table>
+        <thead><tr><th>信号</th><th>处置</th></tr></thead>
+        <tbody>
+          <tr><td>出现验证码、手机验证、身份确认</td><td>立即暂停自动化，人工完成验证，当天不再批量操作</td></tr>
+          <tr><td>内容触达骤降、Reel 无法创建</td><td>降频 3–7 天，仅浏览与轻度互动，暂停新主页创建</td></tr>
+          <tr><td>主页消失或被下架</td><td>通过 Meta Business Suite 核查管理员权限与违规通知，不反复重建</td></tr>
+          <tr><td>账号被限制或封禁</td><td>通过官方渠道申诉；同一环境不立即登录其他账号</td></tr>
+        </tbody>
+      </table>
+      <div class="docok">低风险测试建议：单账号固定环境与 IP，每日登录检查不超过 1–2 次，操作间隔 10–30 分钟，避免频繁重建浏览器环境。</div>
+    </div>
+
+    <div class="docsec" id="checklist">
+      <h2>七、检查清单</h2>
+      <h3>每日</h3>
+      <ul>
+        <li>账号是否全部正常登录，是否有验证/限流提示。</li>
+        <li>今日发布包是否生成，视频、文案、短链是否齐全。</li>
+        <li>发布后抽查主页是否真实出现内容，失败任务是否补发或标记。</li>
+        <li>看板今日点击是否入库，异常账号是否暂停。</li>
+      </ul>
+      <h3>每周</h3>
+      <ul>
+        <li>按账号与剧集对比点击，淘汰连续 7 天零点击的素材。</li>
+        <li>检查客户端版本、浏览器环境与日志截图，清理失败任务。</li>
+        <li>复核账号安全：密码强度、二次验证、Token 使用范围。</li>
+      </ul>
+      <h3>每月</h3>
+      <ul>
+        <li>核算单账号产出与风险，制定扩号或收缩计划。</li>
+        <li>备份素材与文案模板，更新剧集库与推广链接。</li>
+        <li>回顾违规记录与封号原因，修订养号与发布节奏。</li>
+      </ul>
+      <div class="docnote">本手册随系统功能更新而调整；遇到未覆盖的问题，先保证账号安全，再排查素材、网络与版本因素。</div>
+    </div>
+  </div>
+</div>
+`;
+  return page("操作手册", "/manual", body, user);
+}
+
+// ---------------------------------------------------------------- 账号运营计划
+export async function viewAccountPlans(env: Env, user: User, note = ""): Promise<string> {
+  const db = env.DB;
+  const today = todayStr();
+  const policy = await getPublishPolicy(db, user.id);
+  const templates = await db
+    .prepare("SELECT * FROM plan_templates WHERE user_id=? ORDER BY id")
+    .bind(user.id)
+    .all<{
+      id: number;
+      name: string;
+      stages: string;
+      daily_slots: string;
+      drama_scope: string;
+      drama_ids: string;
+      timezone: string;
+    }>();
+  const episodes = await db
+    .prepare("SELECT id, title, external_id FROM episodes WHERE user_id=? ORDER BY created_at, id")
+    .bind(user.id)
+    .all<{ id: number; title: string; external_id: string | null }>();
+  const templateIds = new Map(templates.results.map((t) => [t.id, t]));
+
+  const dramaBoxes = (t: { drama_ids: string }, key: string) => {
+    let picked: number[] = [];
+    try {
+      const parsed = JSON.parse(t.drama_ids || "[]");
+      if (Array.isArray(parsed)) picked = parsed.map((v) => Number(v));
+    } catch {
+      picked = [];
+    }
+    const items = episodes.results
+      .map(
+        (ep) =>
+          `<label><input type="checkbox" name="drama_ids" value="${ep.id}"${picked.includes(ep.id) ? " checked" : ""}>` +
+          `${e(ep.title)} <span class="muted mono" style="font-size:11px">${e(ep.external_id || "")}</span></label>`,
+      )
+      .join("");
+    return (
+      `<details class="ms" id="${key}" data-ms><summary data-ms-summary>` +
+      `${picked.length ? `已选 ${picked.length} 部剧` : "选择剧集"}</summary>` +
+      `<div class="ms-panel">${items || '<span class="muted">还没有剧集素材</span>'}</div></details>`
+    );
+  };
+
+  const templateForms =
+    templates.results
+      .map(
+        (t) =>
+          `<form method="post" action="/plan-templates" class="card" style="margin-bottom:12px">` +
+          `<input type="hidden" name="id" value="${t.id}">` +
+          `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">` +
+          `<div><label>模板名称</label><input name="name" value="${e(t.name)}" style="width:200px" required></div>` +
+          `<div><label>阶段</label><input name="stages" value="${e(t.stages)}" style="width:170px"></div>` +
+          `<div><label>每日时段</label><input name="daily_slots" value="${e(t.daily_slots)}" style="width:130px"></div>` +
+          `<div><label>发布时区</label><select name="timezone">` +
+          PUBLISH_TIMEZONES.map(
+            ([v, label]) =>
+              `<option value="${v}"${(t.timezone || "America/New_York") === v ? " selected" : ""}>${label}</option>`,
+          ).join("") +
+          `</select></div>` +
+          `<div><label>剧集范围</label><select name="drama_scope" data-scope="ms-${t.id}">` +
+          `<option value="all"${t.drama_scope === "selected" ? "" : " selected"}>全部剧集</option>` +
+          `<option value="selected"${t.drama_scope === "selected" ? " selected" : ""}>指定剧集</option>` +
+          `</select></div>` +
+          `<button class="btn sm" type="submit">保存模板</button>` +
+          `<button class="btn sm" type="submit" name="action" value="delete">删除</button>` +
+          `</div><div style="margin-top:8px;display:flex;gap:10px;align-items:center">` +
+          `<span class="muted" style="font-size:12px">指定剧集</span>${dramaBoxes(t, `ms-${t.id}`)}</div></form>`,
+      )
+      .join("") || "";
+  const createForm =
+    `<form method="post" action="/plan-templates" class="card" style="border-style:dashed">` +
+    `<h2>新建计划模板</h2>` +
+    `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">` +
+    `<div><label>模板名称</label><input name="name" placeholder="如 新号养号计划" style="width:200px" required></div>` +
+    `<div><label>阶段</label><input name="stages" value="${e(DEFAULT_PLAN_STAGES)}" style="width:170px"></div>` +
+    `<div><label>每日时段</label><input name="daily_slots" value="${e(DEFAULT_PLAN_SLOTS)}" style="width:130px"></div>` +
+    `<div><label>发布时区</label><select name="timezone">` +
+    PUBLISH_TIMEZONES.map(
+      ([v, label]) => `<option value="${v}"${v === "America/New_York" ? " selected" : ""}>${label}</option>`,
+    ).join("") +
+    `</select></div>` +
+    `<div><label>剧集范围</label><select name="drama_scope" data-scope="ms-new"><option value="all">全部剧集</option>` +
+    `<option value="selected">指定剧集</option></select></div>` +
+    `<button class="btn sm" type="submit">创建模板</button>` +
+    `</div><div style="margin-top:8px;display:flex;gap:10px;align-items:center">` +
+    `<span class="muted" style="font-size:12px">指定剧集</span>${dramaBoxes({ drama_ids: "[]" }, "ms-new")}</div></form>`;
+
+  const accounts = await db
+    .prepare(
+      "SELECT a.id, a.name, a.machine, a.created_at, ap.status AS plan_status, ap.start_date," +
+        " ap.template_id, ap.last_generated, COALESCE(NULLIF(t.stages,''),ap.stages) AS stages," +
+        " t.timezone AS template_tz," +
+        " (SELECT MIN(pl.scheduled_at) FROM plans pl WHERE pl.account_id=a.id" +
+        "   AND pl.note LIKE '自动计划%' AND pl.scheduled_at>?) AS next_auto_at" +
+        " FROM accounts a LEFT JOIN account_plans ap ON ap.account_id=a.id AND ap.user_id=a.user_id" +
+        " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
+        " WHERE a.user_id=? AND a.status='active' AND a.platform IN ('facebook','facebook_profile')" +
+        " ORDER BY a.id",
+    )
+    .bind(nowTs(), user.id)
+    .all<{
+      id: number;
+      name: string;
+      machine: string;
+      created_at: string;
+      plan_status: string | null;
+      start_date: string | null;
+      template_id: number | null;
+      last_generated: string | null;
+      stages: string | null;
+      template_tz: string | null;
+      next_auto_at: string | null;
+    }>();
+  const published = await db
+    .prepare(
+      "SELECT account_id, COUNT(*) AS c FROM posts WHERE user_id=? AND status='published'" +
+        " AND substr(published_at,1,10)=? GROUP BY account_id",
+    )
+    .bind(user.id, today)
+    .all<{ account_id: number; c: number }>();
+  const publishedMap = new Map(published.results.map((r) => [r.account_id, r.c]));
+
+  const tzNames = new Map(PUBLISH_TIMEZONES);
+  const rows =
+    accounts.results
+      .map((a) => {
+        const start = (a.start_date || a.created_at.slice(0, 10)).slice(0, 10);
+        const active = (a.plan_status || "active") === "active";
+        const tpl = a.template_id ? templateIds.get(a.template_id) : undefined;
+        const stages = tpl?.stages || a.stages || DEFAULT_PLAN_STAGES;
+        const target = Math.min(
+          stageDaily(stages, planDayNo(start, today)),
+          accountDailyLimitOn(policy, a.created_at, today),
+        );
+        const done = publishedMap.get(a.id) ?? 0;
+        const tz = a.template_tz || "Asia/Shanghai";
+        const nextBj = a.next_auto_at || "";
+        const nextMarket = nextBj ? beijingToMarketText(nextBj, tz) : "";
+        const options = templates.results
+          .map(
+            (t) =>
+              `<option value="${t.id}"${t.id === a.template_id ? " selected" : ""}>` +
+              `${e(t.name)} · ${e(tzNames.get(t.timezone) || t.timezone)}</option>`,
+          )
+          .join("");
+        return (
+          `<tr id="acc${a.id}"><td>${e(a.name)}<div class="muted" style="font-size:12px">${e(a.machine || "未绑定机器")}</div></td>` +
+          `<td>${active ? '<span class="dot on"></span>启用' : '<span class="dot off"></span>暂停'}</td>` +
+          `<td><form method="post" action="/account-plans" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">` +
+          `<input type="hidden" name="account_id" value="${a.id}">` +
+          `<select name="template_id" style="min-width:180px">${options}</select>` +
+          `<input name="start_date" type="date" value="${e(start)}" style="width:140px">` +
+          `<button class="btn sm" type="submit" name="action" value="save">应用</button>` +
+          `<button class="btn sm" type="submit" name="action" value="${active ? "pause" : "resume"}">${active ? "暂停" : "恢复"}</button>` +
+          `<button class="btn sm" type="submit" name="action" value="generate">生成明日</button>` +
+          `</form></td>` +
+          `<td class="mono">${done}/${Math.max(0, target)}<div class="muted" style="font-size:11px">第 ${planDayNo(start, today)} 天</div></td>` +
+          `<td class="mono">${nextBj ? `${e(nextMarket)}<div class="muted" style="font-size:11px">北京 ${e(nextBj.replace("T", " ").slice(5, 16))}</div>` : "待生成"}</td></tr>`
+        );
+      })
+      .join("") ||
+    '<tr><td colspan="5" class="muted">还没有 Facebook 账号，先在「主页账号」新增或由客户端同步。</td></tr>';
+
+  const body = `
+<h1>账号运营计划</h1>
+<div class="sub">多套计划模板按阶段自动排期；每个账号选择一套，剧集可限定全部或指定几部</div>
+${note ? `<div class="card" style="border-color:var(--gold)">${e(note)}</div>` : ""}
+<div class="card">
+  <h2>计划模板</h2>
+  <div class="muted" style="font-size:12px;margin-bottom:8px">
+    阶段格式 <span class="mono">3:1,7:2,14:3,0:2</span>（第 1–3 天每天 1 条、4–7 天 2 条、8–14 天 3 条、之后每天 2 条）；
+    时段按服务器时间（Asia/Shanghai），需落在策略发布窗口内。勾选指定剧集后才按所选范围追更。
+  </div>
+  ${templateForms}
+  ${createForm}
+</div>
+<div class="card">
+  <h2>账号计划</h2>
+  <div style="overflow-x:auto">
+  <table><thead><tr><th>账号</th><th>状态</th><th>计划模板 / 开始日期</th><th>今日完成/目标</th><th>下一条自动任务</th></tr></thead>
+  <tbody>${rows}</tbody></table>
+  </div>
+</div>
+<div class="card">
+  <h2>规则说明</h2>
+  <ul class="muted" style="font-size:13px;line-height:1.8">
+    <li>每日条数 = min(阶段条数, 策略每日上限, 新号限额)；新号天数与上限在「设置 → 发布策略」。</li>
+    <li>时段按模板选择的「发布时区」解释，任务列表同时显示市场时间与北京时间；策略时段也按该时区生效。</li>
+    <li>内容优先续更该账号最近发布的剧，再按拉取顺序切换；已发过的集自动跳过。</li>
+    <li>模板选「指定剧集」时只在勾选的剧内追更；切换模板会清掉尚未发布的自动任务并立即重排。</li>
+    <li>账号在策略中被暂停时，计划仍会排期但不下发；失败任务保持待重试。</li>
+    <li>人工在「发布队列」建的计划优先占用当日名额，自动计划会自动扣减，避免超发。</li>
+  </ul>
+</div>
+<script>
+(function(){
+  function sync(ms){
+    var n=ms.querySelectorAll('input[type=checkbox]:checked').length;
+    var s=ms.querySelector('[data-ms-summary]');
+    if(s) s.textContent=n?('已选 '+n+' 部剧'):'选择剧集';
+  }
+  document.querySelectorAll('[data-ms]').forEach(function(ms){
+    sync(ms);
+    ms.addEventListener('change',function(){sync(ms);});
+    ms.addEventListener('toggle',function(){sync(ms);});
+    document.addEventListener('click',function(ev){ if(ms.open && !ms.contains(ev.target)) ms.open=false; });
+  });
+  document.querySelectorAll('select[data-scope]').forEach(function(sel){
+    var target=document.getElementById(sel.getAttribute('data-scope'));
+    function toggle(){ if(target) target.style.display=sel.value==='selected'?'':'none'; }
+    sel.addEventListener('change',toggle); toggle();
+  });
+})();
+</script>`;
+  return page("账号运营计划", "/account-plans", body, user);
+}
+
+// ---------------------------------------------------------------- 运行日志
+export async function viewLogs(
+  env: Env,
+  user: User,
+  params: URLSearchParams,
+): Promise<string> {
+  const machine = (params.get("machine") ?? "").trim();
+  const role = (params.get("role") ?? "").trim();
+  const date = (params.get("date") ?? "").trim();
+  const q = (params.get("q") ?? "").trim();
+  const pageNo = Math.max(1, Number.parseInt(params.get("page") ?? "1", 10) || 1);
+
+  const where = ["user_id=?"];
+  const binds: unknown[] = [user.id];
+  if (machine) {
+    where.push("machine=?");
+    binds.push(machine);
+  }
+  if (role) {
+    where.push("role=?");
+    binds.push(role);
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    where.push("substr(ts,1,10)=?");
+    binds.push(date);
+  }
+  if (q) {
+    where.push("msg LIKE ?");
+    binds.push(`%${q}%`);
+  }
+  const clause = where.join(" AND ");
+  const total = await env.DB.prepare(`SELECT COUNT(*) AS c FROM client_logs WHERE ${clause}`)
+    .bind(...binds)
+    .first<{ c: number }>();
+  const rows = await env.DB.prepare(
+    `SELECT machine,role,version,ts,level,msg FROM client_logs WHERE ${clause}` +
+      " ORDER BY id DESC LIMIT 200 OFFSET ?",
+  )
+    .bind(...binds, (pageNo - 1) * 200)
+    .all<{ machine: string; role: string; version: string; ts: string; level: string; msg: string }>();
+
+  const trs =
+    rows.results
+      .map(
+        (r) =>
+          `<tr><td class="mono">${e(r.ts)}</td><td>${e(r.machine)}</td>` +
+          `<td>${e(r.role)}</td><td>${e(r.level)}</td>` +
+          `<td class="mono" style="white-space:pre-wrap;max-width:760px">${e(r.msg)}</td></tr>`,
+      )
+      .join("") || '<tr><td colspan="5" class="muted">没有符合条件的日志。</td></tr>';
+
+  const totalCount = total?.c ?? 0;
+  const pages = Math.max(1, Math.ceil(totalCount / 200));
+  const mk = (p: number) => {
+    const u = new URLSearchParams();
+    if (machine) u.set("machine", machine);
+    if (role) u.set("role", role);
+    if (date) u.set("date", date);
+    if (q) u.set("q", q);
+    u.set("page", String(p));
+    return u.toString();
+  };
+
+  const body = `
+${banner()}
+<h1>运行日志</h1>
+<div class="sub">客户端日志上传后保存在服务端，保留 30 天；共 ${totalCount} 条，当前第 ${pageNo}/${pages} 页。</div>
+<div class="card">
+  <form method="get" action="/logs">
+    <div class="formrow">
+      <div><label>机器名</label><input name="machine" value="${e(machine)}" placeholder="DESKTOP-..."></div>
+      <div><label>程序</label><select name="role">
+        <option value="">全部</option>
+        <option value="publish"${role === "publish" ? " selected" : ""}>发布程序</option>
+        <option value="pull"${role === "pull" ? " selected" : ""}>选剧程序</option>
+      </select></div>
+      <div><label>日期</label><input name="date" type="date" value="${e(date)}"></div>
+      <div><label>关键词</label><input name="q" value="${e(q)}" placeholder="错误 / 任务 / 发布"></div>
+    </div>
+    <div class="actions"><button class="btn primary" type="submit">查询</button>
+      <a class="btn" href="/logs">重置</a></div>
+  </form>
+</div>
+<div class="card nopad">
+  <table><thead><tr><th>时间</th><th>机器</th><th>程序</th><th>级别</th><th>内容</th></tr></thead>
+  <tbody>${trs}</tbody></table>
+</div>
+<div class="actions">
+  ${pageNo > 1 ? `<a class="btn sm" href="/logs?${mk(pageNo - 1)}">上一页</a>` : ""}
+  ${pageNo < pages ? `<a class="btn sm" href="/logs?${mk(pageNo + 1)}">下一页</a>` : ""}
+</div>
+`;
+  return page("运行日志", "/logs", body, user);
+}

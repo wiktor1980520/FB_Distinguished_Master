@@ -1,0 +1,5459 @@
+﻿#!/usr/bin/env python3
+"""海外短剧分发客户端（Windows 桌面 GUI，本地模式）
+
+本地拉取素材 → 自动入库 → 生成本地文案队列 → 浏览器自动发布 Facebook Reel。
+
+依赖：
+  python -m pip install playwright
+  python -m playwright install chromium
+  （可选）ffmpeg，用于把 m3u8 合并成 mp4
+
+运行：
+  python wangpai_client.py
+"""
+import json
+import os
+import queue
+import random
+import re
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import webbrowser
+from pathlib import Path
+from tkinter import messagebox, scrolledtext, ttk
+
+BASE_DIR = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent
+)
+# 固定 Playwright 浏览器目录。部分机器设置了 PLAYWRIGHT_BROWSERS_PATH=0，
+# Playwright 会去 exe 的临时解压目录（_MEI...）找浏览器，导致
+# 「Executable doesn't exist at ...\_MEI...\chrome.exe」。
+PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) / "ms-playwright"
+os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
+APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
+ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
+CLIENT_VERSION = "2026-12-10.5"
+STATE_PATH = BASE_DIR / ".state" / "auth.json"
+FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
+FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
+PAGE_CREATE_STATE = BASE_DIR / ".state" / "page_creation.json"
+PROFILE_CACHE = BASE_DIR / ".state" / "profile.json"
+DOWNLOAD_DIR = BASE_DIR / "downloads"
+CONFIG_PATH = BASE_DIR / "config.json"
+LOCAL_DB = BASE_DIR / ".state" / "wangpai.db"
+POLICY_PATH = BASE_DIR / ".state" / "policy.json"
+LOG_DIR = BASE_DIR / ".state" / "logs"
+LOG_PENDING = LOG_DIR / "pending.jsonl"
+LOG_UI_MAX_LINES = 2000
+LOG_FILE_MAX_BYTES = 2 * 1024 * 1024
+
+PLATFORM_LABELS = {
+    "facebook_profile": "FB 个人主页",
+    "facebook_page": "FB 主页（已建）",
+}
+ACCOUNT_STATUS_LABELS = {
+    "active": "正常",
+    "invalid": "不可用",
+    "login_required": "登录失效",
+}
+POST_STATUS_LABELS = {
+    "draft": "待发布",
+    "published": "已发布",
+    "failed": "失败",
+}
+
+DEFAULT_BASE = "https://wp.1024byte.net"
+UPDATE_URL = f"{DEFAULT_BASE}/download/version.json"
+UPDATE_PY_URL = f"{DEFAULT_BASE}/download/wangpai_client.py"
+
+
+def update_exe_url(role: str | None = None) -> str:
+    """两个 exe 各自的更新地址。"""
+    return f"{DEFAULT_BASE}/download/wangpai-{role or APP_ROLE}.exe"
+MACHINE_NAME = (os.environ.get("COMPUTERNAME") or socket.gethostname()).strip() or "unknown"
+LOGIN_URL = "https://haiwai.yd126.com/"
+HOME_URL = "https://haiwai.yd126.com/h5/next/abroad/home"
+DETAIL_URL = "https://haiwai.yd126.com/h5/next/abroad/taskDetail?id={id}&taskType=1"
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+MEDIA_EXT = (".mp4", ".mov", ".m4v", ".webm", ".m3u8", ".jpg", ".jpeg", ".png", ".webp")
+IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp")
+VIDEO_EXT = (".mp4", ".mov", ".m4v", ".webm")
+EPISODES = (1, 2, 3)  # 每部剧固定拉取前 3 集
+BAD_HOSTS = (
+    "arms-retcode",
+    "alicdn.com",
+    "google-analytics",
+    "googletagmanager",
+    "doubleclick",
+    "baidu.com",
+    "sentry",
+    "hotjar",
+    "facebook.com",
+)
+BAD_WORDS = (
+    "logo",
+    "icon",
+    "avatar",
+    "sprite",
+    "qrcode",
+    "qr_",
+    "favicon",
+    "loading",
+    "placeholder",
+    "r.png",
+    "pixel",
+    "/_next/static/",
+)
+MIN_IMAGE_BYTES = 15000
+CT_EXT = {
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/quicktime": ".mov",
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "application/vnd.apple.mpegurl": ".m3u8",
+}
+
+try:
+    import tkinter as _tk  # noqa: F401
+except ImportError:  # pragma: no cover
+    raise SystemExit("当前 Python 未包含 tkinter，请安装带 Tk 的 Python。")
+
+LOGIN_HINT = (
+    "没有保存的登录态。请先点【登录王牌智媒】，在弹出的浏览器里登录，\n"
+    "然后回到本窗口点【已登录，保存登录态】。"
+)
+
+
+# ---------------------------------------------------------------- 工具
+def is_candidate(url: str) -> bool:
+    low = url.lower().split("?")[0]
+    if any(h in low for h in BAD_HOSTS) or any(w in low for w in BAD_WORDS):
+        return False
+    if low.endswith(MEDIA_EXT):
+        return True
+    return any(k in low for k in ("/video/", "/videos/", "/cover/", "/poster/", "/material/"))
+
+
+def normalize_fb_url(raw: str) -> str:
+    """FB 主页 URL 归一化，与服务端保持一致的幂等口径。"""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    try:
+        u = urllib.parse.urlparse(text)
+        if not u.scheme or not u.netloc:
+            return text.rstrip("/")
+        if u.path.rstrip("/") == "/profile.php":
+            pid = urllib.parse.parse_qs(u.query).get("id", [""])[0]
+            return f"{u.scheme}://{u.netloc}/profile.php" + (f"?id={pid}" if pid else "")
+        return f"{u.scheme}://{u.netloc}{u.path.rstrip('/')}"
+    except Exception:
+        return text.rstrip("/")
+
+
+def safe_name(url: str, fallback: str) -> str:
+    path = urllib.parse.urlparse(url).path
+    name = urllib.parse.unquote(os.path.basename(path))
+    name = re.sub(r"[^\w.\-]+", "_", name).strip("._")
+    if not name:
+        name = fallback
+    if "." not in name:
+        name += ".bin"
+    return name
+
+
+def unique_path(folder: Path, name: str) -> Path:
+    target = folder / name
+    if not target.exists():
+        return target
+    stem, ext = os.path.splitext(name)
+    i = 2
+    while (folder / f"{stem}_{i}{ext}").exists():
+        i += 1
+    return folder / f"{stem}_{i}{ext}"
+
+
+def media_urls_from_text(text: str) -> list:
+    text = text.replace("\\/", "/").replace("\\u002F", "/")
+    return [u for u in re.findall(r"https?://[^\s\"'<>\\]+", text) if is_candidate(u)]
+
+
+def promo_urls_from_text(text: str) -> list:
+    text = text.replace("\\/", "/")
+    urls = re.findall(r"https?://abroad\.yd126\.com/ab_short/[A-Za-z0-9/_\-.?=&%]+", text)
+    seen, out = set(), []
+    for u in urls:
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out[:6]
+
+
+def human_size(n: int) -> str:
+    if n >= 1024 ** 3:
+        return f"{n / 1024 ** 3:.2f} GB"
+    if n >= 1024 ** 2:
+        return f"{n / 1024 ** 2:.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.0f} KB"
+    return f"{n} B"
+
+
+def now_text() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def parse_publish_windows(text: str) -> list:
+    """把 09:00-12:00,18:00-22:00 解析为分钟区间列表。"""
+    windows = []
+    for part in re.split(r"[,，;；\s]+", text or ""):
+        m = re.match(r"^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})$", part)
+        if not m:
+            continue
+        sh, sm, eh, em = (int(x) for x in m.groups())
+        if sh > 23 or eh > 24 or sm > 59 or em > 59:
+            continue
+        windows.append((sh * 60 + sm, (eh * 60 + em) % 1440))
+    return windows
+
+
+def in_publish_window(windows: list) -> bool:
+    """当前时间是否落在任一发布时段内；时段为空表示不限。"""
+    if not windows:
+        return True
+    now = time.localtime()
+    minute = now.tm_hour * 60 + now.tm_min
+    for start, end in windows:
+        if start == end:
+            continue
+        if start < end:
+            if start <= minute < end:
+                return True
+        elif minute >= start or minute < end:  # 跨零点
+            return True
+    return False
+
+
+def count_account_published_today(account_id: int) -> int:
+    conn = local_db()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) c FROM posts WHERE account_id=? AND status='published'"
+            " AND date(published_at)=date('now','localtime')",
+            (account_id,),
+        ).fetchone()
+        return int(row["c"] if row else 0)
+    finally:
+        conn.close()
+
+
+def version_tuple(value: str) -> tuple:
+    """把 2026-12-07.2 这类版本号转成可比较的数字元组。"""
+    return tuple(int(x) for x in re.findall(r"\d+", value or ""))
+
+
+# ---------------------------------------------------------------- FB 网络质量
+FB_LATENCY_HOST = "www.facebook.com"
+FB_DOWNLOAD_URL = "https://connect.facebook.net/en_US/sdk/debug.js"
+SPEEDTEST_INTERVAL_MIN = 5  # 自动测速间隔（分钟）
+
+
+def probe_facebook_network(rounds: int = 5, seconds: float = 8.0) -> dict:
+    """评估到 Facebook 的网络质量：连接延迟、抖动、连通率、下载速度。"""
+    import socket
+
+    samples = []
+    for _ in range(rounds):
+        started = time.perf_counter()
+        try:
+            with socket.create_connection((FB_LATENCY_HOST, 443), timeout=5):
+                samples.append((time.perf_counter() - started) * 1000)
+        except OSError:
+            continue
+
+    metrics = {
+        "latency": min(samples) if samples else None,
+        "avg": sum(samples) / len(samples) if samples else None,
+        "jitter": (max(samples) - min(samples)) if len(samples) >= 2 else None,
+        "ok": len(samples),
+        "rounds": rounds,
+        "ttfb": None,
+        "mbps": None,
+        "bytes": 0,
+        "http_ok": False,
+        "error": "",
+    }
+
+    # 用 Facebook CDN 上的公开大文件测下载；同时验证 HTTPS 是否可用
+    started = time.perf_counter()
+    try:
+        req = urllib.request.Request(
+            FB_DOWNLOAD_URL,
+            headers={"User-Agent": UA, "Accept": "*/*", "Cache-Control": "no-cache"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            metrics["http_ok"] = True
+            metrics["ttfb"] = (time.perf_counter() - started) * 1000
+            total = 0
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if time.perf_counter() - started >= seconds:
+                    break
+            elapsed = time.perf_counter() - started
+            metrics["bytes"] = total
+            if total >= 100_000 and elapsed > 0:
+                metrics["mbps"] = total * 8 / elapsed / 1e6
+    except Exception as exc:
+        metrics["error"] = str(exc)[:120]
+    return metrics
+
+
+def fb_quality_grade(metrics: dict) -> tuple:
+    """把 FB 探测结果换算成评级与颜色。"""
+    latency = metrics.get("latency")
+    jitter = metrics.get("jitter")
+    http_ok = metrics.get("http_ok")
+    mbps = metrics.get("mbps")
+    ok = metrics.get("ok") or 0
+    rounds = metrics.get("rounds") or 1
+    loss = 1 - ok / rounds
+    jitter = jitter or 0
+
+    if latency is None and not http_ok:
+        return "不可用", "#b23a3a"
+    if latency is None or not http_ok:
+        return "较差", "#b23a3a"
+    if latency <= 150 and jitter <= 60 and loss == 0 and mbps is not None and mbps >= 10:
+        return "优秀", "#2f6f4f"
+    if latency <= 300 and jitter <= 120 and loss <= 0.2 and (mbps is None or mbps >= 5):
+        return "良好", "#3a7d44"
+    if latency <= 600 and jitter <= 250 and loss <= 0.4 and (mbps is None or mbps >= 1):
+        return "一般", "#a86b00"
+    return "较差", "#b23a3a"
+
+
+_CHROMIUM_READY = False
+
+
+def _chromium_executable() -> tuple:
+    """返回 (可执行文件是否存在, Playwright 期望的路径)。"""
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as p:
+            exe = p.chromium.executable_path
+        return bool(exe) and Path(exe).is_file(), exe or ""
+    except Exception:
+        return False, ""
+
+
+def ensure_chromium(log=print, force: bool = False) -> bool:
+    """确保 Playwright Chromium 已安装且文件完整，返回是否可用。
+
+    不能只看 ms-playwright 下有没有 chromium-* 目录：旧版本残留目录、
+    下载中断或杀毒软件删除文件都会导致目录存在但 chrome.exe 缺失。
+    """
+    global _CHROMIUM_READY
+    if _CHROMIUM_READY and not force:
+        return True
+    ready, expected = _chromium_executable()
+    if ready and not force:
+        _CHROMIUM_READY = True
+        return True
+
+    if expected:
+        log(f"[环境] 期望的 Chromium：{expected}")
+    log(f"[环境] 浏览器目录：{os.environ.get('PLAYWRIGHT_BROWSERS_PATH')}")
+    log("[环境] 未找到可用的 Chromium，正在下载（约 150MB，请保持网络畅通）…")
+    try:
+        from playwright._impl._driver import compute_driver_executable, get_driver_env
+
+        node, cli = compute_driver_executable()
+        proc = subprocess.run(
+            [node, cli, "install", "chromium"],
+            env=get_driver_env(),
+            capture_output=True,
+            text=True,
+            timeout=1800,
+        )
+        output = (proc.stdout or proc.stderr or "").strip().splitlines()
+        if proc.returncode != 0:
+            log(f"[环境] Chromium 下载失败（退出码 {proc.returncode}）：{output[-1] if output else '无输出'}")
+        else:
+            log("[环境] 下载完成，正在校验安装…")
+    except Exception as exc:
+        log(f"[环境] Chromium 安装失败：{exc}")
+
+    ready, expected = _chromium_executable()
+    if ready:
+        _CHROMIUM_READY = True
+        log("[环境] Chromium 就绪")
+        return True
+
+    _CHROMIUM_READY = False
+    log(f"[环境] Chromium 仍不可用，期望位置：{expected or '未知'}")
+    local = os.environ.get("LOCALAPPDATA")
+    root = Path(local) / "ms-playwright" if local else None
+    if root and root.is_dir():
+        names = sorted(p.name for p in root.iterdir() if p.name.startswith("chromium"))
+        log(f"[环境] 已存在的 Chromium 目录：{'、'.join(names) or '无'}")
+    log("[环境] 请检查网络/代理能否访问 Playwright 下载源，或关闭杀毒软件后点「修复浏览器」重试。")
+    return False
+
+
+def find_ffmpeg() -> str | None:
+    """优先系统 ffmpeg，其次使用 Playwright 自带的 ffmpeg（不依赖 PATH）。"""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidates = sorted((Path(local) / "ms-playwright").glob("ffmpeg-*/ffmpeg-win64.exe"), reverse=True)
+        if candidates:
+            return str(candidates[0])
+    return None
+
+
+# ---------------------------------------------------------------- 推广列表
+# 页面首屏数据在 RSC 里；搜索/翻页的数据由前端解密后 JSON.parse，这里 hook 住拿明文。
+TASK_HOOK_JS = """
+(() => {
+  window.__taskLists = [];
+  const orig = JSON.parse;
+  JSON.parse = function (txt, rev) {
+    const out = orig.call(this, txt, rev);
+    try {
+      if (typeof txt === 'string' && txt.indexOf('task_id') >= 0) {
+        let obj = out;
+        if (typeof obj === 'string' && obj.indexOf('task_id') >= 0) obj = orig.call(JSON, obj);
+        const list = obj && (obj.list || (obj.data && obj.data.list));
+        if (Array.isArray(list) && list.length && list[0] && 'task_id' in list[0]) {
+          window.__taskLists.push(list);
+        }
+      }
+    } catch (e) {}
+    return out;
+  };
+})();
+"""
+
+
+def parse_rsc_tasks(html: str) -> list:
+    """从 Next.js SSR/RSC 内嵌数据里取 taskList。"""
+    chunks = re.findall(r'self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)', html)
+    text = ""
+    for chunk in chunks:
+        try:
+            text += json.loads('"' + chunk + '"')
+        except Exception:
+            continue
+    idx = text.rfind('"taskList":')
+    if idx < 0:
+        return []
+    start = text.find("[", idx)
+    if start < 0:
+        return []
+    depth, end, in_str, esc = 0, -1, False, False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+    if end < 0:
+        return []
+    try:
+        return json.loads(text[start:end])
+    except Exception:
+        return []
+
+
+CHAPTER_HOOK_JS = """
+(() => {
+  window.__chapters = null;
+  window.__detail = null;
+  const orig = JSON.parse;
+  JSON.parse = function (txt, rev) {
+    const out = orig.call(this, txt, rev);
+    try {
+      if (typeof txt === 'string' && txt.indexOf('chapter_material') >= 0) {
+        let obj = out;
+        if (typeof obj === 'string' && obj.indexOf('chapter_material') >= 0) obj = orig.call(JSON, obj);
+        if (obj && Array.isArray(obj.list) && obj.list.length &&
+            obj.list[0] && 'chapter_sort' in obj.list[0]) {
+          window.__chapters = obj.list;
+        }
+      }
+      if (typeof txt === 'string' && txt.indexOf('"task_id"') >= 0 && txt.indexOf('"title"') >= 0) {
+        let obj = out;
+        if (typeof obj === 'string' && obj.indexOf('"task_id"') >= 0) {
+          try { obj = orig.call(JSON, obj); } catch (e) {}
+        }
+        if (obj && !Array.isArray(obj) && obj.task_id && obj.title) {
+          window.__detail = obj;
+        }
+      }
+    } catch (e) {}
+    return out;
+  };
+})();
+"""
+
+
+PROMO_COPY_JS = """
+(() => {
+  const heads = [...document.querySelectorAll('*')].filter(e =>
+    e.children.length === 0 && (e.innerText || '').trim() === '推广文案');
+  if (!heads.length) return '';
+  let n = heads[0], best = '';
+  while (n) {
+    const t = (n.innerText || '').trim();
+    if (t.length > 60 && t.includes('推广文案')) { best = t; break; }
+    n = n.parentElement;
+  }
+  if (!best) return '';
+  return best.split('推广口令')[0]
+    .replace(/^推广文案\\s*\\n?/, '')
+    .split('\\n')
+    .filter(line => !['复制', '展开', '收起'].includes(line.trim()))
+    .join('\\n')
+    .trim();
+})();
+"""
+
+
+def normalize_task(item: dict) -> dict:
+    return {
+        "id": str(item.get("task_id") or ""),
+        "title": (item.get("title") or "").strip(),
+        "alias": (item.get("alias") or "").strip(),
+        "thread": (item.get("thread_name") or "").strip(),
+        "language": (item.get("language") or "").strip(),
+        "rate": item.get("cps_subsidy_radio"),
+        "cover": (item.get("cover") or "").strip(),
+    }
+
+
+def fetch_task_list(keyword: str = "", page_no: int = 1, headed: bool = False, log=print) -> list:
+    """拉取推广列表，返回 [{id,title,alias,thread,language,rate,cover}]。
+
+    keyword 为空时取首页第 1 页；有 keyword 时按剧名搜索；page_no > 1 时翻页。
+    首页无需登录，有登录态会自动带上。
+    """
+    from playwright.sync_api import sync_playwright
+
+    keyword = keyword.strip()
+    try:
+        page_no = max(1, int(page_no))
+    except (TypeError, ValueError):
+        page_no = 1
+
+    if not ensure_chromium(log):
+        raise RuntimeError("Playwright Chromium 未就绪，请回客户端点「修复浏览器」后重试")
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=not headed)
+        options = {"user_agent": UA}
+        if STATE_PATH.exists():
+            options["storage_state"] = str(STATE_PATH)
+        context = browser.new_context(**options)
+        context.add_init_script(TASK_HOOK_JS)
+        page = context.new_page()
+        page.goto(HOME_URL, wait_until="domcontentloaded", timeout=90000)
+        page.wait_for_timeout(2000)
+
+        if keyword:
+            page.evaluate("() => { window.__taskLists = []; }")
+            log(f"[列表] 搜索：{keyword}")
+            box = page.locator('input[placeholder="请输入短剧名称"]').first
+            box.click()
+            box.fill(keyword)
+            page.wait_for_timeout(200)
+            page.keyboard.press("Enter")
+            try:
+                page.wait_for_function("() => window.__taskLists.length > 0", timeout=20000)
+            except Exception:
+                pass
+            page.wait_for_timeout(800)
+
+        if page_no > 1:
+            sel = f".ant-pagination-item-{page_no} a"
+            if page.locator(sel).count() == 0:
+                browser.close()
+                raise RuntimeError(f"列表没有第 {page_no} 页")
+            log(f"[列表] 翻到第 {page_no} 页")
+            page.evaluate("() => { window.__taskLists = []; }")
+            page.locator(sel).first.click()
+            try:
+                page.wait_for_function("() => window.__taskLists.length > 0", timeout=20000)
+            except Exception:
+                pass
+            page.wait_for_timeout(800)
+
+        raw = []
+        if keyword or page_no > 1:
+            raw = page.evaluate(
+                "() => { const L = window.__taskLists; return L.length ? L[L.length - 1] : []; }"
+            )
+            if not raw:
+                browser.close()
+                if keyword:
+                    log(f"[列表] 没有匹配「{keyword}」的剧")
+                    return []
+                raise RuntimeError(f"第 {page_no} 页没有返回数据，请重试")
+            active = page.locator(".ant-pagination-item-active")
+            if active.count():
+                log(f"[列表] 当前页：{active.first.inner_text().strip()}")
+        else:
+            raw = parse_rsc_tasks(page.content())
+        browser.close()
+
+    tasks, seen = [], set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        task = normalize_task(item)
+        if not task["id"] or task["id"] in seen:
+            continue
+        seen.add(task["id"])
+        tasks.append(task)
+    return tasks
+
+
+# ---------------------------------------------------------------- 配置
+def load_config() -> dict:
+    cfg = {
+        "base_url": DEFAULT_BASE,
+        "api_token": "",
+        "dramas": "462421",
+        "auto_speedtest": True,
+        "workflow_enabled": False,
+        "machine_name": MACHINE_NAME,
+        "instance_id": "",
+        "client_token": "",
+        "client_token_machine": "",
+    }
+    try:
+        if CONFIG_PATH.exists():
+            cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+    except Exception:
+        pass
+    # 兼容旧版配置里的 token 字段
+    if not cfg.get("api_token") and cfg.get("token"):
+        cfg["api_token"] = cfg["token"]
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+# ---------------------------------------------------------------- 本地数据
+LOCAL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS accounts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  platform TEXT NOT NULL,
+  name TEXT NOT NULL,
+  handle TEXT,
+  page_url TEXT,
+  external_id TEXT,
+  status TEXT NOT NULL DEFAULT 'active',
+  last_checked TEXT,
+  check_note TEXT,
+  profile_dir TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_accounts_url ON accounts(platform, page_url);
+CREATE TABLE IF NOT EXISTS episodes(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  external_id TEXT UNIQUE,
+  title TEXT NOT NULL,
+  upstream TEXT,
+  language TEXT,
+  folder TEXT,
+  cover_file TEXT,
+  video_file TEXT,
+  promo_url TEXT,
+  app_url TEXT,
+  promo_copy TEXT,
+  share_rate REAL DEFAULT 57.6,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS posts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  episode_id INTEGER NOT NULL,
+  account_id INTEGER NOT NULL,
+  part INTEGER NOT NULL,
+  total INTEGER NOT NULL DEFAULT 1,
+  platform TEXT NOT NULL,
+  caption TEXT NOT NULL,
+  first_comment TEXT,
+  link_url TEXT,
+  video_file TEXT,
+  status TEXT NOT NULL DEFAULT 'draft',
+  error TEXT,
+  post_url TEXT,
+  published_at TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE(episode_id, account_id, part)
+);
+CREATE INDEX IF NOT EXISTS idx_posts_status ON posts(status);
+"""
+
+
+def local_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(LOCAL_DB)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+# ---------------------------------------------------------------- 浏览器环境
+def _profile_dir_value(path: Path) -> str:
+    """数据库里存相对 BASE_DIR 的路径，整个目录搬家后仍然有效。"""
+    try:
+        return path.resolve().relative_to(BASE_DIR.resolve()).as_posix()
+    except Exception:
+        return str(path)
+
+
+def account_profile_path(account) -> Path:
+    """账号的浏览器环境目录；没有登记时用 .state/fb_profiles/a<id>。"""
+    try:
+        raw = (account.get("profile_dir") or "") if isinstance(account, dict) else (account["profile_dir"] or "")
+    except Exception:
+        raw = ""
+    raw = str(raw).strip()
+    if raw:
+        path = Path(raw)
+        return path if path.is_absolute() else BASE_DIR / path
+    return FB_PROFILES_DIR / f"a{int(account['id'])}"
+
+
+def account_profile_label(account) -> str:
+    """界面上展示的环境名称。"""
+    path = account_profile_path(account)
+    try:
+        if path.resolve() == FB_STATE_DIR.resolve():
+            return "默认环境（旧版）"
+    except Exception:
+        pass
+    return path.name
+
+
+def ensure_account_profile(account: dict, create: bool = True) -> Path:
+    """确保账号有独立浏览器环境，并把目录写回数据库。"""
+    path = account_profile_path(account)
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
+    value = _profile_dir_value(path)
+    if str(account.get("profile_dir") or "").strip() != value:
+        conn = local_db()
+        try:
+            conn.execute("UPDATE accounts SET profile_dir=? WHERE id=?", (value, account["id"]))
+            conn.commit()
+        finally:
+            conn.close()
+        account["profile_dir"] = value
+    return path
+
+
+def set_account_profile_dir(account_id: int, path: Path) -> None:
+    conn = local_db()
+    try:
+        conn.execute(
+            "UPDATE accounts SET profile_dir=? WHERE id=?", (_profile_dir_value(path), account_id)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def update_account_login(account_id: int, name: str, page_url: str, handle: str) -> None:
+    """登录后刷新账号的个人主页信息。"""
+    conn = local_db()
+    try:
+        conn.execute(
+            "UPDATE accounts SET name=?, handle=?, page_url=?, status='active',"
+            " last_checked=?, check_note='' WHERE id=?",
+            (name, handle, page_url, now_text(), account_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def account_display_name(name: str, page_url: str = "") -> str:
+    """账号名称为空时给出可读的兜底名称。"""
+    name = (name or "").strip()
+    if name:
+        return name
+    match = re.search(r"[?&]id=(\d+)", page_url or "")
+    if match:
+        return f"个人主页 {match.group(1)[-6:]}"
+    return "我的个人主页"
+
+
+def _migrate_local_db(conn: sqlite3.Connection) -> None:
+    post_cols = {r[1] for r in conn.execute("PRAGMA table_info(posts)")}
+    if "post_url" not in post_cols:
+        conn.execute("ALTER TABLE posts ADD COLUMN post_url TEXT")
+    acc_cols = {r[1] for r in conn.execute("PRAGMA table_info(accounts)")}
+    if "last_checked" not in acc_cols:
+        conn.execute("ALTER TABLE accounts ADD COLUMN last_checked TEXT")
+    if "check_note" not in acc_cols:
+        conn.execute("ALTER TABLE accounts ADD COLUMN check_note TEXT")
+    if "profile_dir" not in acc_cols:
+        conn.execute("ALTER TABLE accounts ADD COLUMN profile_dir TEXT")
+    # 旧版只有一个登录环境，归给最早的 FB 个人主页账号，老用户无需重新登录
+    legacy_rel = _profile_dir_value(FB_STATE_DIR)
+    used = conn.execute(
+        "SELECT id FROM accounts WHERE profile_dir=? OR profile_dir=? LIMIT 1",
+        (legacy_rel, str(FB_STATE_DIR)),
+    ).fetchone()
+    if FB_STATE_DIR.exists() and not used:
+        first = conn.execute(
+            "SELECT id FROM accounts WHERE platform='facebook_profile'"
+            " AND (profile_dir IS NULL OR TRIM(profile_dir)='') ORDER BY id LIMIT 1"
+        ).fetchone()
+        if first:
+            conn.execute(
+                "UPDATE accounts SET profile_dir=? WHERE id=?", (legacy_rel, first["id"])
+            )
+    # 旧数据里名称为空的账号补一个可读名称
+    for row in conn.execute(
+        "SELECT id, page_url FROM accounts WHERE name IS NULL OR TRIM(name)=''"
+    ).fetchall():
+        conn.execute(
+            "UPDATE accounts SET name=? WHERE id=?",
+            (account_display_name("", row[1] or ""), row[0]),
+        )
+
+
+def init_local_db() -> None:
+    LOCAL_DB.parent.mkdir(parents=True, exist_ok=True)
+    conn = local_db()
+    conn.executescript(LOCAL_SCHEMA)
+    _migrate_local_db(conn)
+    conn.commit()
+    conn.close()
+
+
+def upsert_account_local(platform: str, name: str, page_url: str = "",
+                         handle: str = "", external_id: str = "") -> dict:
+    """按 URL / 名称幂等登记账号到本地库。"""
+    conn = local_db()
+    try:
+        row = None
+        if page_url:
+            row = conn.execute(
+                "SELECT * FROM accounts WHERE platform=? AND page_url=?", (platform, page_url)
+            ).fetchone()
+        if row is None and name:
+            row = conn.execute(
+                "SELECT * FROM accounts WHERE platform=? AND name=?", (platform, name)
+            ).fetchone()
+        if row:
+            conn.execute(
+                "UPDATE accounts SET name=?, handle=?, page_url=?, external_id=?, status='active'"
+                " WHERE id=?",
+                (name or row["name"], handle or row["handle"], page_url or row["page_url"],
+                 external_id or row["external_id"], row["id"]),
+            )
+            action, acct_id = "updated", row["id"]
+        else:
+            cur = conn.execute(
+                "INSERT INTO accounts(platform,name,handle,page_url,external_id,status,created_at)"
+                " VALUES(?,?,?,?,?,'active',?)",
+                (platform, name, handle, page_url, external_id, now_text()),
+            )
+            action, acct_id = "created", cur.lastrowid
+        conn.commit()
+    finally:
+        conn.close()
+    return {"id": acct_id, "action": action}
+
+
+def _to_float(value, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def upsert_episode_local(drama: str, meta: dict) -> dict:
+    """把拉取到的剧写入本地库，视频直接使用本地 downloads 目录。"""
+    folder = DOWNLOAD_DIR / drama
+    videos = sorted(p.name for p in folder.glob("ep*.mp4"))
+    cover = folder / "cover.jpg"
+    conn = local_db()
+    try:
+        existing = conn.execute(
+            "SELECT * FROM episodes WHERE external_id=?", (drama,)
+        ).fetchone()
+        values = (
+            (meta.get("title") or "").strip() or (existing["title"] if existing else drama),
+            (meta.get("upstream") or "").strip(),
+            (meta.get("language") or "").strip(),
+            drama,
+            cover.name if cover.is_file() else "",
+            videos[0] if videos else "",
+            (meta.get("promo") or "").strip(),
+            (meta.get("app") or "").strip(),
+            (meta.get("copy") or "").strip(),
+            _to_float(meta.get("share"), 57.6),
+        )
+        if existing:
+            conn.execute(
+                "UPDATE episodes SET title=?,upstream=?,language=?,folder=?,cover_file=?,"
+                "video_file=?,promo_url=?,app_url=?,promo_copy=?,share_rate=? WHERE id=?",
+                values + (existing["id"],),
+            )
+            action, ep_id = "updated", existing["id"]
+        else:
+            cur = conn.execute(
+                "INSERT INTO episodes(external_id,title,upstream,language,folder,cover_file,"
+                "video_file,promo_url,app_url,promo_copy,share_rate,created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (drama,) + values + (now_text(),),
+            )
+            action, ep_id = "created", cur.lastrowid
+        conn.commit()
+    finally:
+        conn.close()
+    return {"id": ep_id, "action": action, "videos": videos}
+
+
+def make_copy(platform: str, episode, account, promo: str, app_link: str,
+              part: int = 1, total: int = 1) -> dict:
+    """生成帖子文案；有官方文案时优先使用，没有时用英文短剧模板。"""
+    title = episode["title"] or ""
+    official = (episode["promo_copy"] or "").strip()
+    multi = total > 1
+    ep_label = f"EP{part:02d}"
+    ep_text = f"Episode {part} of {total}" if multi else "Episode 1"
+
+    if official:
+        body = official
+    elif platform in ("facebook", "facebook_profile"):
+        body = (
+            "She was never supposed to survive the night the Alpha King found her.\n\n"
+            f'"{title}" - a werewolf romance about a fated bond that should not exist, '
+            "and a family that will do anything to break it.\n\n"
+            f"{ep_text} is out now. Watch free in the app.\n\n"
+            "#AlphaKing #WerewolfRomance #FatedMates #ShortDrama #StardustTV"
+        )
+    else:
+        body = (
+            "One glance from the Alpha King and her whole life changed.\n\n"
+            f'"{title}" - secrets, power, and a bond neither of them can escape. '
+            "New episodes daily.\n\n"
+            "#AlphaKing #WerewolfRomance #FatedMates #ShortDrama #StardustTV"
+        )
+
+    if promo and promo not in body:
+        body += f"\n\n🔗 {promo}"
+    if multi:
+        body = f"📺 {ep_label}\n\n{body}"
+
+    first_comment = ""
+    if platform in ("facebook", "facebook_profile") and promo:
+        first_comment = f'Watch "{title}"{f" {ep_label}" if multi else ""}: {promo}'
+    return {
+        "caption": body,
+        "first_comment": first_comment,
+        "link": promo or app_link,
+    }
+
+
+def generate_local_posts() -> dict:
+    """为所有个人主页 × 所有本地剧生成待发布帖子（已存在的跳过）。"""
+    conn = local_db()
+    created = skipped = 0
+    try:
+        accounts = conn.execute(
+            "SELECT * FROM accounts WHERE status='active' AND platform='facebook_profile' ORDER BY id"
+        ).fetchall()
+        episodes = conn.execute("SELECT * FROM episodes ORDER BY id DESC").fetchall()
+        for ep in episodes:
+            folder = DOWNLOAD_DIR / (ep["external_id"] or "")
+            videos = sorted(p.name for p in folder.glob("ep*.mp4")) if folder.is_dir() else []
+            if not videos and ep["video_file"]:
+                videos = [ep["video_file"]]
+            parts = videos or [None]
+            total = len(parts)
+            for acct in accounts:
+                for idx, video in enumerate(parts, 1):
+                    exists = conn.execute(
+                        "SELECT id, status FROM posts WHERE episode_id=? AND account_id=? AND part=?",
+                        (ep["id"], acct["id"], idx),
+                    ).fetchone()
+                    copy = make_copy("facebook_profile", ep, acct, ep["promo_url"] or "",
+                                     ep["app_url"] or "", idx, total)
+                    if exists:
+                        # 已发布的保留历史；待发布/失败的用最新文案和链接刷新
+                        if exists["status"] in ("draft", "failed"):
+                            conn.execute(
+                                "UPDATE posts SET total=?, caption=?, first_comment=?, link_url=?,"
+                                " video_file=? WHERE id=?",
+                                (total, copy["caption"], copy["first_comment"], copy["link"],
+                                 video, exists["id"]),
+                            )
+                        skipped += 1
+                        continue
+                    conn.execute(
+                        "INSERT INTO posts(episode_id,account_id,part,total,platform,caption,"
+                        "first_comment,link_url,video_file,status,created_at)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,'draft',?)",
+                        (ep["id"], acct["id"], idx, total, "facebook_profile",
+                         copy["caption"], copy["first_comment"], copy["link"], video, now_text()),
+                    )
+                    created += 1
+        conn.commit()
+    finally:
+        conn.close()
+    return {"created": created, "skipped": skipped}
+
+
+def pending_local_posts() -> list:
+    conn = local_db()
+    try:
+        rows = conn.execute(
+            "SELECT p.*, e.title AS ep_title, e.folder AS ep_folder, e.external_id AS ep_external_id,"
+            " a.name AS account_name, a.page_url AS account_page_url,"
+            " a.profile_dir AS account_profile_dir"
+            " FROM posts p JOIN episodes e ON p.episode_id=e.id JOIN accounts a ON p.account_id=a.id"
+            " WHERE p.status IN ('draft','failed')"
+            " ORDER BY p.episode_id DESC, p.account_id, p.part"
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def local_post_video(post: dict) -> Path | None:
+    name = post.get("video_file")
+    folder = post.get("ep_folder") or post.get("ep_external_id")
+    if not name or not folder:
+        return None
+    path = DOWNLOAD_DIR / folder / name
+    return path if path.is_file() else None
+
+
+def mark_local_post(post_id: int, status: str = "published", error: str = "",
+                    post_url: str = "") -> None:
+    conn = local_db()
+    try:
+        if status == "published":
+            conn.execute(
+                "UPDATE posts SET status='published', error='', post_url=?, published_at=? WHERE id=?",
+                (post_url, now_text(), post_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE posts SET status='failed', error=? WHERE id=?", (error[:500], post_id)
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def local_summary() -> dict:
+    conn = local_db()
+    try:
+        get = lambda sql: conn.execute(sql).fetchone()["c"]
+        return {
+            "accounts": get("SELECT COUNT(*) c FROM accounts WHERE status='active'"),
+            "episodes": get("SELECT COUNT(*) c FROM episodes"),
+            "pending": get("SELECT COUNT(*) c FROM posts WHERE status IN ('draft','failed')"),
+            "published": get("SELECT COUNT(*) c FROM posts WHERE status='published'"),
+        }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 视频库 / 账号 / 计划
+def list_videos_local() -> list:
+    """返回本地视频库（每集一行，另加封面），供表格展示。"""
+    conn = local_db()
+    try:
+        episodes = conn.execute(
+            "SELECT id, external_id, title FROM episodes ORDER BY id DESC"
+        ).fetchall()
+    finally:
+        conn.close()
+    rows = []
+    for ep in episodes:
+        folder = DOWNLOAD_DIR / (ep["external_id"] or "")
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.glob("ep*.mp4")):
+            rows.append({
+                "episode_id": ep["id"],
+                "drama_id": ep["external_id"],
+                "title": ep["title"],
+                "kind": "视频",
+                "name": path.name,
+                "size": path.stat().st_size,
+                "path": str(path),
+            })
+        cover = folder / "cover.jpg"
+        if cover.is_file():
+            rows.append({
+                "episode_id": ep["id"],
+                "drama_id": ep["external_id"],
+                "title": ep["title"],
+                "kind": "封面",
+                "name": cover.name,
+                "size": cover.stat().st_size,
+                "path": str(cover),
+            })
+    return rows
+
+
+def delete_video_local(path_str: str) -> None:
+    path = Path(path_str)
+    if path.exists():
+        try:
+            path.unlink()
+        except OSError as exc:
+            raise RuntimeError(f"删除失败：{exc}") from exc
+    folder = path.parent
+    conn = local_db()
+    try:
+        ep = conn.execute(
+            "SELECT id FROM episodes WHERE external_id=?", (folder.name,)
+        ).fetchone()
+        if ep:
+            videos = sorted(p.name for p in folder.glob("ep*.mp4"))
+            conn.execute(
+                "UPDATE episodes SET video_file=? WHERE id=?",
+                (videos[0] if videos else "", ep["id"]),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def delete_episode_local(episode_id: int) -> str:
+    conn = local_db()
+    try:
+        ep = conn.execute(
+            "SELECT external_id, title FROM episodes WHERE id=?", (episode_id,)
+        ).fetchone()
+        if not ep:
+            return ""
+        conn.execute("DELETE FROM posts WHERE episode_id=?", (episode_id,))
+        conn.execute("DELETE FROM episodes WHERE id=?", (episode_id,))
+        conn.commit()
+        drama = ep["external_id"] or ""
+        title = ep["title"] or drama
+    finally:
+        conn.close()
+    if drama:
+        shutil.rmtree(DOWNLOAD_DIR / drama, ignore_errors=True)
+    return title
+
+
+def list_accounts_local() -> list:
+    conn = local_db()
+    try:
+        return [dict(r) for r in conn.execute("SELECT * FROM accounts ORDER BY id")]
+    finally:
+        conn.close()
+
+
+def delete_account_local(account_id: int) -> None:
+    conn = local_db()
+    try:
+        conn.execute("DELETE FROM posts WHERE account_id=?", (account_id,))
+        conn.execute("DELETE FROM accounts WHERE id=?", (account_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def set_account_status(account_id: int, status: str, note: str = "") -> None:
+    conn = local_db()
+    try:
+        conn.execute(
+            "UPDATE accounts SET status=?, check_note=?, last_checked=? WHERE id=?",
+            (status, note[:200], now_text(), account_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def list_posts_local() -> list:
+    conn = local_db()
+    try:
+        rows = conn.execute(
+            "SELECT p.id, p.part, p.total, p.status, p.error, p.post_url, p.published_at,"
+            " p.video_file, p.caption, p.first_comment, p.link_url, p.account_id,"
+            " e.title AS ep_title, e.external_id AS ep_drama,"
+            " a.name AS account_name, a.page_url AS account_page_url,"
+            " a.profile_dir AS account_profile_dir"
+            " FROM posts p JOIN episodes e ON p.episode_id=e.id"
+            " JOIN accounts a ON p.account_id=a.id"
+            " ORDER BY p.id DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def _click_visible_text(page, label: str, limit: int = 8) -> bool:
+    """点击页面上第一个可见的指定文字（跳过隐藏的同名元素）。"""
+    try:
+        cand = page.get_by_text(label, exact=True)
+        for i in range(min(cand.count(), limit)):
+            item = cand.nth(i)
+            try:
+                if item.is_visible():
+                    item.click(timeout=4000)
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
+
+
+def _detect_managed_pages(page) -> dict:
+    """检测账号名下的主页列表；失败（如无主页被重定向）不影响登录登记。"""
+    try:
+        return _detect_managed_pages_inner(page)
+    except Exception as exc:
+        return {"pages": [], "has_pages": False, "no_pages": None, "error": str(exc)[:120]}
+
+
+def _detect_managed_pages_inner(page) -> dict:
+    """在当前 FB 登录态下检测账号名下的主页列表。"""
+    page.goto(
+        "https://www.facebook.com/pages/?category=your_pages",
+        wait_until="domcontentloaded",
+        timeout=60000,
+    )
+    page.wait_for_timeout(3500)
+    try:
+        page.evaluate("window.scrollTo(0, 600)")
+        page.wait_for_timeout(1200)
+    except Exception:
+        pass
+    try:
+        main_text = (page.inner_text('[role="main"]') or "").strip()
+    except Exception:
+        main_text = ""
+    pages = page.evaluate(
+        """() => {
+          const main = document.querySelector('[role="main"]') || document.body;
+          const out = new Map();
+          for (const a of main.querySelectorAll('a[href]')) {
+            let u;
+            try { u = new URL(a.href); } catch (e) { continue; }
+            if (u.hostname !== 'www.facebook.com' && u.hostname !== 'facebook.com') continue;
+            const text = (a.innerText || a.getAttribute('aria-label') || '')
+              .trim().replace(/\\s+/g, ' ');
+            if (!text || text.length < 2 || text.length > 80) continue;
+            const path = u.pathname.replace(/\\/+$/, '');
+            const single = /^\\/[^\\/]+$/.test(path);
+            const isProfile = path.startsWith('/profile.php');
+            if (!single && !isProfile) continue;
+            if (!isProfile && !a.querySelector('img')) continue;
+            out.set(text.toLowerCase(), { name: text, url: u.href });
+          }
+          return Array.from(out.values());
+        }"""
+    ) or []
+    empty_hints = (
+        "you don't have any pages",
+        "you don't have any pages yet",
+        "you have no pages",
+        "no pages yet",
+        "你还没有主页",
+        "你还没有任何主页",
+        "您还没有主页",
+        "您还没有任何主页",
+        "尚未创建主页",
+        "还没有创建主页",
+        "没有任何主页",
+        "你還沒有任何專頁",
+        "您還沒有任何專頁",
+        "尚未建立專頁",
+        "還沒有建立專頁",
+        "沒有任何專頁",
+    )
+    headings = (
+        "你管理的專頁",
+        "你管理的主页",
+        "你管理的粉絲專頁",
+        "你管理的粉丝专页",
+        "pages you manage",
+    )
+    lowered = main_text.lower()
+    redirected_to_create = "/pages/creation" in page.url or "/pages/create" in page.url
+    heading_only = len(main_text) <= 40 and any(h in lowered for h in headings)
+    return {
+        "pages": pages,
+        "has_pages": len(pages) > 0,
+        "no_pages": len(pages) == 0
+        and (redirected_to_create or heading_only or any(h in lowered for h in empty_hints)),
+    }
+
+
+def _page_id_from_url(url: str) -> str:
+    m = re.search(r"[?&]id=(\d+)", url or "")
+    return m.group(1) if m else ""
+
+
+def _managed_page_links(page) -> list:
+    """返回当前账号管理的主页列表 [{name, url, id}]。"""
+    page.goto(
+        "https://www.facebook.com/pages/?category=your_pages",
+        wait_until="domcontentloaded",
+        timeout=60000,
+    )
+    page.wait_for_timeout(3000)
+    try:
+        page.evaluate("window.scrollTo(0, 800)")
+        page.wait_for_timeout(1000)
+    except Exception:
+        pass
+    rows = page.evaluate(
+        """() => {
+          const main = document.querySelector('[role="main"]') || document.body;
+          const out = new Map();
+          for (const a of main.querySelectorAll('a[href]')) {
+            let u;
+            try { u = new URL(a.href); } catch (e) { continue; }
+            if (u.hostname !== 'www.facebook.com' && u.hostname !== 'facebook.com') continue;
+            const text = (a.innerText || a.getAttribute('aria-label') || '')
+              .trim().replace(/\\s+/g, ' ');
+            if (!text || text.length < 2 || text.length > 80) continue;
+            const path = u.pathname.replace(/\\/+$/, '');
+            const single = /^\\/[^\\/]+$/.test(path);
+            const isProfile = path.startsWith('/profile.php');
+            if (!single && !isProfile) continue;
+            if (isProfile && !u.searchParams.get('id')) continue;
+            if (!isProfile && !a.querySelector('img')) continue;
+            out.set(text.toLowerCase(), { name: text, url: u.href });
+          }
+          return Array.from(out.values());
+        }"""
+    ) or []
+    for row in rows:
+        row["id"] = _page_id_from_url(row.get("url", ""))
+    return rows
+
+
+def _load_profile_cache() -> dict:
+    try:
+        if PROFILE_CACHE.exists():
+            return json.loads(PROFILE_CACHE.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+def _save_profile_cache(info: dict) -> None:
+    try:
+        PROFILE_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        PROFILE_CACHE.write_text(
+            json.dumps({
+                "name": info.get("name") or "",
+                "handle": info.get("handle") or "",
+                "url": info.get("url") or "",
+                "hint": info.get("hint") or "",
+                "saved_at": time.time(),
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+PAGE_BIO_EN = "Daily picks of trending overseas short dramas. New episodes every day."
+PAGE_CATEGORY = "Reel creator"
+
+
+def _generate_page_variants(profile: dict) -> dict:
+    """固定短剧主题、全英文：生成 3 组主页名称、分类和简介。"""
+    name = (profile.get("name") or "").strip().lstrip("@").strip()
+    handle = (profile.get("handle") or "").strip().lstrip("@").strip()
+    normalized = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
+    ascii_name = re.sub(r"[^A-Za-z0-9 ._'-]", "", normalized)
+    ascii_name = re.sub(r"\s+", " ", ascii_name).strip()[:40]
+    if len(ascii_name) < 2:
+        handle_ascii = re.sub(r"[^A-Za-z0-9._-]", "", unicodedata.normalize(
+            "NFKD", handle
+        ).encode("ascii", "ignore").decode("ascii"))[:40]
+        if handle_ascii:
+            ascii_name = handle_ascii[:1].upper() + handle_ascii[1:]
+    if len(ascii_name) >= 2:
+        if "drama" in ascii_name.lower():
+            names = [ascii_name, f"{ascii_name} Daily", f"{ascii_name} Official"]
+        else:
+            names = [
+                f"{ascii_name} · Short Drama",
+                f"{ascii_name} Short Drama Hub",
+                f"{ascii_name} Daily Short Drama",
+            ]
+    else:
+        names = ["Overseas Short Drama", "Short Drama Daily", "Drama Hub"]
+    return {
+        "theme": "drama",
+        "topic": "Short Drama",
+        "variants": [
+            {"name": n, "category": PAGE_CATEGORY, "bio": PAGE_BIO_EN} for n in names
+        ],
+    }
+
+
+def _profile_name_from_page(page) -> str:
+    """从个人主页正文里解析用户名（FB 无 h1 时的兜底）。"""
+    try:
+        text = page.inner_text("body") or ""
+    except Exception:
+        return ""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    stat_re = re.compile(
+        r"^[\d.,萬万KkMm\+ ]*\s*(位朋友|friends?|位追蹤者|人追蹤|followers?)$", re.I
+    )
+    for i, line in enumerate(lines):
+        if i > 0 and stat_re.match(line):
+            return lines[i - 1]
+    for i, line in enumerate(lines):
+        if line in ("新增至限時動態", "Add to story") and i >= 2:
+            return lines[i - 2]
+    return ""
+
+
+def read_fb_profile(profile_dir: Path | None = None, log=print) -> dict:
+    """用指定账号的登录态读取当前个人主页的名称与 URL，并检测名下是否有主页。"""
+    from playwright.sync_api import sync_playwright
+
+    env_dir = profile_dir or FB_STATE_DIR
+    if not ensure_chromium(log):
+        raise RuntimeError("Playwright Chromium 未就绪，请回客户端点「修复浏览器」后重试")
+    with sync_playwright() as p:
+        ctx = p.chromium.launch_persistent_context(
+            str(env_dir), headless=True, user_agent=UA,
+            viewport={"width": 1280, "height": 900},
+        )
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        try:
+            page.goto("https://www.facebook.com/me", wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(3000)
+            url = page.url
+            title = page.title() or ""
+            name = re.sub(r"^\(\d+\+?\)\s*", "", title).split("|")[0].strip()
+            if name.lower() in ("facebook", "log in", "login"):
+                name = ""
+            if not name:
+                try:
+                    name = (page.evaluate(
+                        """() => {
+                          const m = document.querySelector('meta[property="og:title"]');
+                          return m && m.content ? m.content : '';
+                        }"""
+                    ) or "").replace("| Facebook", "").strip()
+                except Exception:
+                    name = ""
+            if not name:
+                try:
+                    h1 = page.locator("h1").first
+                    if h1.count():
+                        name = (h1.inner_text() or "").strip()
+                except Exception:
+                    name = ""
+            if not name:
+                name = _profile_name_from_page(page)
+            if name.lower() in ("facebook", "log in", "login"):
+                name = ""
+            handle = ""
+            parsed = urllib.parse.urlparse(url)
+            path = parsed.path.strip("/")
+            if path and "profile.php" not in path and "login" not in path:
+                handle = "@" + path.split("/")[0]
+            try:
+                hint = page.evaluate(
+                    """() => {
+                      const parts = [];
+                      const og = document.querySelector('meta[property="og:description"]');
+                      if (og && og.content) parts.push(og.content);
+                      const tiles = document.querySelector('[data-pagelet^="ProfileTilesFeed"]');
+                      if (tiles) parts.push(tiles.innerText.slice(0, 400));
+                      return parts.join(' ').slice(0, 500);
+                    }"""
+                ) or ""
+            except Exception:
+                hint = ""
+            info = {"url": url, "name": name, "handle": handle, "hint": hint}
+            if "login" not in url.lower():
+                info.update(_detect_managed_pages(page))
+            return info
+        finally:
+            try:
+                ctx.close()
+            except Exception:
+                pass
+
+
+def download_url(url: str, dest: Path) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=600) as resp, dest.open("wb") as fh:
+        shutil.copyfileobj(resp, fh)
+    return dest
+
+
+def fetch_detail_meta(drama: str, headed: bool = False, log=print) -> dict:
+    """只打开详情页读取剧名/上游/分成/官方链接，不下载任何素材。"""
+    from playwright.sync_api import sync_playwright
+
+    if not ensure_chromium(log):
+        raise RuntimeError("Playwright Chromium 未就绪，请回客户端点「修复浏览器」后重试")
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=not headed)
+        context = browser.new_context(storage_state=str(STATE_PATH), user_agent=UA)
+        context.add_init_script(CHAPTER_HOOK_JS)
+        page = context.new_page()
+        page.goto(DETAIL_URL.format(id=drama), wait_until="domcontentloaded", timeout=90000)
+        page.wait_for_timeout(2000)
+        info = page.evaluate(
+            """() => {
+              const d = window.__detail || {};
+              return {title: d.title || '', thread: d.thread_name || '',
+                      language: d.language || '', rate: d.cps_subsidy_radio};
+            }"""
+        ) or {}
+        promos = promo_urls_from_text(page.content())
+        try:
+            copy = page.evaluate(PROMO_COPY_JS) or ""
+        except Exception:
+            copy = ""
+        browser.close()
+    return {
+        "title": (info.get("title") or "").strip(),
+        "upstream": info.get("thread") or "",
+        "language": (info.get("language") or "").strip(),
+        "share": "" if info.get("rate") in (None, "") else str(info.get("rate")),
+        "promo": promos[0] if promos else "",
+        "app": promos[1] if len(promos) > 1 else "",
+        "copy": copy,
+    }
+
+
+# ---------------------------------------------------------------- GUI
+class App:
+    def __init__(self, root: tk.Tk, role: str = "publish"):
+        global APP_ROLE
+        APP_ROLE = role if role in ROLE_LABELS else "publish"
+        self.role = APP_ROLE
+        self.root = root
+        self.cfg = load_config()
+        self.q: queue.Queue = queue.Queue()
+        self.busy = False
+        self.login_event = threading.Event()
+        self.tasks: list = []
+        self._speedtest_running = False
+        self._last_speed_text = ""
+        self._agent_enabled = bool(self.cfg.get("workflow_enabled", False))
+        self._agent_next_at = 0.0
+        self.policy: dict | None = None
+        self._log_lock = threading.Lock()
+        self._log_upload_lock = threading.Lock()
+        self._client_lock = threading.Lock()
+        self._client_conflict = ""
+        self._ensure_instance_id()
+        self._log_ui_lines = 0
+        self._log_uploading = False
+        self._log_clear_block_until = 0.0
+        self._upload_rows: dict[str, dict] = {}
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+        root.title(f"海外短剧分发 · {ROLE_LABELS[self.role]}")
+        root.geometry("1000x900")
+        root.minsize(880, 700)
+
+        init_local_db()
+        self._build_ui()
+        self.log(f"{ROLE_LABELS[self.role]}版本：{CLIENT_VERSION}")
+        self._drain_log()
+        self.refresh_local_info()
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+        root.after(1500, self._check_update)
+        if self.role == "publish":
+            root.after(6000, self._auto_speedtest)
+            self._load_policy_cache()
+            self.root.after(1200, self._refresh_policy_async)
+            threading.Thread(target=self._policy_loop, daemon=True).start()
+            threading.Thread(target=self._report_loop, daemon=True).start()
+            threading.Thread(target=self._agent_loop, daemon=True).start()
+        threading.Thread(target=self._log_upload_loop, daemon=True).start()
+
+    # ---------- UI
+    def _build_ui(self) -> None:
+        pad = {"padx": 8, "pady": 4}
+
+        settings = ttk.LabelFrame(self.root, text=f"{ROLE_LABELS[self.role]} · 服务器与运行设置")
+        settings.pack(fill="x", padx=12, pady=(10, 4))
+
+        top = ttk.Frame(settings)
+        top.pack(fill="x", padx=4, pady=2)
+        self.local_info_var = tk.StringVar(value="正在读取本地数据…")
+        ttk.Label(top, textvariable=self.local_info_var, foreground="#2f6f4f").pack(side="left", **pad)
+        ttk.Button(top, text="刷新", command=self.refresh_all).pack(side="left", **pad)
+        self.headed_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top, text="显示浏览器窗口（排查用）", variable=self.headed_var).pack(
+            side="left", padx=10
+        )
+        ttk.Button(top, text="检查更新", command=lambda: self._check_update(True)).pack(
+            side="left", **pad
+        )
+        self.btn_fix_browser = ttk.Button(top, text="修复浏览器", command=self.start_repair_browser)
+        self.btn_fix_browser.pack(side="left", **pad)
+
+        server = ttk.Frame(settings)
+        server.pack(fill="x", padx=4, pady=(6, 2))
+        ttk.Label(server, text="服务器地址").pack(side="left")
+        self.base_url_var = tk.StringVar(value=str(self.cfg.get("base_url") or DEFAULT_BASE))
+        ttk.Entry(server, textvariable=self.base_url_var, width=30).pack(side="left", padx=(4, 12))
+        ttk.Label(server, text="API Token").pack(side="left")
+        self.api_token_var = tk.StringVar(value=str(self.cfg.get("api_token") or ""))
+        ttk.Entry(server, textvariable=self.api_token_var, show="*", width=30).pack(
+            side="left", padx=(4, 12)
+        )
+        ttk.Label(server, text="机器名").pack(side="left")
+        self.machine_var = tk.StringVar(value=str(self.cfg.get("machine_name") or MACHINE_NAME))
+        ttk.Entry(server, textvariable=self.machine_var, width=20).pack(side="left", padx=(4, 12))
+        ttk.Button(server, text="保存设置", command=self.save_settings).pack(side="left", padx=4)
+
+        if self.role == "publish":
+            speed = ttk.Frame(settings)
+            speed.pack(fill="x", padx=4, pady=(4, 2))
+            self.btn_speedtest = ttk.Button(speed, text="测 FB 网络", command=self.start_speedtest)
+            self.btn_speedtest.pack(side="left", **pad)
+            self.speed_var = tk.StringVar(value="FB 网络：未测速")
+            self.speed_label = ttk.Label(speed, textvariable=self.speed_var, foreground="#8b9bb0")
+            self.speed_label.pack(side="left", padx=8)
+            self.auto_speed_var = tk.BooleanVar(value=bool(self.cfg.get("auto_speedtest", True)))
+            ttk.Checkbutton(
+                speed,
+                text=f"自动测速（启动时 / 每 {SPEEDTEST_INTERVAL_MIN} 分钟）",
+                variable=self.auto_speed_var,
+                command=self._on_auto_speedtest_toggle,
+            ).pack(side="left", padx=10)
+
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill="both", expand=True, padx=12, pady=(4, 2))
+        self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self._refresh_current_tab())
+
+        if self.role == "pull":
+            self._build_pull_tab(pad)
+            self._build_upload_tab(pad)
+        else:
+            self._build_video_tab(pad)
+            self._build_account_tab(pad)
+            self._build_post_tab(pad)
+            self._build_agent_tab(pad)
+        self._build_logs_tab(pad)
+
+        progress = ttk.Frame(self.root)
+        progress.pack(fill="x", padx=12, pady=2)
+        self.progress = ttk.Progressbar(progress, mode="indeterminate")
+        self.progress.pack(fill="x", side="left", expand=True, padx=(0, 8))
+        self.status_var = tk.StringVar(value="就绪")
+        ttk.Label(progress, textvariable=self.status_var, width=26).pack(side="left")
+
+        self.refresh_videos()
+        self.refresh_accounts()
+        self.refresh_posts()
+
+    @staticmethod
+    def _make_tree(parent, specs, height=10):
+        wrap = ttk.Frame(parent)
+        wrap.pack(fill="both", expand=True, padx=8, pady=6)
+        tree = ttk.Treeview(
+            wrap, columns=[s[0] for s in specs], show="headings", height=height
+        )
+        for key, label, width, stretch, anchor in specs:
+            tree.heading(key, text=label)
+            tree.column(key, width=width, stretch=stretch, anchor=anchor)
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        return tree
+
+    def _build_pull_tab(self, pad):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="素材拉取")
+
+        dramas = ttk.LabelFrame(tab, text="剧 ID（每行一个）")
+        dramas.pack(fill="x", padx=8, pady=(8, 4))
+        self.dramas_text = tk.Text(dramas, height=3, font=("Consolas", 10))
+        self.dramas_text.pack(fill="x", padx=8, pady=6)
+        self.dramas_text.insert("1.0", self.cfg.get("dramas", "462421"))
+
+        promo = ttk.LabelFrame(tab, text="推广列表（双击行加入剧 ID；视频库在所有账号间共享）")
+        promo.pack(fill="both", expand=True, padx=8, pady=4)
+
+        promo_bar = ttk.Frame(promo)
+        promo_bar.pack(fill="x", padx=8, pady=(6, 2))
+        ttk.Label(promo_bar, text="剧名关键词").pack(side="left")
+        self.keyword_var = tk.StringVar()
+        keyword_entry = ttk.Entry(promo_bar, textvariable=self.keyword_var, width=26)
+        keyword_entry.pack(side="left", padx=6)
+        keyword_entry.bind("<Return>", lambda _e: self.start_list())
+        self.btn_list = ttk.Button(promo_bar, text="拉取推广列表", command=self.start_list)
+        self.btn_list.pack(side="left", padx=4)
+        ttk.Label(promo_bar, text="页码").pack(side="left", padx=(10, 0))
+        self.page_var = tk.StringVar(value="1")
+        ttk.Spinbox(promo_bar, from_=1, to=999, width=5, textvariable=self.page_var).pack(
+            side="left", padx=4
+        )
+        ttk.Button(promo_bar, text="加入剧 ID 队列", command=self.add_selected_tasks).pack(
+            side="left", padx=10
+        )
+        ttk.Label(promo_bar, text="关键词留空 = 首页列表；翻页会重新拉取").pack(side="left", padx=4)
+
+        self.tree = self._make_tree(promo, [
+            ("id", "剧ID", 90, False, "center"),
+            ("title", "剧名", 430, True, "w"),
+            ("thread", "上游", 120, False, "center"),
+            ("language", "语言", 90, False, "center"),
+            ("rate", "分成%", 70, False, "center"),
+        ], height=8)
+        self.tree.bind("<Double-1>", self._on_tree_double)
+
+        bar = ttk.Frame(tab)
+        bar.pack(fill="x", padx=8, pady=(2, 8))
+        self.btn_login = ttk.Button(bar, text="1. 登录王牌智媒", command=self.start_login)
+        self.btn_login.pack(side="left", padx=4)
+        self.btn_confirm = ttk.Button(
+            bar, text="已登录，保存登录态", command=self.confirm_login, state="disabled"
+        )
+        self.btn_confirm.pack(side="left", padx=4)
+        self.btn_pull = ttk.Button(
+            bar, text="2. 拉取素材（1-3集，自动入库）", command=self.start_pull
+        )
+        self.btn_pull.pack(side="left", padx=4)
+        ttk.Label(
+            bar,
+            text="拉取需先登录王牌智媒；推广链接只对登录账号可见，与 Facebook 账号无关",
+            foreground="#8b9bb0",
+        ).pack(side="left", padx=8)
+
+    def _build_video_tab(self, pad):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="视频库")
+        bar = ttk.Frame(tab)
+        bar.pack(fill="x", padx=8, pady=(8, 2))
+        self.btn_video_refresh = ttk.Button(bar, text="刷新", command=self.refresh_videos)
+        self.btn_video_refresh.pack(side="left", padx=4)
+        self.btn_video_del = ttk.Button(
+            bar, text="删除选中视频", command=self.delete_selected_videos
+        )
+        self.btn_video_del.pack(side="left", padx=4)
+        self.btn_video_del_ep = ttk.Button(
+            bar, text="删除整部剧", command=self.delete_selected_episode
+        )
+        self.btn_video_del_ep.pack(side="left", padx=4)
+        self.btn_video_open = ttk.Button(
+            bar, text="打开所在目录", command=self.open_video_folder
+        )
+        self.btn_video_open.pack(side="left", padx=4)
+        ttk.Label(bar, text="视频库共享给所有 Facebook 账号使用", foreground="#8b9bb0").pack(
+            side="left", padx=8
+        )
+        self.video_tree = self._make_tree(tab, [
+            ("drama_id", "剧ID", 80, False, "center"),
+            ("title", "剧名", 250, True, "w"),
+            ("kind", "类型", 60, False, "center"),
+            ("name", "文件", 120, False, "w"),
+            ("size", "大小", 90, False, "e"),
+        ])
+        self.video_tree.bind("<Double-1>", lambda _e: self.open_video_folder())
+
+    def _build_account_tab(self, pad):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="FB 主页")
+        bar = ttk.Frame(tab)
+        bar.pack(fill="x", padx=8, pady=(8, 2))
+        self.btn_fb_login = ttk.Button(
+            bar, text="FB 登录 / 登记主页", command=self.start_fb_login
+        )
+        self.btn_fb_login.pack(side="left", padx=4)
+        self.btn_fb_page = ttk.Button(bar, text="创建 FB 主页", command=self.start_create_page)
+        self.btn_fb_page.pack(side="left", padx=4)
+        self.btn_account_add = ttk.Button(bar, text="新增主页", command=self.start_add_account)
+        self.btn_account_add.pack(side="left", padx=(12, 4))
+        self.btn_account_del = ttk.Button(
+            bar, text="删除选中", command=self.delete_selected_accounts
+        )
+        self.btn_account_del.pack(side="left", padx=4)
+        self.btn_account_check = ttk.Button(
+            bar, text="检查状态", command=self.start_check_accounts
+        )
+        self.btn_account_check.pack(side="left", padx=4)
+        self.btn_account_env = ttk.Button(
+            bar, text="打开环境目录", command=self.open_account_env
+        )
+        self.btn_account_env.pack(side="left", padx=4)
+        self.btn_account_refresh = ttk.Button(bar, text="刷新", command=self.refresh_accounts)
+        self.btn_account_refresh.pack(side="left", padx=4)
+        ttk.Label(
+            bar,
+            text="选中账号后登录=使用该账号的独立浏览器环境；未选中=新建环境并登记新账号",
+            foreground="#8b9bb0",
+        ).pack(side="left", padx=8)
+        self.account_tree = self._make_tree(tab, [
+            ("id", "ID", 44, False, "center"),
+            ("name", "名称", 170, True, "w"),
+            ("env", "浏览器环境", 110, False, "center"),
+            ("platform", "类型", 100, False, "center"),
+            ("url", "主页地址", 280, True, "w"),
+            ("status", "状态", 80, False, "center"),
+            ("checked", "最后检查", 130, False, "center"),
+        ])
+        self.account_tree.bind("<Double-1>", lambda _e: self.open_selected_account())
+
+    def _build_post_tab(self, pad):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="发布计划")
+        bar = ttk.Frame(tab)
+        bar.pack(fill="x", padx=8, pady=(8, 2))
+        self.btn_post_refresh = ttk.Button(bar, text="刷新", command=self.refresh_posts)
+        self.btn_post_refresh.pack(side="left", padx=4)
+        self.btn_gen = ttk.Button(bar, text="生成发布队列", command=self.start_generate)
+        self.btn_gen.pack(side="left", padx=4)
+        self.btn_fb_pub = ttk.Button(
+            bar, text="自动发布 Reel（全部待发布）", command=self.start_fb_publish
+        )
+        self.btn_fb_pub.pack(side="left", padx=4)
+        self.btn_post_open = ttk.Button(
+            bar, text="打开 Facebook 链接", command=self.open_selected_post
+        )
+        self.btn_post_open.pack(side="left", padx=4)
+        self.btn_post_detail = ttk.Button(
+            bar, text="查看详情", command=self.show_post_detail
+        )
+        self.btn_post_detail.pack(side="left", padx=4)
+        ttk.Label(bar, text="双击行查看详情", foreground="#8b9bb0").pack(side="left", padx=8)
+        self.post_tree = self._make_tree(tab, [
+            ("id", "ID", 44, False, "center"),
+            ("drama", "剧ID", 70, False, "center"),
+            ("title", "剧名", 170, True, "w"),
+            ("ep", "集", 44, False, "center"),
+            ("account", "账号", 120, False, "w"),
+            ("env", "环境", 90, False, "center"),
+            ("material", "素材", 110, False, "w"),
+            ("status", "状态", 70, False, "center"),
+            ("published", "发布时间", 120, False, "center"),
+            ("link", "Facebook 链接", 220, True, "w"),
+        ])
+        self.post_tree.bind("<Double-1>", lambda _e: self.show_post_detail())
+
+    def _build_agent_tab(self, pad):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="工作流")
+
+        box = ttk.LabelFrame(tab, text="服务端下发任务（云端编排 → 本机自动发布）")
+        box.pack(fill="x", padx=8, pady=(8, 4))
+        ttk.Label(
+            box,
+            text="服务器地址、API Token、机器名在窗口顶部「服务器与运行设置」中填写并保存。",
+            foreground="#8b9bb0",
+        ).pack(anchor="w", padx=8, pady=6)
+
+        bar = ttk.Frame(tab)
+        bar.pack(fill="x", padx=8, pady=4)
+        self.btn_agent_sync = ttk.Button(
+            bar, text="同步账号并绑定本机", command=self.start_agent_sync
+        )
+        self.btn_agent_sync.pack(side="left", padx=4)
+        self.btn_agent_once = ttk.Button(
+            bar, text="立即执行一次", command=self.start_agent_once
+        )
+        self.btn_agent_once.pack(side="left", padx=4)
+        self.agent_var = tk.BooleanVar(value=bool(self.cfg.get("workflow_enabled", False)))
+        ttk.Checkbutton(
+            bar, text="自动执行服务端任务", variable=self.agent_var,
+            command=self._on_agent_toggle,
+        ).pack(side="left", padx=12)
+
+        self.agent_status_var = tk.StringVar(value="")
+        ttk.Label(tab, textvariable=self.agent_status_var, foreground="#2f6f4f").pack(
+            anchor="w", padx=12, pady=(2, 4)
+        )
+        ttk.Label(
+            tab,
+            text="说明：本机先同步并绑定自己负责的 FB 主页；开启自动执行后，"
+                 "客户端会在发布时段内定时领取服务端任务并自动发布，结果回传服务端。",
+            foreground="#8b9bb0", wraplength=900, justify="left",
+        ).pack(anchor="w", padx=12, pady=(0, 8))
+        self._update_agent_status()
+
+    # ---------- 基础
+    def _build_logs_tab(self, pad) -> None:
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="运行日志")
+        bar = ttk.Frame(tab)
+        bar.pack(fill="x", padx=8, pady=6)
+        self.log_auto_clear_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            bar, text="超过 2000 行自动清屏（先上传）", variable=self.log_auto_clear_var
+        ).pack(side="left", padx=(0, 12))
+        ttk.Button(bar, text="立即上传", command=self._upload_logs_clicked).pack(
+            side="left", padx=4
+        )
+        ttk.Button(bar, text="立即清屏", command=self._clear_logs_clicked).pack(
+            side="left", padx=4
+        )
+        ttk.Button(bar, text="打开日志目录", command=self._open_log_dir).pack(
+            side="left", padx=4
+        )
+        self.log_status_var = tk.StringVar(value="日志会先上传服务端，成功后才清屏")
+        ttk.Label(bar, textvariable=self.log_status_var, foreground="#8b9bb0").pack(
+            side="left", padx=12
+        )
+        self.log_text = scrolledtext.ScrolledText(
+            tab, font=("Consolas", 9), state="disabled", wrap="word"
+        )
+        self.log_text.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+    # ---------- 选剧程序：素材上传
+    def _build_upload_tab(self, pad) -> None:
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="上传状态")
+        bar = ttk.Frame(tab)
+        bar.pack(fill="x", padx=8, pady=6)
+        ttk.Button(bar, text="刷新", command=self.refresh_upload_tab).pack(side="left", padx=4)
+        ttk.Button(bar, text="上传全部未完成", command=self._upload_all_clicked).pack(
+            side="left", padx=4
+        )
+        ttk.Button(bar, text="重试失败", command=self._retry_failed_clicked).pack(
+            side="left", padx=4
+        )
+        ttk.Button(bar, text="打开素材目录", command=self._open_download_dir).pack(
+            side="left", padx=4
+        )
+        cols = ("drama", "file", "size", "status", "error")
+        self.upload_tree = ttk.Treeview(tab, columns=cols, show="headings", height=14)
+        for col, title, width in (
+            ("drama", "剧 ID", 90), ("file", "文件", 180), ("size", "大小", 90),
+            ("status", "状态", 80), ("error", "错误", 420),
+        ):
+            self.upload_tree.heading(col, text=title)
+            self.upload_tree.column(col, width=width, anchor="w")
+        self.upload_tree.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self._scan_upload_files()
+        self.refresh_upload_tab()
+
+    def _episode_files_for_upload(self, drama: str) -> list[dict]:
+        folder = DOWNLOAD_DIR / drama
+        manifest = folder / "manifest.json"
+        items: list[dict] = []
+        data = {}
+        if manifest.is_file():
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
+        for f in data.get("files") or []:
+            name = str(f.get("name") or "")
+            path = folder / name
+            if name and path.is_file():
+                items.append({
+                    "name": name, "path": path, "kind": f.get("kind") or "",
+                    "sort": int(f.get("sort") or 0), "size": path.stat().st_size,
+                })
+        if not items and folder.is_dir():
+            for path in sorted(folder.iterdir()):
+                if path.suffix.lower() in IMAGE_EXT + VIDEO_EXT:
+                    items.append({
+                        "name": path.name, "path": path,
+                        "kind": "image" if path.suffix.lower() in IMAGE_EXT else "episode",
+                        "sort": 1 if path.suffix.lower() in IMAGE_EXT else 1,
+                        "size": path.stat().st_size,
+                    })
+        return items
+
+    def _episode_upload_meta(self, drama: str) -> dict:
+        folder = DOWNLOAD_DIR / drama
+        data = {}
+        try:
+            data = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+        promos = data.get("promo_links") or []
+        return {
+            "title": str(data.get("title") or "").strip(),
+            "upstream": str(data.get("upstream") or "").strip(),
+            "language": str(data.get("language") or "").strip(),
+            "share": data.get("rate"),
+            "promo": promos[0] if promos else "",
+            "app": promos[1] if len(promos) > 1 else "",
+            "copy": str(data.get("promo_copy") or "").strip(),
+        }
+
+    def _scan_upload_files(self) -> None:
+        if not DOWNLOAD_DIR.is_dir():
+            return
+        for folder in DOWNLOAD_DIR.iterdir():
+            if not folder.is_dir() or not (folder / "manifest.json").is_file():
+                continue
+            drama = folder.name
+            for item in self._episode_files_for_upload(drama):
+                key = f"{drama}/{item['name']}"
+                self._upload_rows.setdefault(
+                    key, {"drama": drama, "file": item["name"], "size": item["size"],
+                          "status": "待上传", "error": ""}
+                )
+
+    def refresh_upload_tab(self) -> None:
+        tree = getattr(self, "upload_tree", None)
+        if tree is None:
+            return
+        tree.delete(*tree.get_children())
+        for key in sorted(self._upload_rows):
+            r = self._upload_rows[key]
+            tree.insert("", "end", iid=key, values=(
+                r.get("drama", ""), r.get("file", ""), human_size(int(r.get("size") or 0)),
+                r.get("status", ""), r.get("error", ""),
+            ))
+
+    def _open_download_dir(self) -> None:
+        try:
+            DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(DOWNLOAD_DIR))  # type: ignore[attr-defined]
+        except Exception as exc:
+            messagebox.showerror("打开素材目录", str(exc))
+
+    def _upload_file(self, drama: str, path: Path, kind: str, sort: int,
+                     meta: dict, with_meta: bool) -> tuple[bool, str]:
+        if path.stat().st_size > 95 * 1024 * 1024:
+            return False, "文件超过 95MB，请手动压缩后上传"
+        primary = "1" if (kind == "image" or sort == 1) else "0"
+        params = {"drama": drama, "name": path.name, "primary": primary}
+        if kind == "episode" and sort > 0:
+            params["part"] = str(sort)
+        if with_meta:
+            for key in ("title", "upstream", "language", "share", "promo", "app", "copy"):
+                if meta.get(key) not in (None, ""):
+                    params[key] = str(meta[key])
+        base = str(self.cfg.get("base_url") or DEFAULT_BASE).rstrip("/")
+        url = base + "/api/assets/upload?" + urllib.parse.urlencode(params)
+        content_type = {
+            ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+            ".webp": "image/webp", ".mp4": "video/mp4", ".mov": "video/quicktime",
+            ".webm": "video/webm",
+        }.get(path.suffix.lower(), "application/octet-stream")
+        data = path.read_bytes()
+        last = ""
+        for attempt in range(3):
+            try:
+                token = self._client_token()
+            except Exception as exc:
+                return False, str(exc)[:160]
+            try:
+                req = urllib.request.Request(
+                    url, data=data, method="POST",
+                    headers={"User-Agent": UA, "X-Api-Token": token,
+                             "Content-Type": content_type},
+                )
+                with urllib.request.urlopen(req, timeout=180) as resp:
+                    raw = resp.read().decode("utf-8")
+                    if not (200 <= resp.status < 300):
+                        raise RuntimeError(f"HTTP {resp.status}")
+                res = json.loads(raw) if raw.strip() else {}
+                if res.get("error"):
+                    raise RuntimeError(str(res["error"]))
+                return True, ""
+            except urllib.error.HTTPError as exc:
+                last = f"HTTP {exc.code}"
+                if exc.code in (401, 403):
+                    self._reset_client_token()
+                if attempt < 2:
+                    time.sleep((2, 5, 15)[attempt])
+            except Exception as exc:
+                last = str(exc)[:160]
+                if attempt < 2:
+                    time.sleep((2, 5, 15)[attempt])
+        return False, last
+
+    def _upload_one_episode(self, drama: str, force: bool = False) -> bool:
+        items = self._episode_files_for_upload(drama)
+        if not items:
+            return True
+        meta = self._episode_upload_meta(drama)
+        items.sort(key=lambda x: (0 if x["kind"] == "image" else 1, int(x.get("sort") or 0)))
+        all_ok = True
+        first_uploaded = False
+        for item in items:
+            key = f"{drama}/{item['name']}"
+            rec = self._upload_rows.setdefault(
+                key, {"drama": drama, "file": item["name"], "size": item["size"],
+                      "status": "待上传", "error": ""}
+            )
+            if rec.get("status") == "成功" and not force:
+                continue
+            rec["status"] = "上传中"
+            rec["error"] = ""
+            self.ui(self.refresh_upload_tab)
+            try:
+                ok, err = self._upload_file(
+                    drama, item["path"], item["kind"], int(item.get("sort") or 0),
+                    meta, with_meta=not first_uploaded,
+                )
+            except Exception as exc:
+                ok, err = False, str(exc)[:160]
+            rec["status"] = "成功" if ok else "失败"
+            rec["error"] = "" if ok else err
+            if ok:
+                first_uploaded = True
+                self.log(f"[{drama}] 已上传 {item['name']}（{human_size(item['size'])}）")
+            else:
+                all_ok = False
+                self.log(f"[{drama}] 上传失败 {item['name']}：{err}")
+            self.ui(self.refresh_upload_tab)
+        return all_ok
+
+    def _upload_all_clicked(self) -> None:
+        if self.busy:
+            return
+        for item in self._upload_rows.values():
+            if item.get("status") != "成功":
+                item["status"] = "待上传"
+                item["error"] = ""
+        self._run("上传全部素材", self._upload_all_worker)
+
+    def _upload_all_worker(self) -> None:
+        dramas = sorted({r.get("drama") for r in self._upload_rows.values() if r.get("status") != "成功"})
+        for drama in dramas:
+            self.set_status(f"上传 {drama}")
+            try:
+                self._upload_one_episode(drama, force=True)
+            except Exception as exc:
+                self.log(f"[{drama}] 上传异常：{exc}")
+        self.log("[上传] 全部任务处理完成")
+        self.ui(self.refresh_upload_tab)
+
+    def _retry_failed_clicked(self) -> None:
+        if self.busy:
+            return
+        failed = sorted({r.get("drama") for r in self._upload_rows.values() if r.get("status") == "失败"})
+        if not failed:
+            messagebox.showinfo("重试失败", "当前没有失败的上传任务。")
+            return
+
+        def task():
+            for drama in failed:
+                self._upload_one_episode(drama, force=True)
+            self.ui(self.refresh_upload_tab)
+
+        self._run("重试上传", task)
+
+    def log(self, msg: str) -> None:
+        """写界面队列 + 本地日志文件 + 待上传队列。"""
+        line = f"{now_text()} {msg}"
+        self.q.put(line)
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            machine = str(getattr(self, "machine_var", None).get() if hasattr(self, "machine_var") else MACHINE_NAME)
+            machine = (machine or MACHINE_NAME).strip() or MACHINE_NAME
+            day = time.strftime("%Y-%m-%d")
+            path = LOG_DIR / f"{machine}-{day}.log"
+            with self._log_lock:
+                if path.exists() and path.stat().st_size > LOG_FILE_MAX_BYTES:
+                    try:
+                        path.replace(path.with_suffix(".log.1"))
+                    except OSError:
+                        pass
+                with path.open("a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+                with LOG_PENDING.open("a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+        except Exception:
+            pass
+
+    def _drain_log(self) -> None:
+        try:
+            while True:
+                msg = self.q.get_nowait()
+                self.log_text.configure(state="normal")
+                self.log_text.insert("end", msg + "\n")
+                self.log_text.see("end")
+                self.log_text.configure(state="disabled")
+                self._log_ui_lines += 1
+            if self._log_ui_lines > LOG_UI_MAX_LINES and self.log_auto_clear_var.get():
+                self._auto_clear_logs()
+        except queue.Empty:
+            pass
+        self.root.after(120, self._drain_log)
+
+    def _log_level(self, msg: str) -> str:
+        if any(k in msg for k in ("[错误]", "[失败]", "失败：", "错误：")):
+            return "error"
+        if any(k in msg for k in ("[警告]", "[重试]")):
+            return "warn"
+        return "info"
+
+    def _read_pending_logs(self) -> list[str]:
+        try:
+            with LOG_PENDING.open("r", encoding="utf-8") as f:
+                return [line.rstrip("\n") for line in f if line.strip()]
+        except FileNotFoundError:
+            return []
+        except Exception:
+            return []
+
+    def _rewrite_pending_logs(self, uploaded: int) -> None:
+        lines = self._read_pending_logs()
+        rest = lines[uploaded:]
+        tmp = LOG_PENDING.with_suffix(".tmp")
+        try:
+            with tmp.open("w", encoding="utf-8") as f:
+                for line in rest:
+                    f.write(line + "\n")
+            tmp.replace(LOG_PENDING)
+        except Exception:
+            pass
+
+    def _upload_logs_sync(self, quiet: bool = False) -> bool:
+        with self._log_upload_lock:
+            return self._upload_logs_unlocked(quiet)
+
+    def _upload_logs_unlocked(self, quiet: bool = False) -> bool:
+        lines = self._read_pending_logs()
+        if not lines:
+            return True
+        try:
+            token = self._client_token()
+        except Exception as exc:
+            if not quiet:
+                self.log_status_var.set(f"日志上传失败：{str(exc)[:80]}，已保留本地日志")
+            return False
+        sent = 0
+        try:
+            for i in range(0, len(lines), 400):
+                chunk = lines[i:i + 400]
+                payload = {
+                    "role": self.role,
+                    "version": CLIENT_VERSION,
+                    "lines": [
+                        {
+                            "ts": line[:19],
+                            "level": self._log_level(line[20:] if len(line) > 20 else line),
+                            "msg": line[20:] if len(line) > 20 else line,
+                        }
+                        for line in chunk
+                    ],
+                }
+                self._api_request("POST", "/api/client/logs", payload, token=token, timeout=25)
+                sent += len(chunk)
+            if sent:
+                self._rewrite_pending_logs(sent)
+            if not quiet:
+                self.log_status_var.set(f"已上传 {sent} 行日志")
+            return True
+        except Exception as exc:
+            if not quiet:
+                self.log_status_var.set(f"日志上传失败：{str(exc)[:80]}，已保留本地日志")
+            return False
+
+    def _log_upload_loop(self) -> None:
+        while True:
+            time.sleep(60)
+            try:
+                if self._read_pending_logs():
+                    self._upload_logs_sync(quiet=True)
+            except Exception:
+                pass
+
+    def _upload_logs_clicked(self) -> None:
+        ok = self._upload_logs_sync()
+        if ok:
+            messagebox.showinfo("日志上传", "日志已上传服务端")
+
+    def _clear_logs_clicked(self) -> None:
+        ok = self._upload_logs_sync()
+        if not ok:
+            messagebox.showwarning("日志未清空", "日志上传失败，已保留本地日志，请检查网络/Token 后重试。")
+            return
+        self._clear_log_text()
+
+    def _auto_clear_logs(self) -> None:
+        if self._log_uploading or time.time() < self._log_clear_block_until:
+            return
+        self._log_uploading = True
+
+        def task() -> None:
+            ok = self._upload_logs_sync(quiet=True)
+
+            def done() -> None:
+                self._log_uploading = False
+                if ok:
+                    self._clear_log_text()
+                else:
+                    self._log_clear_block_until = time.time() + 300
+                    self.log_status_var.set("自动清屏已跳过：日志上传失败，内容保留 5 分钟后重试")
+
+            self.ui(done)
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _clear_log_text(self) -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+        self._log_ui_lines = 0
+
+    def _open_log_dir(self) -> None:
+        try:
+            os.startfile(str(LOG_DIR))  # type: ignore[attr-defined]
+        except Exception as exc:
+            messagebox.showerror("打开日志目录", str(exc))
+
+    def ui(self, fn) -> None:
+        self.root.after(0, fn)
+
+    def set_status(self, text: str) -> None:
+        self.ui(lambda: self.status_var.set(text))
+
+    # ---------- 自动更新
+    def _check_update(self, manual: bool = False) -> None:
+        def work():
+            try:
+                req = urllib.request.Request(
+                    UPDATE_URL + f"?t={int(time.time())}", headers={"User-Agent": UA}
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    info = json.loads(resp.read().decode("utf-8"))
+                role_info = info.get(self.role) if isinstance(info.get(self.role), dict) else {}
+                fallback = info.get("version") if self.role == "publish" else ""
+                remote = str(role_info.get("version") or fallback or "").strip()
+                if not remote:
+                    raise RuntimeError("服务器未提供该程序的版本信息")
+                merged = {**info, **role_info}
+                if version_tuple(remote) <= version_tuple(CLIENT_VERSION):
+                    self.log(f"[更新] 已是最新版本 {CLIENT_VERSION}")
+                    if manual:
+                        self.ui(lambda: messagebox.showinfo(
+                            "检查更新", f"已是最新版本 {CLIENT_VERSION}"))
+                    return
+                self.log(f"[更新] 发现新版本 {remote}（当前 {CLIENT_VERSION}）")
+                self.ui(lambda: self._prompt_update(merged, remote))
+            except Exception as exc:
+                self.log(f"[更新] 检查失败：{exc}")
+                if manual:
+                    self.ui(lambda: messagebox.showerror("检查更新", f"检查失败：{exc}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _prompt_update(self, info: dict, remote: str) -> None:
+        notes = str(info.get("notes") or "").strip()
+        text = f"当前版本：{CLIENT_VERSION}\n最新版本：{remote}"
+        if notes:
+            text += f"\n\n{notes}"
+        text += "\n\n现在下载并更新吗？（更新后需重启客户端）"
+        if not messagebox.askyesno("发现新版本", text):
+            return
+        self.log(f"[更新] 正在下载 {remote}…")
+        threading.Thread(target=self._download_update, args=(remote,), daemon=True).start()
+
+    def _download_update(self, remote: str) -> None:
+        try:
+            if getattr(sys, "frozen", False):
+                self._download_exe_update(remote)
+                return
+            req = urllib.request.Request(
+                UPDATE_PY_URL + f"?t={int(time.time())}", headers={"User-Agent": UA}
+            )
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                src = resp.read().decode("utf-8")
+            compile(src, "wangpai_client.py", "exec")
+            if "CLIENT_VERSION" not in src:
+                raise RuntimeError("下载内容不是客户端程序")
+            target = Path(__file__).resolve()
+            shutil.copy2(target, target.with_suffix(".bak"))
+            target.write_text(src, encoding="utf-8")
+            self.log(f"[更新] 已更新到 {remote}，重启后生效")
+            self.ui(lambda: self._finish_update(remote))
+        except Exception as exc:
+            self.log(f"[更新] 下载失败：{exc}")
+            self.ui(lambda: messagebox.showerror("更新失败", str(exc)))
+
+    def _download_exe_update(self, remote: str) -> None:
+        req = urllib.request.Request(
+            update_exe_url(self.role) + f"?t={int(time.time())}", headers={"User-Agent": UA}
+        )
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            data = resp.read()
+        if len(data) < 5 * 1024 * 1024:
+            raise RuntimeError("更新包不完整，请稍后重试")
+        target = Path(sys.executable).resolve()
+        stem = target.stem
+        new = target.with_name(f"{stem}.new.exe")
+        new.write_bytes(data)
+        bat = target.with_name(f"update-{stem}.bat")
+        bat.write_text(
+            "@echo off\r\n"
+            'cd /d "%~dp0"\r\n'
+            "timeout /t 2 /nobreak >nul\r\n"
+            f'move /y "{new.name}" "{target.name}"\r\n'
+            f'start "" "{target.name}"\r\n'
+            'del "%~f0"\r\n',
+            encoding="mbcs",
+            errors="ignore",
+        )
+        self.log(f"[更新] 已下载 {remote}，正在重启…")
+        subprocess.Popen(
+            ["cmd", "/c", str(bat)],
+            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+            close_fds=True,
+        )
+        self.ui(self.root.destroy)
+
+    def _finish_update(self, remote: str) -> None:
+        if messagebox.askyesno("更新完成", f"已更新到 {remote}。\n现在重启客户端？"):
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve())])
+            self.root.destroy()
+
+    # ---------- 网络测速
+    def start_speedtest(self) -> None:
+        if self.busy:
+            return
+        if self._speedtest_running:
+            messagebox.showinfo("正在测速", "网络测速正在进行，请稍候。")
+            return
+        self._speedtest_running = True
+
+        def task():
+            try:
+                self._speedtest_flow()
+            finally:
+                self._speedtest_running = False
+
+        self._run("网络测速", task)
+
+    def _auto_speedtest(self) -> None:
+        """启动后自动测一次，之后按固定间隔复测；可随时在设置里关闭。"""
+        self.root.after(SPEEDTEST_INTERVAL_MIN * 60 * 1000, self._auto_speedtest)
+        self._auto_speedtest_once()
+
+    def _on_auto_speedtest_toggle(self) -> None:
+        self.save_settings()
+        if self.auto_speed_var.get():
+            self._auto_speedtest_once()
+
+    def _auto_speedtest_once(self) -> None:
+        if not self.auto_speed_var.get():
+            return
+        if self.busy or self._speedtest_running:
+            return
+        self._speedtest_running = True
+        self.log("[自动测速] 开始后台测速…")
+
+        def worker():
+            try:
+                self._speedtest_flow()
+            except Exception as exc:
+                self.log(f"[自动测速] 失败：{exc}")
+            finally:
+                self._speedtest_running = False
+                self.ui(lambda: self.status_var.set("就绪") if not self.busy else None)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _speedtest_flow(self) -> None:
+        self.log("[测速] 正在评估到 Facebook 的网络质量…")
+        self.set_status("测速：连接 Facebook")
+        metrics = probe_facebook_network()
+        latency = metrics.get("latency")
+        jitter = metrics.get("jitter")
+        mbps = metrics.get("mbps")
+        grade, color = fb_quality_grade(metrics)
+
+        def ms_text(value):
+            return f"{value:.0f}ms" if value is not None else "-"
+
+        def mb_text(value):
+            return f"{value:.1f} Mbps" if value is not None else "-"
+
+        text = "FB 网络：" + " · ".join([
+            grade,
+            f"延迟 {ms_text(latency)}",
+            f"抖动 {ms_text(jitter)}",
+            f"连通 {metrics['ok']}/{metrics['rounds']}",
+            f"下载 {mb_text(mbps)}",
+        ])
+        self.ui(lambda: self._show_speed_result(text, color))
+
+        if latency is not None:
+            self.log(
+                f"[测速] FB 延迟 {latency:.0f} ms（平均 {metrics['avg']:.0f} ms，"
+                f"抖动 {ms_text(jitter)}），连通 {metrics['ok']}/{metrics['rounds']}"
+            )
+        else:
+            self.log("[测速] 无法连接 Facebook（TCP 全部失败）。")
+        if metrics.get("http_ok"):
+            self.log(
+                f"[测速] FB 下载 {mb_text(mbps)}，样本 {metrics['bytes'] / 1024:.0f} KB，"
+                f"TTFB {ms_text(metrics.get('ttfb'))}"
+            )
+        else:
+            self.log(f"[测速] Facebook HTTPS 不可用：{metrics.get('error') or '连接失败'}")
+
+        advice = []
+        if metrics["ok"] < metrics["rounds"]:
+            advice.append("到 Facebook 存在连接失败，建议更换代理节点或线路。")
+        if jitter is not None and jitter > 150:
+            advice.append("网络抖动较大，视频上传可能中断。")
+        if latency is not None and latency > 600:
+            advice.append("到 Facebook 延迟较高，发布操作会明显变慢。")
+        if mbps is not None and mbps < 2:
+            advice.append("FB 下载带宽偏低，上传视频可能同样很慢。")
+        for line in advice:
+            self.log(f"[测速] 建议：{line}")
+        if grade in ("优秀", "良好"):
+            self.log(f"[测速] 当前网络质量{grade}，适合发布。")
+
+    def _show_speed_result(self, text: str, color: str) -> None:
+        self.speed_var.set(text)
+        self.speed_label.configure(foreground=color)
+        self._last_speed_text = text
+        self._report_async()
+
+    @staticmethod
+    def _int_var(var: tk.StringVar, default: int, low: int, high: int) -> int:
+        try:
+            value = int(str(var.get()).strip())
+        except Exception:
+            value = default
+        return max(low, min(high, value))
+
+    # ---------- 状态上报（集中看板）
+    def _report_once(self) -> None:
+        try:
+            conn = local_db()
+            try:
+                get = lambda sql: conn.execute(sql).fetchone()["c"]
+                accounts = int(get("SELECT COUNT(*) c FROM accounts WHERE status='active'"))
+                pending = int(get("SELECT COUNT(*) c FROM posts WHERE status IN ('draft','failed')"))
+                published_today = int(get(
+                    "SELECT COUNT(*) c FROM posts WHERE status='published'"
+                    " AND date(published_at)=date('now','localtime')"
+                ))
+                failed = int(get("SELECT COUNT(*) c FROM posts WHERE status='failed'"))
+                last_pub = get("SELECT MAX(published_at) c FROM posts WHERE status='published'") or ""
+                row = conn.execute(
+                    "SELECT error c FROM posts WHERE status='failed' ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                last_error = (row["c"] if row else "") or ""
+                page_rows = conn.execute(
+                    "SELECT name,page_url,platform,status FROM accounts ORDER BY id LIMIT 200"
+                ).fetchall()
+                pages = [
+                    {
+                        "name": (r["name"] or "").strip(),
+                        "url": (r["page_url"] or "").strip(),
+                        "platform": r["platform"] or "",
+                        "status": r["status"] or "",
+                    }
+                    for r in page_rows
+                ]
+            finally:
+                conn.close()
+            payload = {
+                "role": self.role,
+                "version": CLIENT_VERSION,
+                "accounts": accounts,
+                "pending": pending,
+                "published_today": published_today,
+                "failed": failed,
+                "speed": self._last_speed_text,
+                "last_error": str(last_error)[:300],
+                "last_publish_at": last_pub,
+                "pages": pages,
+            }
+            self._api_request("POST", "/client/report", payload, timeout=8)
+            self._report_error_logged = False
+        except Exception as exc:
+            if not getattr(self, "_report_error_logged", False):
+                self._report_error_logged = True
+                self.log(f"[上报] 状态上报失败（不影响发布）：{exc}")
+
+    def _report_async(self) -> None:
+        threading.Thread(target=self._report_once, daemon=True).start()
+
+    def _report_loop(self) -> None:
+        time.sleep(10)
+        while True:
+            self._report_once()
+            policy = self._current_policy() or {}
+            interval = int(policy.get("report_interval_sec") or 300)
+            time.sleep(max(60, min(interval, 3600)))
+
+    # ---------- 服务端发布策略
+    def _load_policy_cache(self) -> None:
+        try:
+            data = json.loads(POLICY_PATH.read_text(encoding="utf-8"))
+            self.policy = data if isinstance(data, dict) else None
+        except Exception:
+            self.policy = None
+
+    def _save_policy_cache(self, policy: dict) -> None:
+        try:
+            POLICY_PATH.parent.mkdir(parents=True, exist_ok=True)
+            POLICY_PATH.write_text(json.dumps(policy, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _refresh_policy(self) -> bool:
+        try:
+            res = self._api_request("GET", "/api/client/policy")
+            policy = res.get("policy")
+            if isinstance(policy, dict):
+                self.policy = policy
+                self._save_policy_cache(policy)
+                self.log(
+                    f"[策略] 已同步：时段 {policy.get('windows')} · 每日 {policy.get('daily_limit')} 条 · "
+                    f"间隔 {policy.get('interval_min')}-{policy.get('interval_max')} 分钟"
+                )
+                return True
+        except Exception as exc:
+            self.log(f"[策略] 同步失败：{exc}")
+        return False
+
+    def _refresh_policy_async(self) -> None:
+        threading.Thread(target=self._refresh_policy, daemon=True).start()
+
+    def _policy_loop(self) -> None:
+        while True:
+            time.sleep(600)
+            self._refresh_policy()
+
+    def _current_policy(self) -> dict | None:
+        if not isinstance(getattr(self, "policy", None), dict):
+            self._load_policy_cache()
+        return self.policy if isinstance(self.policy, dict) else None
+
+    # ---------- 机器凭证（每台机器独立 Token）
+    def _machine_name(self) -> str:
+        return str(self.cfg.get("machine_name") or MACHINE_NAME).strip() or MACHINE_NAME
+
+    def _ensure_instance_id(self) -> str:
+        """安装实例 ID：首次运行生成并持久化，用于识别同名不同机器。"""
+        text = str(self.cfg.get("instance_id") or "").strip()
+        if text:
+            return text
+        text = uuid.uuid4().hex
+        self.cfg["instance_id"] = text
+        try:
+            save_config(self.cfg)
+        except Exception:
+            pass
+        return text
+
+    def _register_client(self) -> tuple:
+        """用主 Token 注册本机，换取机器专属 Token。"""
+        master = str(self.cfg.get("api_token") or "").strip()
+        if not master:
+            return False, "未配置 API Token"
+        base = str(self.cfg.get("base_url") or DEFAULT_BASE).rstrip("/")
+        machine = self._machine_name()
+        instance_id = self._ensure_instance_id()
+        payload = {"machine": machine, "instance_id": instance_id, "role": self.role}
+        req = urllib.request.Request(
+            base + "/api/client/register",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "X-Api-Token": master,
+                "User-Agent": UA,
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                raw = resp.read().decode("utf-8")
+            res = json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as exc:
+            message = ""
+            try:
+                body = json.loads(exc.read().decode("utf-8")) or {}
+                message = str(body.get("message") or body.get("error") or "")
+            except Exception:
+                message = ""
+            if exc.code == 409:
+                tip = f"{machine}-{uuid.uuid4().hex[:4]}"
+                msg = message or f"机器名「{machine}」已被另一台机器使用"
+                self._client_conflict = msg
+                return False, f"{msg}。建议改用：{tip}"
+            return False, f"注册失败：HTTP {exc.code}"
+        except Exception as exc:
+            return False, f"注册失败：{exc}"
+        token = str(res.get("token") or "").strip()
+        if not token:
+            return False, str(res.get("error") or "注册失败：服务端未返回机器 Token")
+        with self._client_lock:
+            self.cfg["instance_id"] = instance_id
+            self.cfg["client_token"] = token
+            self.cfg["client_token_machine"] = machine
+            try:
+                save_config(self.cfg)
+            except Exception:
+                pass
+        self._client_conflict = ""
+        return True, ""
+
+    def _reset_client_token(self) -> None:
+        with self._client_lock:
+            self.cfg.pop("client_token", None)
+            self.cfg.pop("client_token_machine", None)
+            try:
+                save_config(self.cfg)
+            except Exception:
+                pass
+
+    def _client_token(self) -> str:
+        """机器专属 Token；机器名变化或服务端重置后自动重新注册。"""
+        with self._client_lock:
+            token = str(self.cfg.get("client_token") or "").strip()
+            if token and str(self.cfg.get("client_token_machine") or "") == self._machine_name():
+                return token
+        ok, err = self._register_client()
+        if not ok:
+            raise RuntimeError(err or "机器凭证注册失败")
+        return str(self.cfg.get("client_token") or "").strip()
+
+    def _register_after_save(self) -> None:
+        def task() -> None:
+            ok, err = self._register_client()
+            if ok:
+                self.log(f"[凭证] 机器「{self._machine_name()}」已注册独立 Token")
+                if self.role == "publish":
+                    self._report_async()
+                    self._refresh_policy_async()
+                self.ui(self._update_agent_status)
+                return
+            self.log(f"[凭证] {err}")
+            self.ui(lambda: messagebox.showerror(
+                "机器凭证注册失败", err + "\n\n请修改顶部机器名后重新保存。"
+            ))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    # ---------- 服务端下发任务（Phase 1）
+    def _api_request(self, method: str, path: str, payload: dict | None = None,
+                     token: str = "", timeout: int = 20, _retry: bool = True) -> dict:
+        base = str(self.cfg.get("base_url") or DEFAULT_BASE).rstrip("/")
+        token = token or self._client_token()
+        headers = {
+            "User-Agent": UA,
+            "Accept": "application/json",
+            "X-Api-Token": token,
+        }
+        data = None
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            if _retry and exc.code in (401, 403):
+                self._reset_client_token()
+                return self._api_request(method, path, payload, token="", timeout=timeout,
+                                         _retry=False)
+            raise
+        return json.loads(raw) if raw.strip() else {}
+
+    def _update_agent_status(self) -> None:
+        if not hasattr(self, "agent_status_var"):
+            return
+        cfg = self.cfg or {}
+        machine = self._machine_name()
+        enabled = bool(getattr(self, "_agent_enabled", False))
+        parts = ["自动执行：运行中" if enabled else "自动执行：已关闭", f"机器 {machine}"]
+        if not str(cfg.get("api_token") or "").strip():
+            parts.append("未填写 API Token")
+        elif self._client_conflict:
+            parts.append(f"机器名冲突：{self._client_conflict}")
+        elif str(cfg.get("client_token") or "").strip():
+            parts.append("机器凭证已注册")
+        else:
+            parts.append("机器凭证未注册")
+        self.agent_status_var.set(" · ".join(parts))
+
+    def _on_agent_toggle(self) -> None:
+        self._agent_enabled = bool(self.agent_var.get())
+        cfg = load_config()
+        cfg["workflow_enabled"] = self._agent_enabled
+        try:
+            save_config(cfg)
+            self.cfg = cfg
+        except Exception as exc:
+            self.log(f"[工作流] 保存开关失败：{exc}")
+        self.log(f"[工作流] 自动执行已{'开启' if self._agent_enabled else '关闭'}")
+        self._update_agent_status()
+
+    def start_agent_sync(self) -> None:
+        if self.busy:
+            return
+
+        def task():
+            cfg = load_config()
+            self.cfg = cfg
+            try:
+                token = self._client_token()
+            except Exception as exc:
+                self.log(f"[工作流] 机器凭证不可用：{exc}")
+                return
+            machine = self._machine_name()
+            accounts = [
+                a for a in list_accounts_local()
+                if str(a.get("platform") or "") in ("facebook", "facebook_page", "facebook_profile")
+            ]
+            urls, skipped = [], 0
+            for acct in accounts:
+                url = (acct.get("page_url") or "").strip()
+                if not url:
+                    skipped += 1
+                    continue
+                try:
+                    self._api_request("POST", "/api/accounts/upsert", {
+                        "platform": acct.get("platform") or "facebook_profile",
+                        "name": acct.get("name") or "",
+                        "handle": acct.get("handle") or "",
+                        "page_url": url,
+                        "external_id": acct.get("external_id") or "",
+                    }, token=token)
+                    urls.append(url)
+                except Exception as exc:
+                    self.log(f"[工作流] 主页同步失败 {acct.get('name') or url}：{exc}")
+            if not urls:
+                self.log("[工作流] 没有可同步的主页地址，请先在「FB 主页」完成登录登记")
+                return
+            res = self._api_request(
+                "POST", "/api/agent/bind",
+                {"page_urls": urls}, token=token,
+            )
+            bound = int(res.get("bound") or 0)
+            self.log(
+                f"[工作流] 机器 {machine}：提交 {len(urls)} 个主页，"
+                f"服务端绑定 {bound} 个"
+            )
+            if skipped:
+                self.log(f"[工作流] {skipped} 个账号没有主页地址，已跳过")
+            if bound < len(urls):
+                self.log("[工作流] 未绑定成功的主页可能尚未在服务端登记，请检查 API Token 是否同一账号")
+            self.ui(self._update_agent_status)
+
+        self._run("同步账号并绑定本机", task)
+
+    def start_agent_once(self) -> None:
+        if self.busy:
+            return
+
+        def task():
+            status = self._agent_run_once(load_config())
+            if status == "none":
+                self.log("[工作流] 当前没有可执行的任务")
+            elif status == "fail":
+                self.log("[工作流] 任务执行失败，已回传服务端，稍后自动重试")
+
+        self._run("执行服务端任务", task)
+
+    def _agent_loop(self) -> None:
+        time.sleep(15)
+        while True:
+            try:
+                self._agent_tick()
+            except Exception as exc:
+                self.log(f"[工作流] 后台循环异常：{exc}")
+            time.sleep(20)
+
+    def _agent_tick(self) -> None:
+        cfg = load_config()
+        if not cfg.get("workflow_enabled") or self.busy:
+            return
+        if not str(cfg.get("api_token") or "").strip():
+            return
+        if time.time() < getattr(self, "_agent_next_at", 0.0):
+            return
+        policy = self._current_policy()
+        if not policy:
+            self._refresh_policy()
+            policy = self._current_policy()
+        if not policy:
+            return
+        windows = parse_publish_windows(str(policy.get("windows") or ""))
+        if not in_publish_window(windows):
+            return
+        self.busy = True
+        self.ui(lambda: (self.status_var.set("工作流检查任务"), self._set_busy(True)))
+        status = "none"
+        try:
+            status = self._agent_run_once(cfg)
+        finally:
+            self.busy = False
+            self.ui(lambda: self._set_busy(False))
+        if status == "ok":
+            imin = max(1, int(policy.get("interval_min") or 10))
+            imax = max(1, int(policy.get("interval_max") or 30))
+            if imax < imin:
+                imin, imax = imax, imin
+            wait = random.randint(imin, imax) * 60
+            self._agent_next_at = time.time() + wait
+            self.log(f"[工作流] 下一条任务约 {wait // 60} 分钟后领取")
+        elif status == "fail":
+            self._agent_next_at = time.time() + 10 * 60
+            self.log("[工作流] 本次任务失败，10 分钟后再试")
+        else:
+            self._agent_next_at = time.time() + 5 * 60
+
+    def _agent_run_once(self, cfg: dict) -> str:
+        """领取并执行一条服务端任务；返回 none（无任务）/ ok（成功）/ fail（失败）。"""
+        self.cfg = cfg
+        try:
+            token = self._client_token()
+        except Exception as exc:
+            self.log(f"[工作流] 机器凭证不可用：{exc}")
+            return "none"
+        res = self._api_request("GET", "/api/agent/jobs?limit=1", token=token)
+        jobs = res.get("jobs") or []
+        if not jobs:
+            return "none"
+        job = jobs[0]
+        job_id = job.get("id")
+        ep_no = int(job.get("part") or 1)
+        self.log(
+            f"[工作流] 领取任务 {job_id}：{job.get('account_name') or ''} · "
+            f"{job.get('ep_title') or ''} EP{ep_no:02d}"
+        )
+        self.set_status(f"工作流发布 EP{ep_no:02d}")
+        ok = self._agent_execute(job, token)
+        if ok:
+            self.ui(self._update_agent_status)
+        return "ok" if ok else "fail"
+
+    def _agent_find_account(self, page_url: str) -> dict | None:
+        target = normalize_fb_url(page_url).lower()
+        if not target:
+            return None
+        for acct in list_accounts_local():
+            url = normalize_fb_url(str(acct.get("page_url") or "")).lower()
+            if url and url == target:
+                return acct
+        return None
+
+    def _agent_report(self, job: dict, token: str, ok: bool,
+                      post_url: str = "", error: str = "") -> None:
+        try:
+            self._api_request(
+                "POST", f"/api/agent/jobs/{int(job.get('id'))}/result",
+                {"ok": bool(ok), "post_url": post_url, "error": error}, token=token,
+            )
+        except Exception as exc:
+            self.log(f"[工作流] 回传任务结果失败：{exc}")
+
+    def _agent_download_video(self, job: dict) -> Path | None:
+        url = str(job.get("video_url") or "").strip()
+        if not url:
+            return None
+        drama = re.sub(r"[^\w.\-]+", "_", str(job.get("ep_folder") or "unknown")).strip("._") or "unknown"
+        part = max(1, int(job.get("part") or 1))
+        ext = os.path.splitext(urllib.parse.urlparse(url).path)[1].lower() or ".mp4"
+        folder = DOWNLOAD_DIR / drama
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"ep{part:02d}{ext}"
+        if target.exists() and target.stat().st_size >= 1024:
+            self.log(f"[工作流] 使用本地缓存视频：{target.name}")
+            return target
+        tmp = target.with_suffix(target.suffix + ".part")
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=180) as resp, open(tmp, "wb") as fh:
+            shutil.copyfileobj(resp, fh)
+        if tmp.stat().st_size < 1024:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise RuntimeError("下载的视频文件异常（过小）")
+        tmp.replace(target)
+        self.log(f"[工作流] 视频已下载到本地库：{target}（{human_size(target.stat().st_size)}）")
+        return target
+
+    def _agent_execute(self, job: dict, token: str) -> bool:
+        from playwright.sync_api import sync_playwright
+
+        page_url = str(job.get("account_page_url") or "")
+        if not self._ensure_chromium_ui():
+            self._agent_report(job, token, False, error="Chromium 未就绪")
+            return False
+        account = self._agent_find_account(page_url)
+        if not account:
+            self._agent_report(
+                job, token, False, error=f"本机无此主页环境：{page_url or '（空）'}"
+            )
+            self.log(f"[工作流] 跳过：本机没有主页 {page_url} 的登录环境")
+            return False
+        env_dir = ensure_account_profile(account, create=False)
+        if not Path(env_dir).exists():
+            self._agent_report(
+                job, token, False, error=f"本机主页环境未登录：{Path(env_dir).name}"
+            )
+            self.log(f"[工作流] 跳过：本机环境 {Path(env_dir).name} 不存在或未登录")
+            return False
+
+        video = None
+        try:
+            video = self._agent_download_video(job)
+        except Exception as exc:
+            self._agent_report(job, token, False, error=f"视频下载失败：{exc}")
+            self.log(f"[工作流] 视频下载失败：{exc}")
+            return False
+
+        post = {
+            "id": job.get("id"),
+            "caption": job.get("caption") or "",
+            "first_comment": job.get("first_comment") or "",
+            "link_url": job.get("link_url") or "",
+            "part": job.get("part") or 1,
+            "account_page_url": page_url,
+            "account_name": job.get("account_name") or "",
+        }
+        ep_no = int(post["part"])
+        post_url = ""
+        with sync_playwright() as p:
+            ctx = p.chromium.launch_persistent_context(
+                str(env_dir), headless=False, user_agent=UA,
+                viewport={"width": 1280, "height": 900},
+            )
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            try:
+                marker = self._caption_marker(post["caption"])
+                if video is not None:
+                    self._fb_post_reel(page, post, video)
+                    if marker and not self._verify_reel_post(page, page_url, marker):
+                        raise RuntimeError(
+                            "Reel 已提交，但主页上找不到它，可能仍在处理或被拦截"
+                        )
+                    post_url = self._capture_post_url(page, page_url, marker)
+                else:
+                    self._fb_post_one(page, post, None)
+                    if marker and not self._verify_post_visible(page, page_url, marker):
+                        raise RuntimeError("已点发布，但主页上找不到这条帖子")
+                    post_url = self._capture_post_url(page, page_url, marker)
+            except Exception as exc:
+                try:
+                    shot_dir = BASE_DIR / ".state" / "screenshots"
+                    shot_dir.mkdir(parents=True, exist_ok=True)
+                    shot = shot_dir / f"agent_{job.get('id')}_{int(time.time())}.png"
+                    page.screenshot(path=str(shot))
+                    self.log(f"[工作流] 已保存截图：{shot}")
+                except Exception:
+                    pass
+                self._agent_report(job, token, False, error=str(exc))
+                self.log(f"[工作流] 任务 {job.get('id')} 失败：{exc}")
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+                return False
+            try:
+                ctx.close()
+            except Exception:
+                pass
+
+        self._agent_report(job, token, True, post_url=post_url)
+        self._record_agent_post(job, account, video, post_url)
+        self.log(
+            f"[工作流] 已发布：{job.get('ep_title') or ''} EP{ep_no:02d}"
+            + (f" · {post_url}" if post_url else "")
+        )
+        self.ui(self.refresh_all)
+        return True
+
+    def _record_agent_post(self, job: dict, account: dict, video: Path | None,
+                           post_url: str) -> None:
+        """把服务端任务结果落到本地库，供视频库/发布计划查看。"""
+        drama = str(job.get("ep_folder") or "").strip()
+        if not drama:
+            return
+        try:
+            res = upsert_episode_local(
+                drama,
+                {"title": job.get("ep_title") or drama, "promo": job.get("link_url") or ""},
+            )
+            ep_id = int(res.get("id") or 0)
+            if not ep_id:
+                return
+            conn = local_db()
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO posts(plan_id,episode_id,account_id,part,total,platform," +
+                    "caption,first_comment,link_url,video_file,status,post_url,published_at,created_at)" +
+                    " VALUES(0,?,?,?,1,'facebook',?,?,?,?, 'published',?,?,?)",
+                    (
+                        ep_id, int(account.get("id") or 0), int(job.get("part") or 1),
+                        job.get("caption") or "", job.get("first_comment") or "",
+                        job.get("link_url") or "", video.name if video else "",
+                        post_url, now_text(), now_text(),
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as exc:
+            self.log(f"[工作流] 写入本地发布记录失败：{exc}")
+
+    # ---------- 浏览器环境修复
+    @staticmethod
+    def _playwright_dir_text() -> str:
+        local = os.environ.get("LOCALAPPDATA")
+        return str(Path(local) / "ms-playwright") if local else "ms-playwright"
+
+    def _ensure_chromium_ui(self) -> bool:
+        if ensure_chromium(self.log):
+            return True
+        self.ui(lambda: messagebox.showerror(
+            "浏览器组件未就绪",
+            "Playwright Chromium 缺失或安装不完整，无法打开浏览器。\n\n"
+            "请按顺序处理：\n"
+            "1. 检查网络/代理后点「修复浏览器」重试；\n"
+            "2. 关闭杀毒软件后重试；\n"
+            f"3. 仍失败可删除该目录后重启客户端：\n{self._playwright_dir_text()}",
+        ))
+        return False
+
+    def start_repair_browser(self) -> None:
+        if self.busy:
+            return
+        self._run("修复浏览器环境", self._repair_browser_flow)
+
+    def _repair_browser_flow(self) -> None:
+        self.log("[环境] 开始修复 Chromium（将重新下载约 150MB，请稍候）…")
+        if ensure_chromium(self.log, force=True):
+            self.log("[环境] 修复完成，Chromium 已可用")
+            self.ui(lambda: messagebox.showinfo(
+                "修复完成", "Playwright Chromium 已就绪，可以重新登录。"
+            ))
+        else:
+            self.ui(lambda: messagebox.showerror(
+                "修复失败",
+                "Chromium 仍未安装成功。\n\n"
+                "请检查网络/代理能否访问 Playwright 下载源，"
+                "或关闭杀毒软件后重试。",
+            ))
+
+    def save_settings(self) -> None:
+        cfg = load_config()
+        if hasattr(self, "dramas_text"):
+            cfg["dramas"] = self.dramas_text.get("1.0", "end").strip()
+        if hasattr(self, "auto_speed_var"):
+            cfg["auto_speedtest"] = bool(self.auto_speed_var.get())
+        cfg["base_url"] = (self.base_url_var.get().strip() or DEFAULT_BASE).rstrip("/")
+        old_api = str(cfg.get("api_token") or "").strip()
+        old_machine = str(cfg.get("machine_name") or "").strip()
+        new_api = self.api_token_var.get().strip()
+        new_machine = (self.machine_var.get().strip() or MACHINE_NAME)[:64]
+        cfg["api_token"] = new_api
+        cfg["machine_name"] = new_machine
+        # 主 Token 或机器名变化后，旧机器凭证不再适用，重新注册
+        if new_api != old_api or new_machine != old_machine:
+            cfg.pop("client_token", None)
+            cfg.pop("client_token_machine", None)
+            self._client_conflict = ""
+        if self.role == "publish" and hasattr(self, "agent_var"):
+            cfg["workflow_enabled"] = bool(self.agent_var.get())
+            self._agent_enabled = cfg["workflow_enabled"]
+        try:
+            save_config(cfg)
+            self.cfg = cfg
+            self.log("[设置] 已保存")
+        except Exception as exc:
+            messagebox.showerror("保存失败", str(exc))
+            return
+        if new_api:
+            self._register_after_save()
+
+    def refresh_local_info(self) -> None:
+        try:
+            info = local_summary()
+        except Exception as exc:
+            self.local_info_var.set(f"本地数据读取失败：{exc}")
+            return
+        self.local_info_var.set(
+            f"账号 {info['accounts']} 个 · 剧集 {info['episodes']} 部 · "
+            f"待发布 {info['pending']} 条 · 已发布 {info['published']} 条"
+        )
+
+    def refresh_all(self) -> None:
+        self.refresh_local_info()
+        self.refresh_videos()
+        self.refresh_accounts()
+        self.refresh_posts()
+
+    def _refresh_current_tab(self) -> None:
+        try:
+            text = self.notebook.tab(self.notebook.select(), "text")
+        except Exception:
+            return
+        if text == "视频库":
+            self.refresh_videos()
+        elif text == "FB 主页":
+            self.refresh_accounts()
+        elif text == "发布计划":
+            self.refresh_posts()
+        elif text == "上传状态":
+            self.refresh_upload_tab()
+
+    # ---------- 视频库
+    def refresh_videos(self) -> None:
+        if not hasattr(self, "video_tree"):
+            return
+        self.video_tree.delete(*self.video_tree.get_children())
+        self.video_rows = list_videos_local()
+        for i, row in enumerate(self.video_rows):
+            self.video_tree.insert("", "end", iid=str(i), values=(
+                row["drama_id"], row["title"], row["kind"], row["name"],
+                human_size(row["size"]),
+            ))
+
+    def _selected_video_rows(self) -> list:
+        return [self.video_rows[int(iid)] for iid in self.video_tree.selection()]
+
+    def delete_selected_videos(self) -> None:
+        rows = self._selected_video_rows()
+        if not rows:
+            messagebox.showinfo("未选择", "请先在视频库里选择要删除的文件。")
+            return
+        names = "\n".join(f"{r['title']} · {r['name']}" for r in rows[:8])
+        if not messagebox.askyesno(
+            "删除视频", f"确定删除以下 {len(rows)} 个本地文件？\n\n{names}\n\n删除后需重新拉取才能再发布。"
+        ):
+            return
+        failed = []
+        for row in rows:
+            try:
+                delete_video_local(row["path"])
+            except Exception as exc:
+                failed.append(f"{row['name']}: {exc}")
+        self.refresh_all()
+        self.log(f"[视频库] 已删除 {len(rows) - len(failed)} 个文件")
+        for item in failed:
+            self.log(f"[视频库] 删除失败：{item}")
+
+    def delete_selected_episode(self) -> None:
+        rows = self._selected_video_rows()
+        if not rows:
+            messagebox.showinfo("未选择", "请先选择该剧任意一个文件。")
+            return
+        episode_id = rows[0]["episode_id"]
+        title = rows[0]["title"]
+        if not messagebox.askyesno(
+            "删除整部剧",
+            f"确定删除《{title}》的本地视频、封面和发布记录？\n\n该操作不可恢复。",
+        ):
+            return
+        deleted = delete_episode_local(episode_id)
+        self.refresh_all()
+        self.log(f"[视频库] 已删除整部剧：{deleted or title}")
+
+    def open_video_folder(self) -> None:
+        rows = self._selected_video_rows()
+        if not rows:
+            rows = self.video_rows[:1]
+        if not rows:
+            return
+        folder = Path(rows[0]["path"]).parent
+        if folder.is_dir():
+            os.startfile(str(folder))
+
+    # ---------- FB 主页
+    def refresh_accounts(self) -> None:
+        if not hasattr(self, "account_tree"):
+            return
+        self.account_tree.delete(*self.account_tree.get_children())
+        self.account_rows = list_accounts_local()
+        for i, row in enumerate(self.account_rows):
+            self.account_tree.insert("", "end", iid=str(i), values=(
+                row["id"],
+                account_display_name(row["name"], row["page_url"] or ""),
+                account_profile_label(row),
+                PLATFORM_LABELS.get(row["platform"], row["platform"]),
+                row["page_url"] or "",
+                ACCOUNT_STATUS_LABELS.get(row["status"], row["status"]),
+                row["last_checked"] or "",
+            ))
+
+    def _selected_account_rows(self) -> list:
+        return [self.account_rows[int(iid)] for iid in self.account_tree.selection()]
+
+    def start_add_account(self) -> None:
+        form = self._ask_account_form()
+        if not form:
+            return
+        try:
+            res = upsert_account_local(
+                "facebook_profile", form["name"], form["url"], form.get("handle", "")
+            )
+            self.refresh_all()
+            action = "已新增" if res["action"] == "created" else "已更新"
+            self.log(f"[FB] 主页{action}：{form['name']}")
+        except Exception as exc:
+            messagebox.showerror("新增失败", str(exc))
+
+    def _ask_account_form(self) -> dict | None:
+        dlg = tk.Toplevel(self.root)
+        dlg.title("新增 Facebook 主页")
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+        pad = {"padx": 10, "pady": 6}
+
+        ttk.Label(dlg, text="名称").grid(row=0, column=0, sticky="e", **pad)
+        name_var = tk.StringVar()
+        ttk.Entry(dlg, textvariable=name_var, width=48).grid(row=0, column=1, sticky="we", **pad)
+        ttk.Label(dlg, text="主页地址").grid(row=1, column=0, sticky="e", **pad)
+        url_var = tk.StringVar(value="https://www.facebook.com/")
+        ttk.Entry(dlg, textvariable=url_var, width=48).grid(row=1, column=1, sticky="we", **pad)
+        ttk.Label(dlg, text="账号（可选）").grid(row=2, column=0, sticky="e", **pad)
+        handle_var = tk.StringVar()
+        ttk.Entry(dlg, textvariable=handle_var, width=48).grid(row=2, column=1, sticky="we", **pad)
+
+        result = {"value": None}
+
+        def submit():
+            name = name_var.get().strip()
+            url = url_var.get().strip()
+            if not name or not url:
+                messagebox.showwarning("缺少信息", "名称和主页地址都要填写。", parent=dlg)
+                return
+            if not url.lower().startswith(("http://", "https://")):
+                messagebox.showwarning("地址无效", "主页地址需以 http:// 或 https:// 开头。", parent=dlg)
+                return
+            result["value"] = {"name": name, "url": url, "handle": handle_var.get().strip()}
+            dlg.destroy()
+
+        buttons = ttk.Frame(dlg)
+        buttons.grid(row=3, column=0, columnspan=2, pady=(4, 10))
+        ttk.Button(buttons, text="确定", command=submit).pack(side="left", padx=6)
+        ttk.Button(buttons, text="取消", command=dlg.destroy).pack(side="left", padx=6)
+        dlg.wait_window()
+        return result["value"]
+
+    def delete_selected_accounts(self) -> None:
+        rows = self._selected_account_rows()
+        if not rows:
+            messagebox.showinfo("未选择", "请先选择要删除的主页。")
+            return
+        names = "、".join(r["name"] for r in rows)
+        if not messagebox.askyesno(
+            "删除主页", f"确定删除账号：{names}？\n\n该账号的发布计划也会一并删除。"
+        ):
+            return
+        for row in rows:
+            delete_account_local(row["id"])
+        self.refresh_all()
+        self.log(f"[FB] 已删除 {len(rows)} 个主页账号")
+
+    def start_check_accounts(self) -> None:
+        if self.busy:
+            return
+        rows = self._selected_account_rows() or list_accounts_local()
+        if not rows:
+            messagebox.showinfo("没有账号", "请先登录 FB 或新增主页。")
+            return
+        envs = [ensure_account_profile(row, create=False) for row in rows]
+        if not any(path.exists() for path in envs):
+            messagebox.showwarning(
+                "未登录", "这些账号还没有独立的浏览器环境。\n\n请选中账号后点「FB 登录 / 登记主页」。"
+            )
+            return
+        self._run("检查主页状态", lambda: self._check_accounts_flow(rows))
+
+    def _check_accounts_flow(self, rows: list) -> None:
+        from playwright.sync_api import sync_playwright
+
+        bad_words = (
+            "content isn't available", "content not available", "page not found",
+            "目前無法查看此內容", "目前无法查看此内容", "找不到此頁面", "找不到此页面",
+            "此内容目前不可用", "此內容目前無法使用",
+        )
+        if not self._ensure_chromium_ui():
+            return
+        groups: dict[str, list] = {}
+        for row in rows:
+            env_dir = ensure_account_profile(row, create=False)
+            groups.setdefault(str(env_dir), []).append(row)
+
+        done = 0
+        with sync_playwright() as p:
+            for env_dir, items in groups.items():
+                if not Path(env_dir).exists():
+                    for row in items:
+                        done += 1
+                        set_account_status(row["id"], "login_required", "浏览器环境未登录")
+                        self.log(f"[检查] {row['name']}：环境 {Path(env_dir).name} 未登录")
+                    continue
+                self.log(f"[检查] 打开环境 {Path(env_dir).name}（{len(items)} 个账号）")
+                ctx = p.chromium.launch_persistent_context(
+                    env_dir, headless=not self.headed_var.get(), user_agent=UA,
+                    viewport={"width": 1280, "height": 900},
+                )
+                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                for row in items:
+                    done += 1
+                    url = row.get("page_url") or ""
+                    self.set_status(f"检查主页 {done}/{len(rows)}")
+                    if not url:
+                        set_account_status(row["id"], "invalid", "缺少主页地址")
+                        self.log(f"[检查] {row['name']}：缺少主页地址")
+                        continue
+                    try:
+                        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                        page.wait_for_timeout(3500)
+                        final_url = page.url
+                        body = page.locator("body").inner_text()[:5000]
+                        if "/login" in final_url or "checkpoint" in final_url:
+                            status, note = "login_required", "FB 登录已失效"
+                        elif any(w in body for w in bad_words):
+                            status, note = "invalid", "主页不可访问"
+                        else:
+                            status, note = "active", "正常"
+                        set_account_status(row["id"], status, note)
+                        self.log(f"[检查] {row['name']}：{ACCOUNT_STATUS_LABELS.get(status, status)}")
+                    except Exception as exc:
+                        set_account_status(row["id"], "invalid", str(exc))
+                        self.log(f"[检查] {row['name']}：失败 {exc}")
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+        self.ui(self.refresh_all)
+
+    def open_selected_account(self) -> None:
+        rows = self._selected_account_rows()
+        if rows and rows[0].get("page_url"):
+            webbrowser.open(rows[0]["page_url"])
+
+    def open_account_env(self) -> None:
+        rows = self._selected_account_rows()
+        if not rows:
+            messagebox.showinfo("未选择", "请先选择账号。")
+            return
+        env_dir = account_profile_path(rows[0])
+        if not env_dir.exists():
+            messagebox.showinfo(
+                "环境未创建",
+                f"该账号还没有浏览器环境目录。\n\n{env_dir}\n\n"
+                "选中账号后点「FB 登录 / 登记主页」即可创建。",
+            )
+            return
+        os.startfile(str(env_dir))
+
+    def _pick_browser_account(self, title: str, platform: str | None = None) -> dict | None:
+        """多账号时让用户选择要操作的浏览器环境。"""
+        rows = [r for r in list_accounts_local() if not platform or r["platform"] == platform]
+        if not rows:
+            messagebox.showinfo("没有账号", "请先点「FB 登录 / 登记主页」登记账号。")
+            return None
+        if len(rows) == 1:
+            return rows[0]
+        dlg = tk.Toplevel(self.root)
+        dlg.title(title)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+        ttk.Label(dlg, text="选择要使用的账号 / 浏览器环境：").pack(
+            anchor="w", padx=12, pady=(12, 4)
+        )
+        box = tk.Listbox(dlg, height=min(10, len(rows)), width=72)
+        box.pack(fill="both", expand=True, padx=12, pady=4)
+        for row in rows:
+            box.insert("end", (
+                f"{account_display_name(row['name'], row['page_url'] or '')}"
+                f" · {account_profile_label(row)}"
+            ))
+        box.selection_set(0)
+        result = {"value": None}
+
+        def submit():
+            sel = box.curselection()
+            if sel:
+                result["value"] = rows[sel[0]]
+            dlg.destroy()
+
+        btns = ttk.Frame(dlg)
+        btns.pack(pady=(4, 12))
+        ttk.Button(btns, text="确定", command=submit).pack(side="left", padx=6)
+        ttk.Button(btns, text="取消", command=dlg.destroy).pack(side="left", padx=6)
+        box.bind("<Double-1>", lambda _e: submit())
+        dlg.wait_window()
+        return result["value"]
+
+    # ---------- 发布计划
+    def refresh_posts(self) -> None:
+        if not hasattr(self, "post_tree"):
+            return
+        self.post_tree.delete(*self.post_tree.get_children())
+        self.post_rows = list_posts_local()
+        for i, row in enumerate(self.post_rows):
+            link = row.get("post_url") or row.get("account_page_url") or ""
+            env_label = account_profile_label({
+                "id": row.get("account_id"),
+                "profile_dir": row.get("account_profile_dir") or "",
+            })
+            self.post_tree.insert("", "end", iid=str(i), values=(
+                row["id"],
+                row.get("ep_drama") or "",
+                row.get("ep_title") or "",
+                f"EP{int(row.get('part') or 1):02d}",
+                account_display_name(row.get("account_name") or "",
+                                     row.get("account_page_url") or ""),
+                env_label,
+                row.get("video_file") or "纯文字",
+                POST_STATUS_LABELS.get(row["status"], row["status"]),
+                (row.get("published_at") or "")[:16],
+                link,
+            ))
+
+    def open_selected_post(self) -> None:
+        sel = self.post_tree.selection()
+        if not sel:
+            return
+        row = self.post_rows[int(sel[0])]
+        url = row.get("post_url") or row.get("account_page_url") or ""
+        if url:
+            webbrowser.open(url)
+        else:
+            messagebox.showinfo("没有链接", "该条没有 Facebook 链接，请先发布或检查账号地址。")
+
+    def show_post_detail(self) -> None:
+        sel = self.post_tree.selection()
+        if not sel:
+            messagebox.showinfo("未选择", "请先在发布计划里选择一条记录。")
+            return
+        row = self.post_rows[int(sel[0])]
+        ep_no = int(row.get("part") or 1)
+        video_path = DOWNLOAD_DIR / (row.get("ep_drama") or "") / (row.get("video_file") or "")
+        link = row.get("link_url") or ""
+        fb_url = row.get("post_url") or row.get("account_page_url") or ""
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title(f"发布详情 · {row.get('ep_title') or ''} EP{ep_no:02d}")
+        dlg.transient(self.root)
+        dlg.geometry("880x680")
+        dlg.minsize(720, 560)
+
+        account = {
+            "id": row.get("account_id"),
+            "profile_dir": row.get("account_profile_dir") or "",
+        }
+        env_dir = account_profile_path(account)
+
+        info = ttk.Frame(dlg)
+        info.pack(fill="x", padx=12, pady=(12, 6))
+        info.columnconfigure(1, weight=1)
+        fields = [
+            ("剧集", f"{row.get('ep_title') or ''}（{row.get('ep_drama') or ''}） · EP{ep_no:02d}"),
+            ("账号", account_display_name(row.get("account_name") or "",
+                                         row.get("account_page_url") or "")),
+            ("浏览器环境", f"{account_profile_label(account)} · {env_dir}"),
+            ("状态", POST_STATUS_LABELS.get(row.get("status"), row.get("status") or "")),
+            ("发布时间", row.get("published_at") or "-"),
+            ("素材", str(video_path) if row.get("video_file") else "未关联视频（发布为纯文字）"),
+            ("发布结果", row.get("post_url") or "尚未发布"),
+            ("推广链接", link or "无"),
+        ]
+        for i, (label, value) in enumerate(fields):
+            ttk.Label(info, text=label, foreground="#8b9bb0").grid(
+                row=i, column=0, sticky="ne", padx=(0, 8), pady=2
+            )
+            ttk.Label(info, text=value, wraplength=680, justify="left").grid(
+                row=i, column=1, sticky="w", pady=2
+            )
+
+        body = ttk.Frame(dlg)
+        body.pack(fill="both", expand=True, padx=12, pady=6)
+
+        ttk.Label(body, text="帖子文案（Caption）").pack(anchor="w")
+        caption_box = scrolledtext.ScrolledText(
+            body, height=13, wrap="word", font=("Segoe UI", 10)
+        )
+        caption_box.pack(fill="both", expand=True, pady=(2, 8))
+        caption_box.insert("1.0", row.get("caption") or "")
+        caption_box.configure(state="disabled")
+
+        ttk.Label(body, text="首条评论").pack(anchor="w")
+        comment_box = scrolledtext.ScrolledText(
+            body, height=4, wrap="word", font=("Segoe UI", 10)
+        )
+        comment_box.pack(fill="x", pady=(2, 4))
+        comment_box.insert("1.0", row.get("first_comment") or "")
+        comment_box.configure(state="disabled")
+
+        if row.get("error"):
+            ttk.Label(body, text=f"失败原因：{row['error']}", foreground="#b23a3a",
+                      wraplength=800, justify="left").pack(anchor="w", pady=(4, 0))
+
+        buttons = ttk.Frame(dlg)
+        buttons.pack(fill="x", padx=12, pady=(4, 12))
+
+        def open_video():
+            if not row.get("video_file") or not video_path.is_file():
+                messagebox.showwarning(
+                    "视频不存在",
+                    "本地视频不存在，可能已被删除。请在「视频库」重新拉取后再发布。",
+                    parent=dlg,
+                )
+                return
+            os.startfile(str(video_path))
+
+        def copy_caption():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(row.get("caption") or "")
+            self.status_var.set("文案已复制")
+
+        def open_env():
+            if env_dir.is_dir():
+                os.startfile(str(env_dir))
+            else:
+                messagebox.showinfo("环境未创建", f"{env_dir}", parent=dlg)
+
+        ttk.Button(buttons, text="播放本地视频", command=open_video).pack(side="left", padx=4)
+        ttk.Button(buttons, text="打开环境目录", command=open_env).pack(side="left", padx=4)
+        ttk.Button(buttons, text="复制文案", command=copy_caption).pack(side="left", padx=4)
+        ttk.Button(
+            buttons, text="打开 Facebook", command=lambda: webbrowser.open(fb_url)
+        ).pack(side="left", padx=4)
+        if link:
+            ttk.Button(
+                buttons, text="打开推广链接", command=lambda: webbrowser.open(link)
+            ).pack(side="left", padx=4)
+        ttk.Button(buttons, text="关闭", command=dlg.destroy).pack(side="right", padx=4)
+
+        if not (row.get("video_file") and video_path.is_file()):
+            ttk.Label(
+                buttons,
+                text="注意：该条没有可用视频，发布时会作为纯文字帖",
+                foreground="#b23a3a",
+            ).pack(side="right", padx=12)
+
+    def drama_ids(self) -> list:
+        raw = self.dramas_text.get("1.0", "end")
+        ids, seen = [], set()
+        for line in raw.splitlines():
+            for token in re.split(r"[\s,，;；]+", line.strip()):
+                if token and token not in seen:
+                    seen.add(token)
+                    ids.append(token)
+        return ids
+
+    # ---------- 推广列表
+    def start_list(self) -> None:
+        keyword = self.keyword_var.get().strip()
+        try:
+            page_no = max(1, int(self.page_var.get().strip() or "1"))
+        except ValueError:
+            page_no = 1
+        headed = self.headed_var.get()
+
+        def task():
+            self.set_status("拉取推广列表")
+            tasks = fetch_task_list(keyword, page_no, headed, log=self.log)
+            self.ui(lambda: self._show_tasks(tasks, keyword, page_no))
+
+        self._run("推广列表", task)
+
+    def _show_tasks(self, tasks: list, keyword: str, page_no: int) -> None:
+        self.tasks = tasks
+        self.tree.delete(*self.tree.get_children())
+        for task in tasks:
+            self.tree.insert("", "end", iid=task["id"], values=(
+                task["id"], task["title"], task["thread"], task["language"],
+                "" if task["rate"] is None else task["rate"],
+            ))
+        if tasks:
+            scope = f"关键词「{keyword}」" if keyword else "首页"
+            self.log(f"[列表] {scope} 第 {page_no} 页：{len(tasks)} 部。双击行或选中后点「加入剧 ID 队列」")
+        else:
+            self.log(f"[列表] 没有取到数据（{keyword or '首页'} 第 {page_no} 页）")
+
+    def _on_tree_double(self, event) -> None:
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        self.tree.selection_set(iid)
+        self.add_selected_tasks()
+
+    def add_selected_tasks(self) -> None:
+        rows = list(self.tree.selection())
+        if not rows:
+            messagebox.showinfo("未选择", "请先在推广列表里选中要加入的剧。")
+            return
+        existing = set(self.drama_ids())
+        added = [iid for iid in rows if iid not in existing]
+        if not added:
+            self.log("[列表] 选中的剧已经在剧 ID 输入框里")
+            return
+        current = self.dramas_text.get("1.0", "end").strip()
+        text = (current + "\n" if current else "") + "\n".join(added)
+        self.dramas_text.delete("1.0", "end")
+        self.dramas_text.insert("1.0", text)
+        self.log(f"[列表] 已加入剧 ID：{', '.join(added)}")
+
+    def _set_busy(self, busy: bool) -> None:
+        self.busy = busy
+        state = "disabled" if busy else "normal"
+        # 两种模式的页签不同，只操作当前模式实际创建过的按钮
+        for name in ("btn_login", "btn_pull", "btn_list", "btn_fb_login",
+                     "btn_fb_page", "btn_gen", "btn_fb_pub",
+                     "btn_video_refresh", "btn_video_del", "btn_video_del_ep",
+                     "btn_video_open", "btn_account_add", "btn_account_del",
+                     "btn_account_check", "btn_account_env", "btn_account_refresh",
+                     "btn_post_refresh", "btn_post_open", "btn_speedtest",
+                     "btn_fix_browser", "btn_agent_sync", "btn_agent_once"):
+            btn = getattr(self, name, None)
+            if btn is None:
+                continue
+            try:
+                btn.configure(state=state)
+            except tk.TclError:
+                pass
+        if busy:
+            self.progress.start(12)
+        else:
+            self.progress.stop()
+        confirm = getattr(self, "btn_confirm", None)
+        if confirm is not None:
+            confirm.configure(state="disabled")
+
+    def _run(self, label: str, fn) -> None:
+        if self.busy:
+            return
+        self.save_settings()
+        self._set_busy(True)
+        self.status_var.set(label)
+
+        def runner():
+            try:
+                fn()
+            except Exception as exc:
+                self.log(f"[错误] {exc}")
+            finally:
+                self.ui(lambda: self._finish(label))
+
+        threading.Thread(target=runner, daemon=True).start()
+
+    def _finish(self, label: str) -> None:
+        self._set_busy(False)
+        self.status_var.set("完成" if "失败" not in label else "结束（有错误）")
+        self.log("")
+        self._report_async()
+
+    def _on_close(self) -> None:
+        if self.busy:
+            if not messagebox.askyesno("正在运行", "任务还在运行，确定退出？"):
+                return
+        try:
+            t = threading.Thread(target=self._upload_logs_sync, kwargs={"quiet": True}, daemon=True)
+            t.start()
+            t.join(3)
+        except Exception:
+            pass
+        self.root.destroy()
+
+    # ---------- 登录
+    def start_login(self) -> None:
+        if self.busy:
+            return
+        self._set_busy(True)
+        self.status_var.set("等待登录")
+        self.login_event.clear()
+
+        def runner():
+            try:
+                self._login_flow()
+            except Exception as exc:
+                self.log(f"[错误] 登录失败：{exc}")
+            finally:
+                self.ui(lambda: self._set_busy(False))
+
+        threading.Thread(target=runner, daemon=True).start()
+
+    def _login_flow(self) -> None:
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.log("未安装 Playwright。请执行：")
+            self.log("  python -m pip install playwright")
+            self.log("  python -m playwright install chromium")
+            return
+
+        self.log("[登录] 正在打开浏览器…")
+        if not self._ensure_chromium_ui():
+            return
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=False)
+            context = browser.new_context(user_agent=UA)
+            page = context.new_page()
+            page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
+            self.log("[登录] 请在浏览器完成登录，然后回本窗口点【已登录，保存登录态】")
+            self.ui(lambda: self.btn_confirm.configure(state="normal"))
+            ok = self.login_event.wait(timeout=900)
+            if not ok:
+                self.log("[登录] 等待超时，未保存登录态")
+                browser.close()
+                return
+            STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            context.storage_state(path=str(STATE_PATH))
+            self.log(f"[登录] 登录态已保存：{STATE_PATH}")
+            browser.close()
+
+    def confirm_login(self) -> None:
+        self.login_event.set()
+        self.btn_confirm.configure(state="disabled")
+        self.status_var.set("正在保存登录态")
+
+    # ---------- Facebook 个人主页（浏览器自动化）
+    def start_fb_login(self) -> None:
+        if self.busy:
+            return
+        rows = self._selected_account_rows()
+        target = rows[0] if rows else None
+        label = "登录账号环境" if target else "新建环境并登录"
+        self._run(label, lambda: self._fb_login_flow(target))
+
+    def _fb_login_flow(self, target: dict | None = None) -> None:
+        from playwright.sync_api import sync_playwright
+
+        if target:
+            env_dir = ensure_account_profile(target)
+            self.log(
+                f"[FB] 使用账号「{account_display_name(target.get('name') or '', target.get('page_url') or '')}」"
+                f"的独立浏览器环境：{env_dir}"
+            )
+        else:
+            FB_PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+            env_dir = FB_PROFILES_DIR / f"new_{int(time.time())}"
+            env_dir.mkdir(parents=True, exist_ok=True)
+            self.log(f"[FB] 新建独立浏览器环境：{env_dir}")
+        self.log("[FB] 正在打开浏览器…")
+        if not self._ensure_chromium_ui():
+            return
+        with sync_playwright() as p:
+            ctx = p.chromium.launch_persistent_context(
+                str(env_dir), headless=False, user_agent=UA,
+                viewport={"width": 1280, "height": 900},
+            )
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            page.goto("https://www.facebook.com/", wait_until="domcontentloaded", timeout=60000)
+            self.log("[FB] 请在弹出的浏览器登录 Facebook。登录完成后直接关闭浏览器窗口即可保存登录态并自动登记主页。")
+            try:
+                while not page.is_closed():
+                    page.wait_for_timeout(800)
+            except Exception:
+                pass
+            try:
+                ctx.close()
+            except Exception:
+                pass
+        self.log(f"[FB] 登录态已保存：{env_dir}")
+
+        # 识别当前登录的个人主页，并登记到本地库
+        self.set_status("正在登记个人主页")
+        self.log("[FB] 正在识别当前登录的个人主页…")
+        try:
+            info = read_fb_profile(env_dir, self.log)
+        except Exception as exc:
+            self.log(f"[FB] 识别主页失败：{exc}")
+            return
+        name = info.get("name") or ""
+        page_url = info.get("url") or ""
+        home_urls = ("https://www.facebook.com", "https://facebook.com", "https://m.facebook.com")
+        not_logged_in = (
+            not page_url
+            or "login" in page_url.lower()
+            or page_url.rstrip("/") in home_urls
+            or any(k in name.lower() for k in ("log in", "登录", "登入", "注册", "sign up"))
+        )
+        if not_logged_in:
+            self.log("[FB] 未能识别登录账号，请确认已在浏览器里登录成功后再关闭窗口。")
+            return
+        name = account_display_name(name, page_url)
+
+        # 缓存账号主题信息，供创建主页时自动生成名称/分类/简介
+        _save_profile_cache(info)
+
+        # 检测名下主页：有主页时按 FB 主页登记（一个浏览器环境可管理多个主页）；无主页仅本地登记
+        page_entries = [
+            {"name": str(p.get("name") or name), "url": normalize_fb_url(str(p.get("url") or ""))}
+            for p in (info.get("pages") or [])
+            if isinstance(p, dict) and p.get("url")
+        ]
+        if info.get("no_pages"):
+            self.log("[FB] 未检测到该账号名下的 Facebook 主页；仅本地登记，不同步服务端。")
+            self.ui(lambda: messagebox.showinfo(
+                "没有公共主页",
+                "当前 Facebook 账号还没有任何主页。\n\n"
+                "该账号只在本机使用，不会进入服务端规划和发布；\n"
+                "如需公共主页，可点上方「创建 FB 主页」。",
+            ))
+        elif page_entries:
+            self.log(
+                f"[FB] 检测到 {len(page_entries)} 个主页："
+                + "、".join(p["name"] for p in page_entries[:5])
+            )
+        else:
+            self.log("[FB] 未能确认主页列表，将仅按个人主页本地登记。")
+            if info.get("pages_error"):
+                self.log(f"[FB] 主页检测异常（已忽略）：{info['pages_error']}")
+
+        try:
+            if target:
+                if target.get("platform") == "facebook_profile":
+                    update_account_login(target["id"], name, page_url, info.get("handle") or "")
+                    self.log(f"[FB] 账号信息已更新：{name}（本地 ID {target['id']}）")
+                else:
+                    set_account_status(target["id"], "active", "登录环境已更新")
+                    self.log(f"[FB] 环境已更新（本地 ID {target['id']}）")
+                self.log(f"[FB] 主页地址：{page_url}")
+                self.ui(self.refresh_all)
+                return
+            if page_entries:
+                ids = []
+                for entry in page_entries:
+                    res = upsert_account_local(
+                        "facebook_page",
+                        account_display_name(entry["name"], entry["url"]),
+                        entry["url"],
+                        "",
+                    )
+                    ids.append(int(res.get("id")))
+                final_dir = FB_PROFILES_DIR / f"a{ids[0]}"
+                if env_dir != final_dir and not final_dir.exists():
+                    try:
+                        env_dir.rename(final_dir)
+                        env_dir = final_dir
+                    except Exception as exc:
+                        self.log(f"[FB] 环境目录改名失败，继续使用 {env_dir}：{exc}")
+                for acct_id in ids:
+                    set_account_profile_dir(acct_id, env_dir)
+                self.log(
+                    f"[FB] 已登记 {len(ids)} 个 FB 主页（本地 ID {', '.join(map(str, ids))}），"
+                    f"共用浏览器环境 {env_dir}"
+                )
+                self.ui(self.refresh_all)
+                return
+            res = upsert_account_local(
+                "facebook_profile", name, page_url, info.get("handle") or ""
+            )
+            acct_id = res.get("id")
+            final_dir = FB_PROFILES_DIR / f"a{acct_id}"
+            if env_dir != final_dir and not final_dir.exists():
+                try:
+                    env_dir.rename(final_dir)
+                    env_dir = final_dir
+                except Exception as exc:
+                    self.log(f"[FB] 环境目录改名失败，继续使用 {env_dir}：{exc}")
+            set_account_profile_dir(int(acct_id), env_dir)
+            action = "已创建" if res.get("action") == "created" else "已更新"
+            self.log(f"[FB] 个人主页{action}：{name}（本地 ID {acct_id}），仅本地使用")
+            self.log(f"[FB] 主页地址：{page_url}")
+            self.log(f"[FB] 浏览器环境：{env_dir}")
+            self.ui(self.refresh_all)
+        except Exception as exc:
+            self.log(f"[FB] 自动登记主页失败：{exc}")
+
+    # ---------- Facebook 主页创建（半自动）
+    def start_create_page(self) -> None:
+        if self.busy:
+            return
+        profiles = [r for r in list_accounts_local() if r["platform"] == "facebook_profile"]
+        if not profiles:
+            messagebox.showwarning("没有账号", "请先点「FB 登录 / 登记主页」登录个人主页。")
+            return
+        rows = self._selected_account_rows()
+        target = rows[0] if rows and rows[0]["platform"] == "facebook_profile" else None
+        if target is None:
+            target = profiles[0] if len(profiles) == 1 else self._pick_browser_account(
+                "选择要创建主页的账号", "facebook_profile"
+            )
+        if not target:
+            return
+        env_dir = ensure_account_profile(target)
+        form = self._ask_page_form(target, env_dir)
+        if not form:
+            return
+        self._run("创建 FB 主页", lambda: self._create_page_flow(
+            env_dir=env_dir, account=target, **form
+        ))
+
+    def _ask_page_form(self, account: dict, env_dir: Path) -> dict | None:
+        dlg = tk.Toplevel(self.root)
+        dlg.title(
+            "创建 FB 主页 · "
+            + account_display_name(account.get("name") or "", account.get("page_url") or "")
+        )
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+        pad = {"padx": 10, "pady": 6}
+        profile = _load_profile_cache()
+        generated = _generate_page_variants(profile)
+        variants = generated["variants"]
+        state = {"i": 0}
+
+        ttk.Label(dlg, text="主页名称").grid(row=0, column=0, sticky="e", **pad)
+        name_var = tk.StringVar()
+        ttk.Entry(dlg, textvariable=name_var, width=44).grid(row=0, column=1, sticky="we", **pad)
+        ttk.Label(dlg, text="分类").grid(row=1, column=0, sticky="e", **pad)
+        cat_var = tk.StringVar()
+        ttk.Entry(dlg, textvariable=cat_var, width=44).grid(row=1, column=1, sticky="we", **pad)
+        ttk.Label(dlg, text="简介（可选）").grid(row=2, column=0, sticky="e", **pad)
+        bio_var = tk.StringVar()
+        ttk.Entry(dlg, textvariable=bio_var, width=44).grid(row=2, column=1, sticky="we", **pad)
+
+        def apply_variant() -> None:
+            v = variants[state["i"] % len(variants)]
+            name_var.set(v["name"])
+            cat_var.set(v["category"])
+            bio_var.set(v["bio"])
+
+        apply_variant()
+        note_var = tk.StringVar(
+            value="已生成英文短剧主题（名称 / 分类 / 简介），可修改或点「换一批」。"
+        )
+        ttk.Label(
+            dlg,
+            textvariable=note_var,
+            foreground="#8b9bb0",
+        ).grid(row=3, column=0, columnspan=2, sticky="w", padx=10)
+
+        def refresh_theme() -> None:
+            nonlocal variants
+            try:
+                info = read_fb_profile(env_dir, self.log)
+            except Exception as exc:
+                self.log(f"[FB] 读取账号主题失败：{exc}")
+                return
+            if not info.get("name"):
+                return
+            _save_profile_cache(info)
+            gen = _generate_page_variants(info)
+            variants = gen["variants"]
+            state["i"] = 0
+
+            def update() -> None:
+                name_var.set(variants[0]["name"])
+                cat_var.set(variants[0]["category"])
+                bio_var.set(variants[0]["bio"])
+                note_var.set(
+                    f"已按账号「{info.get('name')}」生成英文短剧主题，可修改或换一批。"
+                )
+
+            self.ui(update)
+
+        if not profile:
+            note_var.set("正在读取账号主题，读取完成后自动填充…")
+            threading.Thread(target=refresh_theme, daemon=True).start()
+        ttk.Label(
+            dlg,
+            text="名称和分类会提交给 Facebook；遇到验证码/身份确认会暂停，由你在浏览器完成。",
+            foreground="#8b9bb0",
+        ).grid(row=4, column=0, columnspan=2, sticky="w", padx=10)
+        result: dict = {}
+
+        def next_variant() -> None:
+            state["i"] += 1
+            apply_variant()
+
+        def submit() -> None:
+            name = name_var.get().strip()
+            category = cat_var.get().strip()
+            if not name or not category:
+                messagebox.showwarning("信息不完整", "主页名称和分类不能为空。", parent=dlg)
+                return
+            result.update(name=name, category=category, bio=bio_var.get().strip())
+            dlg.destroy()
+
+        btns = ttk.Frame(dlg)
+        btns.grid(row=5, column=0, columnspan=2, pady=(4, 10))
+        ttk.Button(btns, text="换一批", command=next_variant).pack(side="left", padx=6)
+        ttk.Button(btns, text="取消", command=dlg.destroy).pack(side="left", padx=6)
+        ttk.Button(btns, text="开始创建", command=submit).pack(side="left", padx=6)
+        dlg.wait_window()
+        return result or None
+
+    def _create_page_flow(self, name: str, category: str, bio: str = "",
+                          env_dir: Path | None = None, account: dict | None = None) -> None:
+        env = Path(env_dir) if env_dir else FB_STATE_DIR
+        account_id = int(account["id"]) if account else 0
+        last = 0.0
+        try:
+            if PAGE_CREATE_STATE.exists():
+                state = json.loads(PAGE_CREATE_STATE.read_text(encoding="utf-8"))
+                if not state.get("account_id") or int(state.get("account_id")) == account_id:
+                    last = float(state.get("last_created") or 0)
+        except Exception:
+            last = 0.0
+        if last and time.time() - last < 86400:
+            hours = max(1, int((86400 - (time.time() - last)) / 3600) + 1)
+            self.log(f"[FB] 每账号每天最多创建 1 个主页，约 {hours} 小时后再试。")
+            self.ui(lambda: messagebox.showwarning(
+                "创建过于频繁", f"每个 Facebook 账号每天最多创建 1 个主页。\n\n约 {hours} 小时后再试。"
+            ))
+            return
+
+        from playwright.sync_api import sync_playwright
+
+        created: dict | None = None
+        before_links: list = []
+        self.log(f"[FB] 准备创建主页：{name}（分类：{category}）")
+        self.log(f"[FB] 使用浏览器环境：{env}")
+        if not self._ensure_chromium_ui():
+            return
+        with sync_playwright() as p:
+            ctx = p.chromium.launch_persistent_context(
+                str(env), headless=False, user_agent=UA,
+                viewport={"width": 1280, "height": 900},
+            )
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            try:
+                before_links = _managed_page_links(page)
+                before_names = {x["name"].strip().lower() for x in before_links}
+                if name.strip().lower() in before_names:
+                    raise RuntimeError("同名主页已存在，请换一个名称")
+                self.log(f"[FB] 当前已有 {len(before_links)} 个主页，开始创建…")
+
+                page.goto(
+                    "https://www.facebook.com/pages/create",
+                    wait_until="domcontentloaded",
+                    timeout=60000,
+                )
+                page.wait_for_timeout(3500)
+                if "login" in page.url.lower():
+                    raise RuntimeError("FB 登录态已失效，请重新登录")
+
+                self.set_status("填写主页信息")
+                self._fill_page_name(page, name)
+                self._pick_page_category(page, category)
+                if bio:
+                    self._fill_page_bio(page, bio)
+                page.wait_for_timeout(800)
+                self._click_create_page(page)
+                self.log("[FB] 已点击创建，等待结果；如出现验证码/身份确认，请在浏览器完成。")
+                created = self._wait_page_created(page, name, before_links, timeout=600)
+            except Exception as exc:
+                try:
+                    shot_dir = BASE_DIR / ".state" / "screenshots"
+                    shot_dir.mkdir(parents=True, exist_ok=True)
+                    shot = shot_dir / f"page_create_{int(time.time())}.png"
+                    page.screenshot(path=str(shot))
+                    self.log(f"[FB] 已保存截图：{shot}")
+                except Exception:
+                    pass
+                self.ui(lambda e=exc: messagebox.showerror("创建主页失败", str(e)))
+                raise
+            finally:
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+
+        if not created:
+            raise RuntimeError("未确认主页创建成功，请打开 Facebook 检查")
+
+        PAGE_CREATE_STATE.parent.mkdir(parents=True, exist_ok=True)
+        PAGE_CREATE_STATE.write_text(
+            json.dumps({
+                "last_created": time.time(),
+                "account_id": account_id,
+                "name": created.get("name") or name,
+                "url": created.get("url") or "",
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        page_url = created.get("url") or ""
+        page_id = created.get("id") or ""
+        self.log(f"[FB] 主页已创建：{created.get('name') or name}")
+        self.log(f"[FB] 主页地址：{page_url or '-'}（ID {page_id or '-'}）")
+
+        registered = False
+        try:
+            res = upsert_account_local(
+                "facebook_page", created.get("name") or name, page_url, "", page_id
+            )
+            if res.get("id"):
+                set_account_profile_dir(int(res["id"]), env)
+            action = "已创建" if res.get("action") == "created" else "已更新"
+            registered = True
+            self.log(f"[FB] 主页账号{action}：{created.get('name') or name}（本地 ID {res.get('id')}）")
+            self.log(f"[FB] 浏览器环境：{env}")
+            self.ui(self.refresh_all)
+        except Exception as exc:
+            self.log(f"[FB] 自动登记主页失败：{exc}")
+
+        tip = "已登记到本地账号列表。" if registered else "登记失败，请检查本地数据库。"
+        self.ui(lambda: messagebox.showinfo(
+            "主页已创建",
+            f"{created.get('name') or name}\n{page_url}\n\n{tip}",
+        ))
+
+    # ---------- 页面自动化辅助
+    @staticmethod
+    def _first_visible(page, selectors: list):
+        for sel in selectors:
+            try:
+                loc = page.locator(sel).first
+                if loc.count() and loc.is_visible():
+                    return loc
+            except Exception:
+                continue
+        return None
+
+    def _fill_page_name(self, page, name: str) -> None:
+        loc = None
+        try:
+            label = page.get_by_label(re.compile(r"Page name|主页名称|專頁名稱", re.I)).first
+            if label.count():
+                loc = label
+        except Exception:
+            loc = None
+        if loc is None:
+            loc = self._first_visible(page, [
+                'input[aria-label*="Page name" i]',
+                'input[aria-label*="主页名称"]',
+                'input[aria-label*="專頁名稱"]',
+                'input[name="name"]',
+            ])
+        if loc is None:
+            raise RuntimeError("未找到主页名称输入框，Facebook 页面可能已改版")
+        loc.click()
+        loc.fill(name)
+
+    def _pick_page_category(self, page, category: str) -> None:
+        loc = self._first_visible(page, [
+            'input[placeholder*="搜尋類別"]',
+            'input[placeholder*="搜索类别"]',
+            'input[placeholder*="Search categories" i]',
+            'input[aria-label*="類別"]',
+            'input[aria-label*="类别"]',
+            'input[aria-label*="Category" i]',
+            'div[role="combobox"] input',
+            'input[role="combobox"]',
+        ])
+        if loc is None:
+            self.log("[FB] 未找到类别搜索框，稍后可在浏览器手动选择")
+            return
+        candidates = [
+            category,
+            "Reels 創作者", "Reels 创作者", "Reel creator", "Reels creator", "Reels",
+            "娛樂", "娱乐", "Entertainment",
+            "數碼創作者", "数字创作者", "Digital creator",
+        ]
+        seen = set()
+        for label in candidates:
+            label = (label or "").strip()
+            if not label or label in seen:
+                continue
+            seen.add(label)
+            try:
+                loc.click()
+                page.keyboard.press("Control+A")
+                page.keyboard.press("Backspace")
+                loc.fill("")
+                page.keyboard.type(label, delay=50)
+                page.wait_for_timeout(1600)
+                options = page.locator('div[role="option"]')
+                if options.count():
+                    options.first.click(timeout=3000)
+                    page.wait_for_timeout(900)
+                    self.log(f"[FB] 已选择类别：{label}")
+                    return
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(300)
+            except Exception:
+                continue
+        # 热门类别快捷按钮（界面语言可能是繁体/简体/英文）
+        for label in ("Reels 創作者", "Reels 创作者", "Reel creator", "Reels creator",
+                      "數碼創作者", "数字创作者", "Digital creator",
+                      "個人網站", "个人网站", "Personal website",
+                      "娛樂", "娱乐"):
+            try:
+                chip = page.get_by_role("button", name=re.compile(re.escape(label))).first
+                if chip.count() and chip.is_visible():
+                    chip.click()
+                    page.wait_for_timeout(900)
+                    self.log(f"[FB] 已选择类别（快捷）：{label}")
+                    return
+            except Exception:
+                continue
+        self.log("[FB] 未能自动选中类别，请在浏览器里手动选择一个类别")
+
+    def _fill_page_bio(self, page, bio: str) -> None:
+        loc = self._first_visible(page, [
+            'textarea[aria-label*="Bio" i]',
+            'textarea[aria-label*="简介"]',
+            'textarea[aria-label*="簡介"]',
+            "textarea",
+        ])
+        if loc is None:
+            self.log("[FB] 未找到简介输入框，跳过简介")
+            return
+        loc.click()
+        loc.fill(bio)
+
+    def _find_create_button(self, page):
+        patterns = [
+            r"建立專頁", r"建立粉絲專頁", r"建立粉丝专页",
+            r"Create Page", r"創建主頁", r"创建主页",
+        ]
+        for pat in patterns:
+            try:
+                loc = page.get_by_role("button", name=re.compile(pat, re.I))
+                if loc.count():
+                    return loc.first
+            except Exception:
+                continue
+        for text in ("建立專頁", "建立粉絲專頁", "建立粉丝专页",
+                     "Create Page", "創建主頁", "创建主页"):
+            try:
+                loc = page.locator(f'div[role="button"]:has-text("{text}")').first
+                if loc.count():
+                    return loc
+            except Exception:
+                continue
+        for text in ("建立專頁", "Create Page", "創建主頁", "创建主页"):
+            try:
+                loc = page.get_by_text(text, exact=True).last
+                if loc.count():
+                    return loc
+            except Exception:
+                continue
+        return None
+
+    def _click_create_page(self, page) -> None:
+        btn = self._find_create_button(page)
+        if btn is None:
+            raise RuntimeError("未找到「建立專頁 / Create Page」按钮，Facebook 页面可能已改版")
+        waiting_msg = False
+        for _ in range(60):  # 最多等 2 分钟，留时间手动选类别
+            try:
+                aria = (btn.get_attribute("aria-disabled") or "").lower()
+                enabled = aria != "true" and btn.is_enabled()
+            except Exception:
+                enabled = True
+            if enabled:
+                break
+            if not waiting_msg:
+                self.log("[FB] 「建立專頁」按钮仍不可用：请先在浏览器里选择类别。")
+                self.set_status("请在浏览器选择类别")
+                waiting_msg = True
+            page.wait_for_timeout(2000)
+        try:
+            btn.scroll_into_view_if_needed()
+        except Exception:
+            pass
+        btn.click()
+
+    def _wait_page_created(self, page, name: str, before_links: list,
+                           timeout: int = 600) -> dict | None:
+        deadline = time.time() + timeout
+        last_note = 0.0
+        while time.time() < deadline:
+            if page.is_closed():
+                raise RuntimeError("浏览器已关闭，创建未完成")
+            url = page.url or ""
+            low_url = url.lower()
+            try:
+                body = (page.inner_text("body") or "")[:4000]
+            except Exception:
+                body = ""
+            low_body = body.lower()
+
+            if "checkpoint" in low_url or "/login" in low_url:
+                if time.time() - last_note > 30:
+                    self.log("[FB] 检测到验证/登录，请在浏览器完成；最长等待 10 分钟。")
+                    last_note = time.time()
+                page.wait_for_timeout(2000)
+                continue
+            if ("captcha" in low_body or "security check" in low_body
+                    or "确认身份" in body or "確認身分" in body):
+                if time.time() - last_note > 30:
+                    self.log("[FB] 出现安全验证，请在浏览器完成。")
+                    last_note = time.time()
+
+            page_id = _page_id_from_url(url)
+            if page_id and "/pages/create" not in low_url and "/pages/creation" not in low_url:
+                return {"name": name, "url": url, "id": page_id}
+
+            success_words = (
+                "your page is ready", "page created", "主页已创建", "主页创建成功",
+                "專頁已建立", "已建立專頁",
+            )
+            if any(w in low_body for w in success_words):
+                page.wait_for_timeout(1500)
+                page_id = _page_id_from_url(page.url)
+                if page_id:
+                    return {"name": name, "url": page.url, "id": page_id}
+                after = _managed_page_links(page)
+                old = {x["url"].rstrip("/") for x in before_links}
+                for row in after:
+                    if row["url"].rstrip("/") not in old:
+                        return {"name": row["name"] or name, "url": row["url"],
+                                "id": row.get("id") or ""}
+                for row in after:
+                    if row["name"].strip().lower() == name.strip().lower():
+                        return {"name": row["name"], "url": row["url"],
+                                "id": row.get("id") or ""}
+            page.wait_for_timeout(2000)
+        raise TimeoutError("等待主页创建结果超时，请打开 Facebook 检查")
+
+    def start_generate(self) -> None:
+        if self.busy:
+            return
+
+        def task():
+            self.set_status("生成本地发布队列")
+            res = generate_local_posts()
+            self.ui(self.refresh_all)
+            self.log(f"[队列] 新生成 {res['created']} 条，跳过已存在 {res['skipped']} 条")
+            if res["created"] == 0 and res["skipped"] == 0:
+                self.log("[队列] 暂无素材或个人主页账号：请先拉取素材、完成 FB 登录。")
+            else:
+                self.log("[队列] 可点「自动发布（全部待发布）」开始发布。")
+
+        self._run("生成发布队列", task)
+
+    def start_fb_publish(self) -> None:
+        if self.busy:
+            return
+
+        def task():
+            if not list_accounts_local():
+                self.log("[FB] 还没有账号，请先点「FB 登录 / 登记主页」登录一次。")
+                return
+            posts = [p for p in pending_local_posts() if p.get("platform") == "facebook_profile"]
+            if not posts:
+                self.log("[FB] 没有待发布的帖子。请先点「生成发布队列」。")
+                return
+            self.log(f"[FB] 待发布 {len(posts)} 条（本地队列）")
+            self._fb_publish_flow(posts)
+            self.ui(self.refresh_all)
+
+        self._run("自动发布到 FB", task)
+
+    def _fb_publish_flow(self, posts: list) -> None:
+        from playwright.sync_api import sync_playwright
+
+        if not self._ensure_chromium_ui():
+            return
+        # 发布节奏全部来自服务端策略
+        policy = self._current_policy()
+        if not policy:
+            policy = (self._refresh_policy(), self._current_policy())[1]
+        if not policy:
+            self.log("[FB] 尚未获取服务端发布策略，本次不发布。")
+            self.ui(lambda: messagebox.showinfo(
+                "缺少发布策略",
+                "还没有从服务端获取到发布策略。\n\n"
+                "请确认服务器地址/API Token 正确，并在服务端「设置」保存发布策略。",
+            ))
+            return
+        windows = parse_publish_windows(str(policy.get("windows") or ""))
+        daily_limit = int(policy.get("daily_limit") or 2)
+        interval_min = max(1, int(policy.get("interval_min") or 10))
+        interval_max = max(1, int(policy.get("interval_max") or 30))
+        if interval_max < interval_min:
+            interval_min, interval_max = interval_max, interval_min
+
+        def window_open() -> bool:
+            return in_publish_window(windows)
+
+        if not window_open():
+            self.log(f"[FB] 当前不在发布时段（{policy.get('windows')}），本次不发布。")
+            self.ui(lambda: messagebox.showinfo(
+                "不在发布时段",
+                f"服务端策略的发布时段为 {policy.get('windows')}。\n\n"
+                "请等待下一个时段，或在服务端设置中调整策略。",
+            ))
+            return
+
+        # 按账号环境分组：每个账号用自己的登录态，互不影响
+        groups: dict[str, list] = {}
+        for post in posts:
+            env_dir = ensure_account_profile({
+                "id": int(post["account_id"]),
+                "profile_dir": post.get("account_profile_dir") or "",
+            }, create=False)
+            groups.setdefault(str(env_dir), []).append(post)
+
+        done = 0
+        stopped = False
+        group_list = list(groups.items())
+        with sync_playwright() as p:
+            for gi, (env_dir, items) in enumerate(group_list):
+                if stopped:
+                    break
+                if not window_open():
+                    self.log("[FB] 已到发布时段结束，剩余任务保留到下一个时段。")
+                    stopped = True
+                    break
+                if not Path(env_dir).exists():
+                    for post in items:
+                        self.log(
+                            f"[FB] 跳过：{post.get('ep_title', '')} EP{int(post.get('part') or 1):02d}"
+                            f"（账号 {post.get('account_name') or ''} 的浏览器环境未登录）"
+                        )
+                    continue
+                account_id = int(items[0]["account_id"])
+                if daily_limit:
+                    today_done = count_account_published_today(account_id)
+                    remain = max(0, daily_limit - today_done)
+                    if remain <= 0:
+                        self.log(
+                            f"[FB] 跳过账号 {items[0].get('account_name') or ''}："
+                            f"今日已发 {today_done} 条，达到上限 {daily_limit}。"
+                        )
+                        continue
+                    if len(items) > remain:
+                        self.log(
+                            f"[FB] 账号 {items[0].get('account_name') or ''} 今日还可发 {remain} 条，"
+                            f"跳过 {len(items) - remain} 条（保留到明天）。"
+                        )
+                        items = items[:remain]
+                self.log(f"[FB] 打开环境 {Path(env_dir).name}，待发布 {len(items)} 条")
+                ctx = p.chromium.launch_persistent_context(
+                    env_dir, headless=False, user_agent=UA,
+                    viewport={"width": 1280, "height": 900},
+                )
+                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                for idx, post in enumerate(items):
+                    if not window_open():
+                        self.log("[FB] 已到发布时段结束，剩余任务保留到下一个时段。")
+                        stopped = True
+                        break
+                    done += 1
+                    self.set_status(f"FB 发布 {done}/{len(posts)}")
+                    ep_no = int(post.get("part") or 1)
+                    video = local_post_video(post)
+                    if video is None:
+                        if post.get("video_file"):
+                            self.log(f"[FB] 警告：本地视频不存在，本条只发文字：{post.get('video_file')}")
+                        else:
+                            self.log("[FB] 本条没有视频，只发文字。")
+                    try:
+                        account_url = post.get("account_page_url") or ""
+                        marker = self._caption_marker(post.get("caption") or "")
+                        if video is not None:
+                            self._fb_post_reel(page, post, video)
+                            if marker and not self._verify_reel_post(page, account_url, marker):
+                                raise RuntimeError(
+                                    f"Reel 已提交，但主页上找不到它（{marker[:20]}…），"
+                                    "可能仍在处理或被拦截，请稍后刷新查看"
+                                )
+                            self.log("[FB] 已确认 Reel 出现在主页")
+                            post_url = self._capture_post_url(page, account_url, marker)
+                        else:
+                            self._fb_post_one(page, post, None)
+                            if marker and not self._verify_post_visible(
+                                page, account_url, marker
+                            ):
+                                raise RuntimeError(
+                                    f"已点「發佈」，但主页上找不到这条帖子（{marker[:20]}…）。"
+                                    "可能被 Facebook 风控拦截，请在浏览器里人工确认"
+                                )
+                            post_url = self._capture_post_url(page, account_url, marker)
+                        mark_local_post(int(post["id"]), "published", post_url=post_url)
+                        self.log(f"[FB] 已发布：{post.get('ep_title', '')} EP{ep_no:02d}")
+                        if post_url:
+                            self.log(f"[FB] 帖子链接：{post_url}")
+                    except Exception as exc:
+                        mark_local_post(int(post["id"]), "failed", str(exc))
+                        self.log(f"[FB] 第 {post['id']} 条失败：{exc}")
+                        try:
+                            shot_dir = BASE_DIR / ".state" / "screenshots"
+                            shot_dir.mkdir(parents=True, exist_ok=True)
+                            shot = shot_dir / f"publish_{post['id']}_{int(time.time())}.png"
+                            page.screenshot(path=str(shot))
+                            self.log(f"[FB] 当前页面：{page.url}")
+                            self.log(f"[FB] 已保存截图：{shot}")
+                        except Exception:
+                            pass
+                        self.log("[FB] 已标记失败，下次点发布会自动重试。")
+                    if idx < len(items) - 1:
+                        wait_min = random.randint(interval_min, interval_max)
+                        self.log(f"[FB] 同一账号下一条间隔 {wait_min} 分钟…")
+                        self.set_status(f"等待 {wait_min} 分钟")
+                        time.sleep(wait_min * 60)
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+                if not stopped and gi < len(group_list) - 1:
+                    wait_min = random.randint(interval_min, interval_max)
+                    self.log(f"[FB] 切换下一个账号，间隔 {wait_min} 分钟…")
+                    self.set_status(f"等待 {wait_min} 分钟")
+                    time.sleep(wait_min * 60)
+
+    @staticmethod
+    def _verify_post_visible(page, account_url: str, marker: str,
+                             attempts: int = 4) -> bool:
+        """发布后回主页确认这条帖子真的出现了。"""
+        if not account_url or not marker:
+            return True
+        for i in range(attempts):
+            if i:
+                page.wait_for_timeout(6000)
+            try:
+                page.goto(account_url, wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(5000)
+                for _ in range(2):
+                    page.mouse.wheel(0, 1200)
+                    page.wait_for_timeout(1500)
+                if marker in page.inner_text("body"):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    @staticmethod
+    def _capture_post_url(page, account_url: str, marker: str = "") -> str:
+        """发布后回主页抓取这条帖子自己的链接；抓不到就返回空。"""
+        if not account_url:
+            return ""
+        try:
+            page.goto(account_url, wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(4500)
+            for _ in range(2):
+                page.mouse.wheel(0, 1200)
+                page.wait_for_timeout(1200)
+            href = page.evaluate(
+                """(marker) => {
+                  const sels = 'a[href*="/posts/"], a[href*="/videos/"],' +
+                               'a[href*="permalink"], a[href*="story_fbid"]';
+                  const arts = [...document.querySelectorAll('div[role="article"]')];
+                  for (const art of arts) {
+                    if (marker && !(art.innerText || '').includes(marker)) continue;
+                    for (const a of art.querySelectorAll(sels)) {
+                      if (a.href && !a.href.includes('/comments/')) return a.href;
+                    }
+                  }
+                  if (!marker) {
+                    for (const a of document.querySelectorAll(sels)) {
+                      if (a.href && !a.href.includes('/comments/')) return a.href;
+                    }
+                  }
+                  return '';
+                }""",
+                marker,
+            )
+            if isinstance(href, str) and href.startswith("http"):
+                return href
+        except Exception:
+            pass
+        return ""
+
+    def _find_composer(self, page):
+        patterns = [
+            'div[role="button"]:has-text("在想些什麼")',
+            'div[role="button"]:has-text("在想什麼")',
+            'div[role="button"]:has-text("在想什么")',
+            'div[role="button"]:has-text("分享你的想法")',
+            'div[role="button"]:has-text("分享您的想法")',
+            'div[role="button"]:has-text("有什麼新鮮事")',
+            'div[role="button"]:has-text("有什么新鲜事")',
+            'div[role="button"]:has-text("What\'s on your mind")',
+            'div[role="button"]:has-text("Create post")',
+            'div[aria-label*="What\'s on your mind" i]',
+            'div[aria-label*="在想"]',
+            'div[aria-label*="Create post" i]',
+        ]
+        loc = self._first_visible(page, patterns)
+        if loc is not None:
+            return loc
+        for text in ("在想些什麼", "在想什麼", "在想什么", "分享你的想法",
+                     "What's on your mind", "Create post"):
+            try:
+                cand = page.get_by_text(text, exact=False)
+                for i in range(min(cand.count(), 6)):
+                    item = cand.nth(i)
+                    if item.is_visible():
+                        return item
+            except Exception:
+                continue
+        return None
+
+    def _wait_composer(self, page, timeout_ms: int = 20000):
+        deadline = time.time() + timeout_ms / 1000
+        while time.time() < deadline:
+            loc = self._find_composer(page)
+            if loc is not None:
+                return loc
+            page.wait_for_timeout(1000)
+        return None
+
+    def _find_post_button(self, page, labels=("Post", "發佈", "發布", "发布", "貼文",
+                                              "發佈貼文", "发布帖子", "Publish",
+                                              "立即發佈", "立即发布")):
+        # 页面上可能有多个 dialog，逐个可见 dialog 查找，最后再全页兜底
+        roots = []
+        try:
+            dialogs = page.locator('div[role="dialog"]')
+            for i in range(dialogs.count() - 1, -1, -1):
+                dialog = dialogs.nth(i)
+                try:
+                    if dialog.is_visible():
+                        roots.append(dialog)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        roots.append(page)
+
+        for root in roots:
+            for label in labels:
+                try:
+                    loc = root.get_by_role(
+                        "button", name=re.compile(rf"^\s*{re.escape(label)}\s*$", re.I)
+                    )
+                    for i in range(loc.count() - 1, -1, -1):
+                        item = loc.nth(i)
+                        if item.is_visible():
+                            return item
+                except Exception:
+                    continue
+            for text in labels:
+                try:
+                    cand = root.locator('div[role="button"], button').filter(
+                        has_text=re.compile(rf"^\s*{re.escape(text)}\s*$", re.I)
+                    )
+                    for i in range(cand.count() - 1, -1, -1):
+                        item = cand.nth(i)
+                        if item.is_visible():
+                            return item
+                except Exception:
+                    continue
+        # 最后兜底：直接点可见文字
+        for text in labels:
+            try:
+                cand = page.get_by_text(text, exact=True)
+                for i in range(min(cand.count(), 8)):
+                    item = cand.nth(i)
+                    if item.is_visible():
+                        return item
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    def _is_enabled(loc) -> bool:
+        try:
+            if (loc.get_attribute("aria-disabled") or "").lower() == "true":
+                return False
+            if loc.get_attribute("disabled") is not None:
+                return False
+            cls = (loc.get_attribute("class") or "").lower()
+            if "disabled" in cls:
+                return False
+        except Exception:
+            pass
+        return True
+
+    def _attach_video(self, page, attach, video: Path) -> None:
+        """把本地视频交给发帖框，避免系统文件选择框卡住自动化。"""
+        # 1) 直接给隐藏的 file input 赋值（最稳，不弹系统窗口）
+        try:
+            inputs = page.locator('div[role="dialog"] input[type="file"]')
+            if inputs.count():
+                inputs.first.set_input_files(str(video))
+                return
+        except Exception:
+            pass
+        # 2) 点击附件按钮，用 expect_file_chooser 接管系统文件选择框
+        try:
+            with page.expect_file_chooser(timeout=15000) as chooser_info:
+                attach.click(timeout=15000)
+            chooser_info.value.set_files(str(video))
+            return
+        except Exception:
+            pass
+        # 3) 兜底：点击后等待 input 出现再赋值
+        attach.click(timeout=15000)
+        page.wait_for_timeout(1500)
+        page.locator('div[role="dialog"] input[type="file"]').first.set_input_files(str(video))
+
+    def _fb_post_reel(self, page, post: dict, video: Path) -> None:
+        """通过主页的「Reel」入口发布竖版短视频。"""
+        account_url = post.get("account_page_url") or ""
+        sep = "&" if "?" in account_url else "?"
+        page.goto(f"{account_url}{sep}sk=reels_tab", wait_until="domcontentloaded",
+                  timeout=60000)
+        page.wait_for_timeout(6000)
+        dialog = None
+        for attempt in range(2):
+            reel_btn = None
+            cand = page.get_by_text("建立 Reel", exact=True)
+            for i in range(min(cand.count(), 10)):
+                item = cand.nth(i)
+                if item.is_visible():
+                    reel_btn = item
+                    break
+            if reel_btn is not None:
+                reel_btn.click(timeout=15000)
+                for _ in range(15):
+                    page.wait_for_timeout(1500)
+                    try:
+                        found = page.locator('div[role="dialog"]').filter(
+                            has_text="建立 Reel").last
+                        if found.count():
+                            dialog = found
+                            break
+                        found = page.locator('div[role="dialog"]').filter(
+                            has_text="新增影片").last
+                        if found.count():
+                            dialog = found
+                            break
+                    except Exception:
+                        continue
+            if dialog is not None:
+                break
+            if attempt == 0:
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(2000)
+                page.reload(wait_until="domcontentloaded")
+                page.wait_for_timeout(6000)
+        if dialog is None:
+            raise RuntimeError(
+                "Facebook「建立 Reel」窗口一直显示载入中，通常是 Facebook 临时限制或网络问题，"
+                "请 10-30 分钟后重试，或在主页 Reels 页手动创建"
+            )
+        try:
+            with page.expect_file_chooser(timeout=12000) as chooser:
+                dialog.get_by_text("新增影片", exact=True).first.click()
+            chooser.value.set_files(str(video))
+        except Exception:
+            inputs = dialog.locator('input[type="file"]')
+            if not inputs.count():
+                raise RuntimeError("未找到 Reel 视频上传入口")
+            inputs.last.set_input_files(str(video))
+        self.log("[FB] Reel 上传中…")
+        size_mb = max(1, video.stat().st_size // (1024 * 1024))
+        page.wait_for_timeout(min(90000, max(15000, size_mb * 2500)))
+
+        for step in (1, 2):
+            next_btn = None
+            for _ in range(60):
+                dlg = page.locator('div[role="dialog"]').last
+                try:
+                    cand = dlg.get_by_role("button", name="下一頁")
+                    for i in range(cand.count() - 1, -1, -1):
+                        item = cand.nth(i)
+                        if item.is_visible() and self._is_enabled(item):
+                            next_btn = item
+                            break
+                except Exception:
+                    pass
+                if next_btn is not None:
+                    break
+                page.wait_for_timeout(2000)
+            if next_btn is None:
+                raise RuntimeError(f"Reel 第 {step} 步未找到可用的「下一頁」")
+            next_btn.click(timeout=20000)
+            self.log(f"[FB] Reel 步骤 {step}/2 完成")
+            page.wait_for_timeout(6000)
+
+        editor = self._first_visible(page, [
+            'div[role="dialog"] div[contenteditable="true"]',
+        ])
+        if editor is not None:
+            editor.click(timeout=15000)
+            lines = (post.get("caption") or "").split("\n")
+            for idx, line in enumerate(lines):
+                if line:
+                    page.keyboard.insert_text(line)
+                if idx < len(lines) - 1:
+                    page.keyboard.press("Enter")
+            page.wait_for_timeout(800)
+
+        # 等版权检查结束，否则「發佈」点了也不会生效
+        for _ in range(60):
+            try:
+                body = page.locator('div[role="dialog"]').last.inner_text()
+            except Exception:
+                body = ""
+            if "正在檢查" not in body:
+                break
+            page.wait_for_timeout(2000)
+
+        post_btn = None
+        for _ in range(90):
+            post_btn = self._find_post_button(
+                page, ("發佈", "发布", "Post", "Publish")
+            )
+            if post_btn is not None and self._is_enabled(post_btn):
+                break
+            post_btn = None
+            page.wait_for_timeout(2000)
+        if post_btn is None:
+            raise RuntimeError("Reel 设置页未找到可用的「發佈」按钮")
+        try:
+            self.log(f"[FB] 点击按钮：{(post_btn.inner_text() or '').strip()[:20]}")
+        except Exception:
+            pass
+        post_btn.click(timeout=20000)
+        self._dismiss_publish_promo(page)
+        try:
+            post_btn.wait_for(state="hidden", timeout=120000)
+        except Exception:
+            raise RuntimeError("Reel 发布后窗口未关闭，可能被风控拦截")
+        self._dismiss_publish_promo(page)
+        page.wait_for_timeout(3000)
+
+    @staticmethod
+    def _caption_marker(caption: str) -> str:
+        first = next((ln.strip() for ln in (caption or "").splitlines() if ln.strip()), "")
+        return re.sub(r"[^\w\s]", "", first).strip()[:40]
+
+    def _verify_reel_post(self, page, account_url: str, marker: str) -> bool:
+        """Reel 会先出现在主页动态里（显示「处理中」），直接按文案校验。"""
+        try:
+            if marker in page.inner_text("body"):
+                return True
+        except Exception:
+            pass
+        return self._verify_post_visible(page, account_url, marker)
+
+    def _fb_post_one(self, page, post: dict, video: Path | None) -> None:
+        target = post.get("account_page_url") or "https://www.facebook.com/"
+        page.goto(target, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(2500)
+
+        composer = self._wait_composer(page, 20000)
+        if composer is None:
+            self.log("[FB] 个人主页未找到发布框，尝试从 Facebook 首页发布…")
+            page.goto("https://www.facebook.com/", wait_until="domcontentloaded", timeout=60000)
+            composer = self._wait_composer(page, 20000)
+        if composer is None:
+            raise RuntimeError("未找到发布框（What's on your mind / 在想些什麼）")
+        try:
+            composer.scroll_into_view_if_needed()
+        except Exception:
+            pass
+        composer.click(timeout=20000)
+        page.wait_for_timeout(2500)
+        try:
+            page.locator('div[role="dialog"]').last.wait_for(state="visible", timeout=15000)
+        except Exception:
+            pass
+
+        try:
+            page.locator('div[role="dialog"] div[contenteditable="true"]').last.wait_for(
+                state="visible", timeout=15000
+            )
+        except Exception:
+            pass
+        editor = self._first_visible(page, [
+            'div[role="dialog"] div[contenteditable="true"]',
+            'div[contenteditable="true"][role="textbox"]',
+            'div[contenteditable="true"]',
+        ])
+        if editor is None:
+            raise RuntimeError("未找到发帖输入框")
+        editor.click(timeout=20000)
+        lines = (post.get("caption") or "").split("\n")
+        for idx, line in enumerate(lines):
+            if line:
+                page.keyboard.insert_text(line)
+            if idx < len(lines) - 1:
+                page.keyboard.press("Enter")
+        page.wait_for_timeout(600)
+
+        if video:
+            attach = self._first_visible(page, [
+                'div[role="dialog"] [aria-label*="Photo/video" i]',
+                'div[role="dialog"] [aria-label*="相片/影片"]',
+                'div[role="dialog"] [aria-label*="照片/影片"]',
+                'div[role="dialog"] [aria-label*="相片/视频"]',
+                'div[role="dialog"] [aria-label*="照片/视频"]',
+                'div[role="dialog"] [aria-label*="相片"]',
+                'div[role="dialog"] [aria-label*="照片"]',
+            ])
+            if attach is None:
+                raise RuntimeError("未找到照片/视频按钮")
+            self._attach_video(page, attach, video)
+            self.log("[FB] 视频上传中，等待上传完成…")
+            for _ in range(30):
+                page.wait_for_timeout(2000)
+                try:
+                    body = page.locator('div[role="dialog"]').last.inner_text()[:4000]
+                except Exception:
+                    body = ""
+                if not any(w in body for w in ("上傳中", "上传中", "Uploading", "處理中", "处理中")):
+                    break
+
+        # 带视频发帖是两步：第一步「下一頁」，第二步才是「發佈」
+        final_labels = ("Post", "發佈", "發布", "发布", "貼文", "發佈貼文",
+                        "发布帖子", "Publish", "立即發佈", "立即发布")
+        next_labels = ("下一頁", "下一页", "下一步", "Next", "繼續", "继续", "Continue")
+        published = False
+        for _ in range(4):
+            post_btn = self._find_post_button(page, final_labels)
+            is_final = post_btn is not None
+            if post_btn is None:
+                post_btn = self._find_post_button(page, next_labels)
+            if post_btn is None:
+                raise RuntimeError("未找到发帖按钮（Post / 發佈 / 下一頁）")
+            try:
+                btn_text = (post_btn.inner_text() or "").strip().replace("\n", " ")[:20]
+                self.log(f"[FB] 点击按钮：{btn_text}")
+            except Exception:
+                pass
+            for _ in range(60):
+                if self._is_enabled(post_btn):
+                    break
+                page.wait_for_timeout(1000)
+            if not is_final:
+                self.log("[FB] 进入下一步，继续查找「發佈」按钮…")
+            post_btn.click(timeout=20000)
+            page.wait_for_timeout(2500)
+            if is_final:
+                published = True
+                break
+        if not published:
+            raise RuntimeError("多次点击「下一頁」后仍未出现「發佈」按钮")
+        # 点击发佈后，Facebook 常弹「直接與用戶對話/新增按鈕」推广框，
+        # 不关掉它帖子不会真正落地，必须点「稍後再說」。
+        self._dismiss_publish_promo(page)
+        try:
+            post_btn.wait_for(state="hidden", timeout=120000)
+        except Exception:
+            raise RuntimeError("发布框未关闭，可能被验证码/风控拦截，请人工检查")
+        self._dismiss_publish_promo(page)
+        page.wait_for_timeout(2000)
+
+    @staticmethod
+    def _dismiss_publish_promo(page) -> None:
+        for _ in range(3):
+            clicked = False
+            for label in ("稍後再說", "稍后再说", "Not now", "稍後", "以后再说"):
+                try:
+                    btn = page.get_by_role(
+                        "button", name=re.compile(rf"^\s*{label}\s*$")
+                    )
+                    for i in range(btn.count() - 1, -1, -1):
+                        item = btn.nth(i)
+                        if item.is_visible():
+                            item.click(timeout=4000)
+                            clicked = True
+                            break
+                except Exception:
+                    continue
+                if clicked:
+                    break
+            if not clicked:
+                return
+            page.wait_for_timeout(1500)
+
+    # ---------- 拉取
+    def start_pull(self) -> None:
+        ids = self.drama_ids()
+        if not ids:
+            messagebox.showwarning("缺少剧 ID", "请先填写至少一个剧 ID。")
+            return
+        headed = self.headed_var.get()
+
+        def task():
+            if not STATE_PATH.exists():
+                self.log(LOGIN_HINT)
+                return
+            for i, drama in enumerate(ids, 1):
+                self.set_status(f"拉取 {drama}（{i}/{len(ids)}）")
+                try:
+                    self._pull_one(drama, headed)
+                    self._register_local_episode(drama)
+                    self._upload_one_episode(drama)
+                except Exception as exc:
+                    self.log(f"[{drama}] 失败：{exc}")
+            self.ui(self.refresh_all)
+
+        self._run("拉取素材", task)
+
+    def _register_local_episode(self, drama: str) -> dict:
+        folder = DOWNLOAD_DIR / drama
+        manifest = folder / "manifest.json"
+        data = {}
+        if manifest.is_file():
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
+        promos = data.get("promo_links") or []
+        meta = {
+            "title": (data.get("title") or "").strip(),
+            "upstream": (data.get("upstream") or "").strip(),
+            "language": (data.get("language") or "").strip(),
+            "share": data.get("rate"),
+            "promo": promos[0] if promos else "",
+            "app": promos[1] if len(promos) > 1 else "",
+            "copy": (data.get("promo_copy") or "").strip(),
+        }
+        res = upsert_episode_local(drama, meta)
+        action = "已入库" if res["action"] == "created" else "已更新"
+        self.log(f"[{drama}] 素材{action}：{meta['title'] or drama}（{len(res['videos'])} 集视频）")
+        if not meta["promo"]:
+            self.log(f"[{drama}] 提示：未识别到官方推广链接，帖子将不带链接。")
+        return res
+
+    @staticmethod
+    def _upstream_ticket(page) -> str:
+        """从页面 localStorage 读取登录 ticket（接口用 ticket 请求头鉴权）。"""
+        try:
+            raw = page.evaluate("() => localStorage.getItem('login-info-storage')")
+            if raw:
+                data = json.loads(raw)
+                return (data.get("state", {}).get("loginInfo", {}) or {}).get("ticket", "") or ""
+        except Exception:
+            pass
+        return ""
+
+    def _upstream_login_error(self, context, page, drama: str, referer: str) -> str:
+        """用 ticket 请求头检测上游登录是否失效。"""
+        ticket = self._upstream_ticket(page)
+        if not ticket:
+            return "未检测到上游登录信息，请重新点【1. 登录王牌智媒】登录并保存登录态"
+        try:
+            resp = context.request.get(
+                f"https://api.yd126.com/merchant/abroad/task_detail?task_id={drama}",
+                headers={
+                    "ticket": ticket,
+                    "Referer": "https://haiwai.yd126.com/",
+                    "Accept": "application/json",
+                },
+                timeout=30000,
+            )
+            body = resp.text()
+            if '"code":401' in body or "登录已失效" in body:
+                return "上游登录已失效，请重新点【1. 登录王牌智媒】登录并保存登录态后重试"
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def _select_promo_platform(page) -> str:
+        """选中第1集并切换推广平台，等待推广链接渲染；返回成功点击的平台名。"""
+        for label in ("第1集", "第 1 集"):
+            if _click_visible_text(page, label):
+                page.wait_for_timeout(1200)
+                break
+        for label in ("Facebook", "TikTok", "Instagram"):
+            try:
+                page.get_by_text(label, exact=True).first.wait_for(state="visible", timeout=8000)
+            except Exception:
+                continue
+            if not _click_visible_text(page, label):
+                continue
+            for _ in range(8):
+                page.wait_for_timeout(1000)
+                try:
+                    if "ab_short" in page.content():
+                        return label
+                except Exception:
+                    pass
+        return ""
+
+    def _pull_one(self, drama: str, headed: bool) -> None:
+        from playwright.sync_api import sync_playwright
+
+        folder = DOWNLOAD_DIR / drama
+        folder.mkdir(parents=True, exist_ok=True)
+        url = DETAIL_URL.format(id=drama)
+        collected, seen = [], set()
+        promo_copy = ""
+
+        def add(u: str) -> None:
+            if not u or u.startswith(("data:", "blob:")):
+                return
+            if u.startswith("//"):
+                u = "https:" + u
+            elif u.startswith("/"):
+                u = "https://haiwai.yd126.com" + u
+            key = u.split("?")[0]
+            if key in seen:
+                return
+            seen.add(key)
+            if key.lower().endswith(VIDEO_EXT):
+                return  # 视频按分集单独下载，避免重复
+            if is_candidate(u):
+                collected.append(u)
+
+        self.log(f"[{drama}] 打开剧集页：{url}")
+        if not self._ensure_chromium_ui():
+            return
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=not headed)
+            context = browser.new_context(storage_state=str(STATE_PATH), user_agent=UA)
+            context.add_init_script(CHAPTER_HOOK_JS)
+            page = context.new_page()
+            page.on("response", lambda r: add(r.url))
+            page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(2000)
+            for _ in range(6):
+                page.mouse.wheel(0, 1400)
+                page.wait_for_timeout(500)
+
+            if "login" in page.url or "passport" in page.url:
+                browser.close()
+                raise RuntimeError("登录态已失效，请重新点【登录王牌智媒】")
+
+            err = self._upstream_login_error(context, page, drama, url)
+            if err:
+                browser.close()
+                raise RuntimeError(err)
+
+            # 页面数据是异步加载的，轮询等待分集数据出现（最多 45 秒）
+            for _ in range(45):
+                try:
+                    if page.evaluate("() => (window.__chapters || []).length > 0"):
+                        break
+                except Exception:
+                    pass
+                page.wait_for_timeout(1000)
+            page.wait_for_timeout(500)
+
+            # 推广链接需要先选择剧集和平台（默认不渲染）
+            platform = self._select_promo_platform(page)
+            if platform:
+                self.log(f"[{drama}] 已选择推广平台：{platform}")
+            else:
+                self.log(f"[{drama}] 未能切换到推广平台，尝试直接读取页面链接")
+
+            dom = page.eval_on_selector_all(
+                "video, video source, img",
+                "els => els.map(e => e.currentSrc || e.src || e.getAttribute('src') || '').filter(Boolean)",
+            )
+            for u in dom:
+                add(u)
+            html = page.content()
+            for u in media_urls_from_text(html):
+                add(u)
+
+            info = {}
+            try:
+                info = page.evaluate(
+                    """() => {
+                      const d = window.__detail || {};
+                      return {title: d.title || '', cover: d.cover || '',
+                              thread: d.thread_name || '', language: d.language || '',
+                              rate: d.cps_subsidy_radio};
+                    }"""
+                ) or {}
+            except Exception:
+                info = {}
+
+            title = (info.get("title") or "").strip()
+            if not title:
+                try:
+                    title = page.evaluate(
+                        """() => {
+                          const og = document.querySelector('meta[property="og:title"]');
+                          const h1 = document.querySelector('h1');
+                          const cls = document.querySelector('[class*="title"]');
+                          return ((og && og.content) || (h1 && h1.innerText) ||
+                                  (cls && cls.innerText) || document.title || '').trim();
+                        }"""
+                    )
+                except Exception:
+                    title = ""
+            if info.get("cover"):
+                cover_url = info["cover"].strip()
+            else:
+                cover_url = ""
+            promos = promo_urls_from_text(html)
+            try:
+                promo_copy = page.evaluate(PROMO_COPY_JS) or ""
+            except Exception:
+                promo_copy = ""
+            if promo_copy:
+                self.log(f"[{drama}] 已拉取官方推广文案（{len(promo_copy)} 字）")
+
+            chapters = []
+            try:
+                chapters = page.evaluate("() => window.__chapters || []")
+            except Exception:
+                chapters = []
+            episodes = []
+            for chapter in sorted(chapters or [], key=lambda c: c.get("chapter_sort") or 0):
+                try:
+                    sort = int(chapter.get("chapter_sort") or 0)
+                except (TypeError, ValueError):
+                    continue
+                media_url = (chapter.get("chapter_material") or "").strip()
+                if sort in EPISODES and media_url:
+                    episodes.append((sort, media_url))
+
+            try:
+                page.screenshot(path=str(folder / "page_preview.png"))
+            except Exception:
+                pass
+            cookie_header = "; ".join(f"{c['name']}={c['value']}" for c in context.cookies())
+
+            files, failed = [], []
+            if not episodes:
+                browser.close()
+                raise RuntimeError("没有取到分集视频：登录可能已失效，或该剧暂无素材")
+            for sort, media_url in episodes:
+                label = f"第{sort}集"
+                self.set_status(f"{drama} {label} 下载")
+                self.log(f"[{drama}] 下载{label}：{media_url[:110]}")
+                if media_url.lower().split("?")[0].endswith(".m3u8"):
+                    got, err = self._hls_download(media_url, folder, url, cookie_header, name=f"ep{sort:02d}.mp4")
+                else:
+                    got, err = self._download(context, media_url, folder, url, name=f"ep{sort:02d}.mp4")
+                if got:
+                    files.append({"name": got[0], "bytes": got[1], "url": media_url,
+                                  "kind": "episode", "sort": sort})
+                    self.log(f"[{drama}] {label} 完成：{human_size(got[1])}")
+                else:
+                    failed.append({"url": media_url, "error": err, "kind": "episode", "sort": sort})
+                    self.log(f"[{drama}] {label} 失败：{err}")
+
+            if cover_url:
+                got, err = self._download(context, cover_url, folder, url, name="cover.jpg")
+                if got:
+                    files.append({"name": got[0], "bytes": got[1], "url": cover_url, "kind": "image"})
+                    self.log(f"[{drama}] 封面完成：{human_size(got[1])}")
+                else:
+                    failed.append({"url": cover_url, "error": err, "kind": "image"})
+                    self.log(f"[{drama}] 封面失败：{err}")
+                cover_path = cover_url.split("?")[0]
+                collected = [u for u in collected if u.split("?")[0] != cover_path]
+
+            browser.close()
+
+        episode_files = [f for f in files if f.get("kind") == "episode"]
+        image_files = [f for f in files if f.get("kind") == "image"]
+        meta = {
+            "drama_id": drama,
+            "page_url": url,
+            "title": title,
+            "upstream": info.get("thread") or "",
+            "language": info.get("language") or "",
+            "rate": info.get("rate"),
+            "promo_links": promos,
+            "promo_copy": promo_copy,
+            "exported_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "episodes": episode_files,
+            "files": files,
+            "failed": failed,
+        }
+        (folder / "manifest.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        self.log(f"[{drama}] 完成：{len(episode_files)}/{len(EPISODES)} 集视频 + "
+                 f"{len(image_files)} 张图片，{len(failed)} 个失败 → {folder}")
+        if title:
+            self.log(f"[{drama}] 标题：{title}")
+        if promos:
+            self.log(f"[{drama}] 识别到推广链接：{promos[0]}")
+        else:
+            self.log(f"[{drama}] 未识别到推广链接，帖子将不带链接。")
+        if len(episode_files) < len(EPISODES):
+            self.log(f"[{drama}] 注意：只拿到 {len(episode_files)} 集，检查剧是否不足 3 集或登录态是否失效。")
+
+    def _download(self, context, url: str, folder: Path, referer: str, name: str | None = None):
+        try:
+            resp = context.request.get(url, timeout=90000, headers={"Referer": referer, "User-Agent": UA})
+            if not resp.ok:
+                return None, f"HTTP {resp.status}"
+            body = resp.body()
+            if not body:
+                return None, "空响应"
+            ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+            filename = safe_name(url, f"media_{int(time.time())}")
+            if name:
+                filename = name
+            elif filename.lower().endswith(".bin") and ctype in CT_EXT:
+                filename = filename[:-4] + CT_EXT[ctype]
+            if not name and (ctype.startswith("image/") or filename.lower().endswith(IMAGE_EXT)) \
+                    and len(body) < MIN_IMAGE_BYTES:
+                return None, "疑似图标/埋点，已跳过"
+            target = folder / filename if name else unique_path(folder, filename)
+            target.write_bytes(body)
+            return (target.name, len(body)), None
+        except Exception as exc:
+            return None, str(exc)
+
+    def _hls_download(self, url: str, folder: Path, referer: str, cookie_header: str,
+                      name: str | None = None):
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            return None, "发现 m3u8，但未安装 ffmpeg"
+        if name:
+            target = folder / name
+        else:
+            stem = os.path.splitext(safe_name(url, "video"))[0]
+            target = unique_path(folder, stem + ".mp4")
+        headers = f"Referer: {referer}\r\nUser-Agent: {UA}\r\n"
+        if cookie_header:
+            headers += f"Cookie: {cookie_header}\r\n"
+        cmd = [ffmpeg, "-y", "-headers", headers, "-i", url, "-c", "copy", str(target)]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            last = proc.stderr.strip().splitlines()[-1] if proc.stderr else "unknown"
+            return None, f"ffmpeg 失败：{last}"
+        return (target.name, target.stat().st_size), None
+
+
+def main(role: str = "publish") -> None:
+    if role not in ROLE_LABELS:
+        role = "publish"
+    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    root = tk.Tk()
+    App(root, role)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main(os.environ.get("WANGPAI_ROLE", "publish"))

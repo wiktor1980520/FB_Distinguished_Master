@@ -1,0 +1,1150 @@
+/** 数据模型与业务函数（D1 版，逻辑对齐 mvp/app.py） */
+
+
+export const PROMO_URL = "https://abroad.yd126.com/ab_short/stardusttv/3y2Ha0ZFaB";
+export const APP_URL = "https://abroad.yd126.com/ab_short/stardusttv/zkqqiPk9WK";
+
+export interface Account {
+  id: number;
+  user_id: number;
+  platform: string;
+  name: string;
+  handle: string | null;
+  page_url: string | null;
+  external_id: string | null;
+  access_token: string | null;
+  status: string;
+  note: string | null;
+  created_at: string;
+  machine?: string | null;
+}
+
+export interface Episode {
+  id: number;
+  user_id: number;
+  external_id: string | null;
+  title: string;
+  series_name: string | null;
+  publisher_id: string | null;
+  upstream: string | null;
+  language: string | null;
+  cover_file: string | null;
+  video_file: string | null;
+  promo_url: string | null;
+  app_url: string | null;
+  promo_copy: string | null;
+  share_rate: number;
+  note: string | null;
+  created_at: string;
+}
+
+export interface Link {
+  id: number;
+  user_id: number;
+  code: string;
+  target_url: string;
+  kind: string;
+  account_id: number | null;
+  episode_id: number | null;
+  created_at: string;
+}
+
+export interface Plan {
+  id: number;
+  user_id: number;
+  episode_id: number;
+  account_id: number;
+  platform: string;
+  scheduled_at: string;
+  status: string;
+  note: string | null;
+  created_at: string;
+}
+
+export interface Post {
+  id: number;
+  user_id: number;
+  plan_id: number;
+  part: number;
+  platform: string;
+  account_id: number;
+  episode_id: number;
+  caption: string;
+  first_comment: string | null;
+  link_url: string;
+  video_file: string | null;
+  status: string;
+  adapter: string | null;
+  external_post_id: string | null;
+  post_url: string | null;
+  published_at: string | null;
+  error: string | null;
+  created_at: string;
+}
+
+export interface AccountStat {
+  id: number;
+  platform: string;
+  name: string;
+  clicks: number;
+  published: number;
+}
+
+export interface EpisodeStat {
+  id: number;
+  title: string;
+  clicks: number;
+  published: number;
+}
+
+export interface Stats {
+  total_clicks: number;
+  today_clicks: number;
+  published_total: number;
+  published_today: number;
+  by_platform: Record<string, number>;
+  by_account: AccountStat[];
+  by_episode: EpisodeStat[];
+}
+
+/** Cloudflare 上统一用上海时区的秒级时间字符串，和原 Python 版保持一致。 */
+export function nowTs(): string {
+  return new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 19);
+}
+
+export function todayStr(): string {
+  return nowTs().slice(0, 10);
+}
+
+/** 上海时区偏移 N 天的日期字符串（YYYY-MM-DD）。 */
+export function dateStrOffset(days: number): string {
+  return new Date(Date.now() + 8 * 3600_000 + days * 86400_000).toISOString().slice(0, 10);
+}
+
+/** 可选发布时区（市场当地时间）。 */
+export const PUBLISH_TIMEZONES: Array<[string, string]> = [
+  ["America/New_York", "美东（纽约）"],
+  ["America/Los_Angeles", "美西（洛杉矶）"],
+  ["Europe/London", "英国（伦敦）"],
+  ["UTC", "UTC"],
+  ["Asia/Shanghai", "北京时间"],
+];
+
+/** 指定时区的日期字符串（YYYY-MM-DD），offsetDays 相对现在。 */
+export function tzDateStr(tz: string, offsetDays = 0): string {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz || "Asia/Shanghai",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(new Date(Date.now() + offsetDays * 86400_000));
+    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+    return `${get("year")}-${get("month")}-${get("day")}`;
+  } catch {
+    return dateStrOffset(offsetDays);
+  }
+}
+
+/** 指定日期偏移 N 天（YYYY-MM-DD）。 */
+export function addDateStr(date: string, days: number): string {
+  const ms = Date.parse(`${date}T00:00:00Z`);
+  if (!Number.isFinite(ms)) return date;
+  return new Date(ms + days * 86400_000).toISOString().slice(0, 10);
+}
+
+function tzOffsetMinutes(tz: string, utcMs: number): number {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    }).formatToParts(new Date(utcMs));
+    const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0);
+    const asUtc = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second"));
+    return (asUtc - utcMs) / 60000;
+  } catch {
+    return 480;
+  }
+}
+
+/** 市场当地日期 + 时分 → 北京时间秒级字符串（与 nowTs 同格式）。 */
+export function marketSlotToBeijing(date: string, hhmm: string, tz: string): string {
+  const [h, m] = hhmm.split(":").map(Number);
+  const [y, mo, d] = date.split("-").map(Number);
+  const wall = Date.UTC(y, mo - 1, d, h || 0, m || 0, 0);
+  let guess = wall;
+  for (let i = 0; i < 3; i++) guess = wall - tzOffsetMinutes(tz, guess) * 60000;
+  return new Date(guess + 8 * 3600_000).toISOString().slice(0, 19).replace("T", " ");
+}
+
+/** 北京时间秒级字符串 → 市场当地时间（MM-DD HH:mm）。 */
+export function beijingToMarketText(beijing: string, tz: string): string {
+  const ms = Date.parse(`${(beijing || "").replace(" ", "T")}+08:00`);
+  if (!Number.isFinite(ms)) return "";
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz || "Asia/Shanghai",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(new Date(ms));
+    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+    return `${get("month")}-${get("day")} ${get("hour")}:${get("minute")}`;
+  } catch {
+    return "";
+  }
+}
+
+export interface PublishPolicy {
+  windows: string;
+  daily_limit: number;
+  interval_min: number;
+  interval_max: number;
+  new_account_days: number;
+  new_account_daily: number;
+  fail_pause_count: number;
+  fail_cooldown_min: number;
+  report_interval_sec: number;
+}
+
+export const DEFAULT_POLICY: PublishPolicy = {
+  windows: "09:00-12:00,18:00-22:00",
+  daily_limit: 2,
+  interval_min: 10,
+  interval_max: 30,
+  new_account_days: 3,
+  new_account_daily: 1,
+  fail_pause_count: 3,
+  fail_cooldown_min: 60,
+  report_interval_sec: 300,
+};
+
+/** 读取用户发布策略；不存在时写入默认值。 */
+export async function getPublishPolicy(db: D1Database, userId: number): Promise<PublishPolicy> {
+  const row = await db
+    .prepare("SELECT * FROM publish_policy WHERE user_id=?")
+    .bind(userId)
+    .first<PublishPolicy>();
+  if (row) return row;
+  await db
+    .prepare(
+      "INSERT OR IGNORE INTO publish_policy(user_id,windows,daily_limit,interval_min,interval_max," +
+        "new_account_days,new_account_daily,fail_pause_count,fail_cooldown_min,report_interval_sec,updated_at)" +
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+    )
+    .bind(
+      userId,
+      DEFAULT_POLICY.windows,
+      DEFAULT_POLICY.daily_limit,
+      DEFAULT_POLICY.interval_min,
+      DEFAULT_POLICY.interval_max,
+      DEFAULT_POLICY.new_account_days,
+      DEFAULT_POLICY.new_account_daily,
+      DEFAULT_POLICY.fail_pause_count,
+      DEFAULT_POLICY.fail_cooldown_min,
+      DEFAULT_POLICY.report_interval_sec,
+      nowTs(),
+    )
+    .run();
+  return { ...DEFAULT_POLICY };
+}
+
+/** 当前上海时间是否落在策略发布时段内；空时段表示不限。 */
+export function inPolicyWindow(windows: string, now = nowTs()): boolean {
+  const parts = (windows || "").split(/[,，;；\s]+/).filter(Boolean);
+  if (!parts.length) return true;
+  const minute = Number(now.slice(11, 13)) * 60 + Number(now.slice(14, 16));
+  for (const part of parts) {
+    const m = /^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})$/.exec(part);
+    if (!m) continue;
+    const start = Number(m[1]) * 60 + Number(m[2]);
+    let end = Number(m[3]) * 60 + Number(m[4]);
+    if (end === 0) end = 1440;
+    if (start < end ? minute >= start && minute < end : minute >= start || minute < end) return true;
+  }
+  return false;
+}
+
+/** 账号当日可发上限：新号按养号条数，老号按策略上限。 */
+export function accountDailyLimit(
+  policy: PublishPolicy,
+  accountCreatedAt: string,
+): number {
+  const created = (accountCreatedAt || "").slice(0, 10);
+  if (!created) return policy.daily_limit;
+  const threshold = dateStrOffset(-Math.max(0, policy.new_account_days));
+  return created >= threshold
+    ? Math.min(policy.daily_limit, policy.new_account_daily)
+    : policy.daily_limit;
+}
+
+export function randomHex(bytes: number): string {
+  const buf = new Uint8Array(bytes);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function fmtOrDash(value: string | null | undefined): string {
+  if (!value) return "-";
+  return value.replace("T", " ").slice(5, 16);
+}
+
+/** 推断剧集语言：先看文字特征，再按常用词打分；纯拉丁字母默认英语。 */
+export function detectLanguage(title: string, copy = ""): string {
+  const text = `${title}\n${copy}`.trim();
+  if (!text) return "";
+  if (/[\u3040-\u30ff]/.test(text)) return "日语";
+  if (/[\uac00-\ud7af]/.test(text)) return "韩语";
+  if (/[\u4e00-\u9fff]/.test(text)) return "中文";
+  if (/[\u0400-\u04ff]/.test(text)) return "俄语";
+  if (/[\u0600-\u06ff]/.test(text)) return "阿拉伯语";
+  if (/[\u0e00-\u0e7f]/.test(text)) return "泰语";
+  if (/[\u0900-\u097f]/.test(text)) return "印地语";
+  if (/[\u0590-\u05ff]/.test(text)) return "希伯来语";
+  if (/[\u1ea0-\u1ef9]/.test(text)) return "越南语";
+  if (/[ğışİ]/.test(text)) return "土耳其语";
+  if (/[ßäöü]/i.test(text)) return "德语";
+  if (/[ãõ]/i.test(text)) return "葡萄牙语";
+  if (/[ñ¿¡]/i.test(text)) return "西班牙语";
+
+  const scores: Array<[string, RegExp]> = [
+    ["法语", /\b(le|les|une|des|pour|avec|est|dans|qui)\b/gi],
+    ["西班牙语", /\b(el|los|las|una|que|del|para|con|por|pero)\b/gi],
+    ["葡萄牙语", /\b(não|uma|você|para|com|do|da|mais)\b/gi],
+    ["意大利语", /\b(il|una|che|per|con|della|sono)\b/gi],
+    ["德语", /\b(der|die|das|und|ein|eine|mit|für|nicht)\b/gi],
+    ["印尼语", /\b(yang|dan|tidak|untuk|dengan|dari)\b/gi],
+    ["英语", /\b(the|and|she|he|you|that|with|his|her)\b/gi],
+  ];
+  let best = "";
+  let bestScore = 1; // 至少命中 2 个词才采信，避免单词误判
+  for (const [name, re] of scores) {
+    const n = (text.match(re) ?? []).length;
+    if (n > bestScore) {
+      best = name;
+      bestScore = n;
+    }
+  }
+  return best || "英语";
+}
+
+/** 按「账号 × 剧」确保短链存在，返回完整短链地址。 */
+export async function ensureLink(
+  db: D1Database,
+  account: Account,
+  episode: Episode,
+  kind: "episode" | "app",
+  origin: string,
+): Promise<string> {
+  const row = await db
+    .prepare("SELECT code FROM links WHERE account_id=? AND episode_id=? AND kind=?")
+    .bind(account.id, episode.id, kind)
+    .first<{ code: string }>();
+  if (row) return `${origin}/l/${row.code}`;
+
+  const target = kind === "episode" ? episode.promo_url : episode.app_url;
+  if (!target) return "";
+
+  const abbr = account.platform === "facebook" ? "fb" : account.platform === "instagram" ? "ig" : "ot";
+  const code = `ak${abbr}${account.id}e${episode.id}${kind === "episode" ? "p" : "a"}`;
+  await db
+    .prepare(
+      "INSERT OR IGNORE INTO links(user_id,code,target_url,kind,account_id,episode_id,created_at)" +
+        " VALUES(?,?,?,?,?,?,?)",
+    )
+    .bind(account.user_id, code, target, kind, account.id, episode.id, nowTs())
+    .run();
+  return `${origin}/l/${code}`;
+}
+
+export interface Copy {
+  caption: string;
+  first_comment: string;
+  link: string;
+  cta: string;
+}
+
+export function makeCopy(
+  platform: string,
+  episode: Episode,
+  account: Account,
+  promo: string,
+  appLink: string,
+  part = 1,
+  total = 1,
+): Copy {
+  const title = episode.title;
+  const epLabel = `EP${String(part).padStart(2, "0")}`;
+  const multi = total > 1;
+  const epText = multi ? `Episode ${part} of ${total}` : "Episode 1";
+  const official = (episode.promo_copy ?? "").trim();
+  const officialLink = (episode.promo_url ?? "").trim();
+  // 官方文案里带的是官方推广链接，换成该主页的可归因短链
+  const tracked = (link: string) => {
+    if (!official) return "";
+    const body =
+      officialLink && official.includes(officialLink)
+        ? official.split(officialLink).join(link)
+        : `${official}\n\n🔗${link}`;
+    return multi ? `📺 ${epLabel}\n\n${body}` : body;
+  };
+  if (platform === "facebook" || platform === "facebook_profile") {
+    const caption = tracked(promo) ||
+      "She was never supposed to survive the night the Alpha King found her.\n\n" +
+      `"${title}" - a werewolf romance about a fated bond that should not exist, ` +
+      "and a family that will do anything to break it.\n\n" +
+      `${epText} is out now. Watch free in the app - full link in the first comment.\n\n` +
+      "#AlphaKing #WerewolfRomance #FatedMates #ShortDrama #StardustTV";
+    return {
+      caption,
+      first_comment: `Watch "${title}"${multi ? ` ${epLabel}` : ""}: ${promo}`,
+      link: promo,
+      cta: "full link in the first comment",
+    };
+  }
+  if (platform === "instagram") {
+    const stripped = official
+      ? (officialLink && official.includes(officialLink)
+          ? official.split(officialLink).join("link in bio")
+          : `${official}\n\nlink in bio`)
+      : "";
+    const caption = (multi && stripped ? `📺 ${epLabel}\n\n${stripped}` : stripped) ||
+      "One glance from the Alpha King and her whole life changed.\n\n" +
+        `"${title}" - secrets, power, and a bond neither of them can escape. ` +
+        `New episodes daily${multi ? ` (${epText})` : ""}.\n\n` +
+        "Start watching now - link in bio.\n\n" +
+        "#AlphaKing #WerewolfRomance #FatedMates #ShortDrama #StardustTV";
+    return {
+      caption,
+      first_comment: multi ? `${epLabel} · App: ${appLink}` : `App: ${appLink}`,
+      link: appLink,
+      cta: "link in bio",
+    };
+  }
+  const caption = tracked(promo) ||
+    `"${title}" - ${epText} is live. Werewolf romance, new episodes daily.\n\n${promo}`;
+  return { caption, first_comment: "", link: promo, cta: "link in post" };
+}
+
+/** R2 里该剧的分集视频（ep01.mp4 / ep02.mp4 / ep03.mp4）；没有分集时退回登记的单个视频。 */
+/** 每个用户的素材目录：assets/u<userId>/<剧ID>/。 */
+export function assetFolder(episode: Episode, userId: number): string {
+  return `u${userId}/${episode.external_id || episode.id}`;
+}
+
+export function assetKey(episode: Episode, userId: number, name: string): string {
+  return `assets/${assetFolder(episode, userId)}/${name}`;
+}
+
+export async function episodeVideoFiles(
+  bucket: R2Bucket,
+  episode: Episode,
+  userId: number,
+): Promise<string[]> {
+  const listNames = async (prefix: string): Promise<string[]> => {
+    const names: string[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const listed = await bucket.list({ prefix, cursor });
+      for (const obj of listed.objects) {
+        const name = obj.key.slice(prefix.length);
+        if (name && !name.includes("/") && /^ep\d+\.(mp4|mov|webm|m4v)$/i.test(name)) names.push(name);
+      }
+      if (!listed.truncated) break;
+      cursor = listed.cursor;
+    }
+    return names;
+  };
+
+  let names = await listNames(`assets/${assetFolder(episode, userId)}/`);
+  // 兼容迁移前的公共目录（仅首个管理员）
+  if (!names.length && userId === 1) {
+    names = await listNames(`assets/${String(episode.external_id || episode.id)}/`);
+  }
+  names.sort(
+    (a, b) => Number(/\d+/.exec(a)?.[0] ?? 0) - Number(/\d+/.exec(b)?.[0] ?? 0) || a.localeCompare(b),
+  );
+  if (names.length) return names;
+  return episode.video_file ? [episode.video_file] : [];
+}
+
+export async function generatePost(
+  db: D1Database,
+  bucket: R2Bucket,
+  plan: Plan,
+  origin: string,
+): Promise<number> {
+  const existing = await db
+    .prepare("SELECT COUNT(*) AS c FROM posts WHERE user_id=? AND plan_id=?")
+    .bind(plan.user_id, plan.id)
+    .first<{ c: number }>();
+  if ((existing?.c ?? 0) > 0) return 0;
+
+  const episode = await db
+    .prepare("SELECT * FROM episodes WHERE user_id=? AND id=?")
+    .bind(plan.user_id, plan.episode_id)
+    .first<Episode>();
+  const account = await db
+    .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
+    .bind(plan.user_id, plan.account_id)
+    .first<Account>();
+  if (!episode || !account) return 0;
+
+  const promo = await ensureLink(db, account, episode, "episode", origin);
+  const appLink = await ensureLink(db, account, episode, "app", origin);
+  const videos = await episodeVideoFiles(bucket, episode, plan.user_id);
+  const parts = videos.length ? videos : [null];
+  const total = parts.length;
+
+  const insert = db.prepare(
+    "INSERT INTO posts(user_id,plan_id,part,platform,account_id,episode_id,caption,first_comment,link_url," +
+      "video_file,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+  );
+  await db.batch(
+    parts.map((file, i) => {
+      const copy = makeCopy(plan.platform, episode, account, promo, appLink, i + 1, total);
+      return insert.bind(
+        plan.user_id,
+        plan.id,
+        i + 1,
+        plan.platform,
+        account.id,
+        episode.id,
+        copy.caption,
+        copy.first_comment,
+        copy.link,
+        file,
+        "draft",
+        nowTs(),
+      );
+    }),
+  );
+  await db.prepare("UPDATE plans SET status='generated' WHERE user_id=? AND id=?").bind(plan.user_id, plan.id).run();
+  return total;
+}
+
+export async function generateTodayPosts(
+  db: D1Database,
+  bucket: R2Bucket,
+  origin: string,
+  userId: number,
+): Promise<number> {
+  const plans = await db
+    .prepare("SELECT * FROM plans WHERE user_id=? AND scheduled_at LIKE ? ORDER BY scheduled_at")
+    .bind(userId, todayStr() + "%")
+    .all<Plan>();
+  let created = 0;
+  for (const p of plans.results) {
+    created += await generatePost(db, bucket, p, origin);
+  }
+  return created;
+}
+
+export interface PublishEnv {
+  origin: string;
+  META_PAGE_ID?: string;
+  META_PAGE_ACCESS_TOKEN?: string;
+  ASSETS?: R2Bucket;
+}
+
+const GRAPH = "https://graph.facebook.com/v21.0";
+
+async function graphPost(url: string, params: Record<string, string>): Promise<{ id: string }> {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(params),
+  });
+  let data: { id?: string; error?: { message?: string } } | null = null;
+  try {
+    data = (await res.json()) as { id?: string; error?: { message?: string } };
+  } catch {
+    // 非 JSON 响应
+  }
+  if (!res.ok || data?.error) {
+    throw new Error(data?.error?.message || `Facebook API HTTP ${res.status}`);
+  }
+  return { id: data?.id ?? "" };
+}
+
+async function markPostFailed(
+  db: D1Database,
+  postId: number,
+  userId: number,
+  message: string,
+): Promise<void> {
+  await db
+    .prepare("UPDATE posts SET status='failed', error=?, adapter='facebook' WHERE user_id=? AND id=?")
+    .bind(message.slice(0, 500), userId, postId)
+    .run();
+}
+
+/** 人工发布或浏览器自动化完成后，回写已发布状态。 */
+export async function markPostPublished(
+  db: D1Database,
+  postId: number,
+  userId: number,
+  adapter = "manual",
+): Promise<boolean> {
+  const post = await db
+    .prepare("SELECT * FROM posts WHERE user_id=? AND id=?")
+    .bind(userId, postId)
+    .first<Post>();
+  if (!post || post.status === "published") return false;
+  await db.batch([
+    db
+      .prepare(
+        "UPDATE posts SET status='published', adapter=?, external_post_id='', error='', published_at=?" +
+          " WHERE user_id=? AND id=?",
+      )
+      .bind(adapter, nowTs(), userId, postId),
+    db.prepare("UPDATE plans SET status='published' WHERE user_id=? AND id=?").bind(userId, post.plan_id),
+  ]);
+  return true;
+}
+
+/** 批量回写一个计划的全部集数。 */
+export async function markPlanPublished(
+  db: D1Database,
+  planId: number,
+  userId: number,
+  adapter = "manual",
+): Promise<number> {
+  const rows = await db
+    .prepare("SELECT id FROM posts WHERE user_id=? AND plan_id=? AND status!='published' ORDER BY part")
+    .bind(userId, planId)
+    .all<{ id: number }>();
+  let n = 0;
+  for (const r of rows.results) {
+    if (await markPostPublished(db, r.id, userId, adapter)) n += 1;
+  }
+  return n;
+}
+
+/**
+ * 发布单条帖子。
+ * Facebook：有视频时走 graph-video 的 /{page-id}/videos（file_url 由 Worker 公开直出），
+ * 没有视频时退化为 /{page-id}/feed 带链接；首评单独发到 /{post-id}/comments。
+ * Instagram 仍走 mock，接入需另配 IG 商业账号与容器发布流程。
+ */
+export async function publishPost(
+  db: D1Database,
+  postId: number,
+  env: PublishEnv,
+  userId: number,
+): Promise<boolean> {
+  const post = await db
+    .prepare("SELECT * FROM posts WHERE user_id=? AND id=?")
+    .bind(userId, postId)
+    .first<Post>();
+  if (!post || post.status === "published") return false;
+
+  // 个人主页没有发帖 API，只能人工或浏览器自动化，这里直接按人工发布处理
+  if (post.platform === "facebook_profile") {
+    return markPostPublished(db, postId, userId, "manual");
+  }
+
+  if (post.platform !== "facebook") {
+    const externalId = `mock_${post.platform}_${randomHex(3)}`;
+    await db.batch([
+      db
+        .prepare(
+          "UPDATE posts SET status='published', adapter='mock', external_post_id=?, error='', published_at=?" +
+            " WHERE user_id=? AND id=?",
+        )
+        .bind(externalId, nowTs(), userId, postId),
+      db.prepare("UPDATE plans SET status='published' WHERE user_id=? AND id=?").bind(userId, post.plan_id),
+    ]);
+    return true;
+  }
+
+  const account = await db
+    .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
+    .bind(userId, post.account_id)
+    .first<Account>();
+  const episode = await db
+    .prepare("SELECT * FROM episodes WHERE user_id=? AND id=?")
+    .bind(userId, post.episode_id)
+    .first<Episode>();
+  const pageId = (account?.external_id || env.META_PAGE_ID || "").trim();
+  const token = (account?.access_token || env.META_PAGE_ACCESS_TOKEN || "").trim();
+  if (!pageId || !token) {
+    await markPostFailed(
+      db,
+      postId,
+      userId,
+      "未配置 Facebook 主页 ID 或 Page Access Token（到「主页账号」填写发布授权）",
+    );
+    return false;
+  }
+
+  try {
+    let videoUrl = "";
+    if (post.video_file && episode) {
+      let key = assetKey(episode, userId, post.video_file);
+      if (env.ASSETS && !(await env.ASSETS.head(key))) {
+        const legacy = `assets/${String(episode.external_id || episode.id)}/${post.video_file}`;
+        if (await env.ASSETS.head(legacy)) key = legacy;
+      }
+      videoUrl = `${env.origin}/${key}`;
+    }
+    let externalId: string;
+    if (videoUrl) {
+      const video = await graphPost(`https://graph-video.facebook.com/v21.0/${pageId}/videos`, {
+        file_url: videoUrl,
+        description: post.caption,
+        access_token: token,
+      });
+      externalId = video.id;
+      if (post.first_comment) {
+        try {
+          await graphPost(`${GRAPH}/${externalId}/comments`, {
+            message: post.first_comment,
+            access_token: token,
+          });
+        } catch {
+          // 首评失败不影响主帖
+        }
+      }
+    } else {
+      const feed = await graphPost(`${GRAPH}/${pageId}/feed`, {
+        message: post.caption,
+        link: post.link_url,
+        access_token: token,
+      });
+      externalId = feed.id;
+    }
+    await db.batch([
+      db
+        .prepare(
+          "UPDATE posts SET status='published', adapter='facebook', external_post_id=?, error='', published_at=?" +
+            " WHERE user_id=? AND id=?",
+        )
+        .bind(externalId, nowTs(), userId, postId),
+      db.prepare("UPDATE plans SET status='published' WHERE user_id=? AND id=?").bind(userId, post.plan_id),
+    ]);
+    return true;
+  } catch (err) {
+    await markPostFailed(db, postId, userId, err instanceof Error ? err.message : String(err));
+    return false;
+  }
+}
+
+/** 一次发布该计划下所有未发布的分集帖子（Facebook 单条只能挂 1 个视频，所以逐集发帖）。 */
+export async function publishPlan(
+  db: D1Database,
+  planId: number,
+  env: PublishEnv,
+  userId: number,
+): Promise<number> {
+  const rows = await db
+    .prepare("SELECT id FROM posts WHERE user_id=? AND plan_id=? AND status!='published' ORDER BY part")
+    .bind(userId, planId)
+    .all<{ id: number }>();
+  let n = 0;
+  for (const r of rows.results) {
+    if (await publishPost(db, r.id, env, userId)) n += 1;
+  }
+  return n;
+}
+
+export async function computeStats(db: D1Database, userId: number): Promise<Stats> {
+  const d = todayStr();
+  const one = async (sql: string, ...args: unknown[]) =>
+    (await db.prepare(sql).bind(...args).first<{ c: number }>())?.c ?? 0;
+
+  const totalClicks = await one("SELECT COUNT(*) AS c FROM clicks WHERE user_id=?", userId);
+  const todayClicks = await one(
+    "SELECT COUNT(*) AS c FROM clicks WHERE user_id=? AND ts LIKE ?",
+    userId,
+    d + "%",
+  );
+  const publishedTotal = await one(
+    "SELECT COUNT(*) AS c FROM posts WHERE user_id=? AND status='published'",
+    userId,
+  );
+  const publishedToday = await one(
+    "SELECT COUNT(*) AS c FROM posts WHERE user_id=? AND status='published' AND published_at LIKE ?",
+    userId,
+    d + "%",
+  );
+
+  const byPlatform = await db
+    .prepare(
+      "SELECT a.platform AS platform, COUNT(*) AS c FROM clicks k" +
+        " JOIN links l ON k.link_id=l.id LEFT JOIN accounts a ON l.account_id=a.id" +
+        " WHERE k.user_id=? GROUP BY a.platform",
+    )
+    .bind(userId)
+    .all<{ platform: string | null; c: number }>();
+
+  const accountRows = await db
+    .prepare(
+      "SELECT a.id, a.platform, a.name," +
+        " (SELECT COUNT(*) FROM links l JOIN clicks k ON k.link_id=l.id WHERE l.account_id=a.id) AS clicks," +
+        " (SELECT COUNT(*) FROM posts p WHERE p.account_id=a.id AND p.status='published') AS published" +
+        " FROM accounts a WHERE a.user_id=? AND a.platform IN ('facebook','facebook_profile') ORDER BY clicks DESC, a.id",
+    )
+    .bind(userId)
+    .all<{ id: number; platform: string; name: string; clicks: number; published: number }>();
+
+  const episodeRows = await db
+    .prepare(
+      "SELECT e.id, e.title," +
+        " (SELECT COUNT(*) FROM clicks k JOIN links l ON k.link_id=l.id WHERE l.episode_id=e.id) AS clicks," +
+        " (SELECT COUNT(*) FROM posts p WHERE p.episode_id=e.id AND p.status='published') AS published" +
+        " FROM episodes e WHERE e.user_id=? ORDER BY e.id",
+    )
+    .bind(userId)
+    .all<{ id: number; title: string; clicks: number; published: number }>();
+
+  return {
+    total_clicks: totalClicks,
+    today_clicks: todayClicks,
+    published_total: publishedTotal,
+    published_today: publishedToday,
+    by_platform: Object.fromEntries(byPlatform.results.map((r) => [r.platform ?? "unknown", r.c])),
+    by_account: accountRows.results,
+    by_episode: episodeRows.results,
+  };
+}
+
+// ---------------------------------------------------------------- 账号运营计划
+export interface AccountPlan {
+  id: number;
+  user_id: number;
+  account_id: number;
+  status: string;
+  start_date: string;
+  stages: string;
+  daily_slots: string;
+  timezone: string;
+  template_id: number;
+  cursor_index: number;
+  last_generated: string;
+  note: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PlanTemplate {
+  id: number;
+  user_id: number;
+  name: string;
+  stages: string;
+  daily_slots: string;
+  drama_scope: string;
+  drama_ids: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export const DEFAULT_PLAN_STAGES = "3:1,7:2,14:3,0:2";
+export const DEFAULT_PLAN_SLOTS = "10:00,20:00";
+
+/** 解析「3:1,7:2,14:3,0:2」：第 1–3 天每天 1 条，4–7 天 2 条……0 表示之后长期。 */
+export function parsePlanStages(text: string): Array<{ until: number; daily: number }> {
+  const rows: Array<{ until: number; daily: number }> = [];
+  for (const part of (text || "").split(/[,，;；\s]+/)) {
+    const m = /^(\d+):(\d+)$/.exec(part);
+    if (!m) continue;
+    rows.push({ until: Number(m[1]), daily: Number(m[2]) });
+  }
+  rows.sort((a, b) => (a.until === 0 ? 1 : b.until === 0 ? -1 : a.until - b.until));
+  return rows;
+}
+
+/** 计划第 N 天（从 1 开始）对应的每日条数。 */
+export function stageDaily(stagesText: string, dayNo: number): number {
+  const stages = parsePlanStages(stagesText);
+  if (!stages.length) return 0;
+  for (const s of stages) {
+    if (s.until === 0 || dayNo <= s.until) return Math.max(0, s.daily);
+  }
+  return Math.max(0, stages[stages.length - 1].daily);
+}
+
+export function planDayNo(startDate: string, date: string): number {
+  const a = Date.parse(`${startDate}T00:00:00Z`);
+  const b = Date.parse(`${date}T00:00:00Z`);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 1;
+  return Math.max(1, Math.floor((b - a) / 86400_000) + 1);
+}
+
+/** 指定日期该账号可发上限：新号按养号条数，老号按策略上限。 */
+export function accountDailyLimitOn(
+  policy: PublishPolicy,
+  accountCreatedAt: string,
+  date: string,
+): number {
+  const created = (accountCreatedAt || "").slice(0, 10);
+  if (!created) return policy.daily_limit;
+  return planDayNo(created, date) <= policy.new_account_days
+    ? Math.min(policy.daily_limit, policy.new_account_daily)
+    : policy.daily_limit;
+}
+
+/** 读取用户的计划模板；没有时创建「默认计划（全部剧集）」。 */
+export async function ensurePlanTemplates(db: D1Database, userId: number): Promise<PlanTemplate[]> {
+  let rows = await db
+    .prepare("SELECT * FROM plan_templates WHERE user_id=? ORDER BY id")
+    .bind(userId)
+    .all<PlanTemplate>();
+  if (!rows.results.length) {
+    await db
+      .prepare(
+        "INSERT INTO plan_templates(user_id,name,stages,daily_slots,drama_scope,drama_ids,created_at,updated_at)" +
+          " VALUES(?,?,?,?,'all','[]',?,?)",
+      )
+      .bind(userId, "默认计划（全部剧集）", DEFAULT_PLAN_STAGES, DEFAULT_PLAN_SLOTS, nowTs(), nowTs())
+      .run();
+    rows = await db
+      .prepare("SELECT * FROM plan_templates WHERE user_id=? ORDER BY id")
+      .bind(userId)
+      .all<PlanTemplate>();
+  }
+  return rows.results;
+}
+
+/** 为还没有运营计划的活动账号补建默认计划（幂等）。 */
+export async function ensureAccountPlans(db: D1Database, userId: number): Promise<void> {
+  const templates = await ensurePlanTemplates(db, userId);
+  const defaultTemplate = templates[0]?.id ?? 0;
+  const accounts = await db
+    .prepare(
+      "SELECT id, created_at FROM accounts WHERE user_id=? AND status='active'" +
+        " AND platform IN ('facebook','facebook_profile')",
+    )
+    .bind(userId)
+    .all<{ id: number; created_at: string }>();
+  if (!accounts.results.length) return;
+  const have = new Set(
+    (
+      await db
+        .prepare("SELECT account_id FROM account_plans WHERE user_id=?")
+        .bind(userId)
+        .all<{ account_id: number }>()
+    ).results.map((r) => r.account_id),
+  );
+  const insert = db.prepare(
+    "INSERT OR IGNORE INTO account_plans(user_id,account_id,status,start_date,stages,daily_slots," +
+      "timezone,template_id,cursor_index,last_generated,note,created_at,updated_at)" +
+      " VALUES(?,?,'active',?,?,?,'Asia/Shanghai',?,0,'','',?,?)",
+  );
+  for (const account of accounts.results) {
+    if (have.has(account.id)) continue;
+    const start = (account.created_at || todayStr()).slice(0, 10);
+    await insert
+      .bind(
+        userId,
+        account.id,
+        start,
+        DEFAULT_PLAN_STAGES,
+        DEFAULT_PLAN_SLOTS,
+        defaultTemplate,
+        nowTs(),
+        nowTs(),
+      )
+      .run();
+  }
+}
+
+/** 策略时段内可用的计划时点。 */
+function planSlots(slotsText: string, windows: string, date: string): string[] {
+  const slots = (slotsText || "")
+    .split(/[,，;；\s]+/)
+    .map((s) => (/^\d{1,2}:\d{2}$/.test(s) ? s.padStart(5, "0") : ""))
+    .filter(Boolean);
+  if (!windows.trim()) return slots;
+  return slots.filter((s) => inPolicyWindow(windows, `${date} ${s}:00`));
+}
+
+/**
+ * 为每个启用中的账号计划生成「次日」任务：按剧集顺序追更，定额受阶段与策略双重约束。
+ * 通过 last_generated 保证每个计划每天只生成一次；帖子 source='account_plan'。
+ */
+export async function generatePlanPosts(
+  db: D1Database,
+  bucket: R2Bucket,
+  origin: string,
+  userId: number,
+): Promise<number> {
+  await ensureAccountPlans(db, userId);
+  const policy = await getPublishPolicy(db, userId);
+
+  const plans = await db
+    .prepare(
+      "SELECT ap.*, a.name AS account_name, a.platform AS account_platform, a.page_url AS account_page_url," +
+        " a.created_at AS account_created_at," +
+        " t.name AS template_name, t.stages AS t_stages, t.daily_slots AS t_slots," +
+        " t.drama_scope AS t_scope, t.drama_ids AS t_drama_ids, t.timezone AS t_timezone" +
+        " FROM account_plans ap" +
+        " JOIN accounts a ON a.id=ap.account_id" +
+        " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
+        " WHERE ap.user_id=? AND ap.status='active' AND a.status='active'" +
+        " AND a.platform IN ('facebook','facebook_profile')",
+    )
+    .bind(userId)
+    .all<
+      AccountPlan & {
+        account_name: string;
+        account_platform: string;
+        account_page_url: string | null;
+        account_created_at: string;
+        template_name: string | null;
+        t_stages: string | null;
+        t_slots: string | null;
+        t_scope: string | null;
+        t_drama_ids: string | null;
+        t_timezone: string | null;
+      }
+    >();
+  if (!plans.results.length) return 0;
+
+  let content:
+    | Array<{ episode: Episode; file: string; epNo: number; total: number }>
+    | null = null;
+  let created = 0;
+
+  for (const plan of plans.results) {
+    const tz = plan.template_id ? plan.t_timezone || "Asia/Shanghai" : "Asia/Shanghai";
+    const target = tzDateStr(tz, 1);
+    if ((plan.last_generated || "") === target) continue;
+    const stages = plan.template_id ? plan.t_stages || plan.stages : plan.stages;
+    const slotsText = plan.template_id ? plan.t_slots || plan.daily_slots : plan.daily_slots;
+    const scope = plan.template_id ? plan.t_scope || "all" : "all";
+    let dramaIds: number[] = [];
+    if (scope === "selected") {
+      try {
+        const parsed = JSON.parse(plan.template_id ? plan.t_drama_ids || "[]" : "[]");
+        if (Array.isArray(parsed)) dramaIds = parsed.map((v) => Number(v)).filter(Number.isFinite);
+      } catch {
+        dramaIds = [];
+      }
+    }
+    const cap = Math.min(
+      stageDaily(stages, planDayNo(plan.start_date, target)),
+      accountDailyLimitOn(policy, plan.account_created_at, target),
+    );
+    const slots = planSlots(slotsText, policy.windows, target);
+    const dayStart = marketSlotToBeijing(target, "00:00", tz);
+    const dayEnd = marketSlotToBeijing(addDateStr(target, 1), "00:00", tz);
+    const existing = await db
+      .prepare(
+        "SELECT COUNT(*) AS c FROM posts p JOIN plans pl ON p.plan_id=pl.id" +
+          " WHERE p.user_id=? AND p.account_id=? AND pl.scheduled_at>=? AND pl.scheduled_at<?",
+      )
+      .bind(userId, plan.account_id, dayStart, dayEnd)
+      .first<{ c: number }>();
+    let need = Math.min(cap, slots.length) - (existing?.c ?? 0);
+
+    if (need > 0) {
+      if (!content) {
+        content = [];
+        const episodes = await db
+          .prepare("SELECT * FROM episodes WHERE user_id=? ORDER BY created_at, id")
+          .bind(userId)
+          .all<Episode>();
+        for (const ep of episodes.results) {
+          const files = await episodeVideoFiles(bucket, ep, userId);
+          files.forEach((file, i) => {
+            content!.push({ episode: ep, file, epNo: Number(/\d+/.exec(file)?.[0] ?? i + 1), total: files.length });
+          });
+        }
+      }
+      const used = new Set(
+        (
+          await db
+            .prepare("SELECT episode_id, video_file FROM posts WHERE user_id=? AND account_id=?")
+            .bind(userId, plan.account_id)
+            .all<{ episode_id: number; video_file: string | null }>()
+        ).results.map((r) => `${r.episode_id}|${r.video_file ?? ""}`),
+      );
+      const lastPosted = await db
+        .prepare("SELECT episode_id FROM posts WHERE user_id=? AND account_id=? ORDER BY id DESC LIMIT 1")
+        .bind(userId, plan.account_id)
+        .first<{ episode_id: number }>();
+      const pool =
+        scope === "selected"
+          ? content.filter((item) => dramaIds.includes(item.episode.id))
+          : content;
+      // 优先续更最近一次发布的剧，再按拉取顺序追其他剧；已发过的集跳过。
+      const ordered = lastPosted
+        ? [...pool].sort(
+            (a, b) =>
+              (a.episode.id === lastPosted.episode_id ? 0 : 1) -
+                (b.episode.id === lastPosted.episode_id ? 0 : 1) || a.epNo - b.epNo,
+          )
+        : pool;
+      const account: Account = {
+        id: plan.account_id,
+        user_id: userId,
+        platform: plan.account_platform,
+        name: plan.account_name,
+        handle: null,
+        page_url: plan.account_page_url,
+        status: "active",
+        note: null,
+        created_at: plan.account_created_at,
+      } as Account;
+      let slotIndex = 0;
+      for (const item of ordered) {
+        if (need <= 0) break;
+        if (used.has(`${item.episode.id}|${item.file}`)) continue;
+        if (slotIndex >= slots.length) break;
+        const slot = slots[slotIndex];
+        slotIndex += 1;
+        const scheduled = marketSlotToBeijing(target, slot, tz);
+        const note = `自动计划 ${target} ${slot}`;
+        const inserted = await db
+          .prepare(
+            "INSERT OR IGNORE INTO plans(user_id,episode_id,account_id,platform,scheduled_at,status,note,created_at)" +
+              " VALUES(?,?,?,?,?,'generated',?,?)",
+          )
+          .bind(userId, item.episode.id, plan.account_id, account.platform, scheduled, note, nowTs())
+          .run();
+        if (!inserted.meta.changes) continue;
+        const planId = Number(inserted.meta.last_row_id);
+        const promo = await ensureLink(db, account, item.episode, "episode", origin);
+        const appLink = await ensureLink(db, account, item.episode, "app", origin);
+        const copy = makeCopy(account.platform, item.episode, account, promo, appLink, item.epNo, item.total);
+        await db
+          .prepare(
+            "INSERT INTO posts(user_id,plan_id,part,platform,account_id,episode_id,caption,first_comment," +
+              "link_url,video_file,status,source,created_at) VALUES(?,?,1,?,?,?,?,?,?,?,'draft','account_plan',?)",
+          )
+          .bind(
+            userId,
+            planId,
+            account.platform,
+            plan.account_id,
+            item.episode.id,
+            copy.caption,
+            copy.first_comment,
+            copy.link,
+            item.file,
+            nowTs(),
+          )
+          .run();
+        created += 1;
+        need -= 1;
+      }
+    }
+
+    await db
+      .prepare("UPDATE account_plans SET last_generated=?, updated_at=? WHERE user_id=? AND id=?")
+      .bind(target, nowTs(), userId, plan.id)
+      .run();
+  }
+
+  return created;
+}
+

@@ -1,0 +1,2072 @@
+/** 王牌智媒海外短剧分发 MVP · Cloudflare Workers + D1 + R2 */
+import { Hono } from "hono";
+import type { Context } from "hono";
+import {
+  Account,
+  AccountPlan,
+  Episode,
+  Link,
+  Plan,
+  PUBLISH_TIMEZONES,
+  accountDailyLimit,
+  assetFolder,
+  computeStats,
+  detectLanguage,
+  ensureAccountPlans,
+  ensureLink,
+  generatePlanPosts,
+  generatePost,
+  getPublishPolicy,
+  inPolicyWindow,
+  generateTodayPosts,
+  markPlanPublished,
+  markPostPublished,
+  nowTs,
+  publishPost,
+  publishPlan,
+  todayStr,
+} from "./data";
+import {
+  ClientCred,
+  User,
+  clearSessionCookie,
+  cookieUser,
+  createSession,
+  ensureBootstrapUser,
+  hashPassword,
+  randomInviteCode,
+  randomToken,
+  setSessionCookie,
+  tokenIdentity,
+  verifyPassword,
+} from "./auth";
+import { generateAiPlans } from "./planner";
+import {
+  Env,
+  e,
+  packageText,
+  page,
+  scanAssets,
+  viewAccounts,
+  viewAccountPlans,
+  viewDashboard,
+  viewDownload,
+  viewEpisodeDetail,
+  viewEpisodes,
+  viewLogin,
+  viewLogs,
+  viewManual,
+  viewPackage,
+  viewQueue,
+  viewRegister,
+  viewSettings,
+  viewUsers,
+} from "./views";
+
+const app = new Hono<{ Bindings: Env; Variables: { user: User; client?: ClientCred } }>();
+
+type Ctx = Context<{ Bindings: Env; Variables: { user: User; client?: ClientCred } }>;
+
+/** 调用方来源 IP（Cloudflare 边缘提供）。 */
+const requestIp = (c: Ctx): string =>
+  (c.req.header("cf-connecting-ip") ?? "").trim() ||
+  (c.req.header("x-forwarded-for") ?? "").split(",")[0].trim();
+
+/** 刷新机器凭证的最近活跃时间与 IP。 */
+async function touchClient(c: Ctx, client: ClientCred): Promise<void> {
+  await c.env.DB.prepare("UPDATE clients SET last_ip=?, last_seen_at=? WHERE id=?")
+    .bind(requestIp(c), new Date().toISOString(), client.id)
+    .run();
+}
+
+const originOf = (c: Ctx) => new URL(c.req.url).origin;
+
+const notFoundPage = (title: string, message: string) =>
+  page(
+    title,
+    "",
+    `<div class="card"><h1>${e(title)}</h1><p class="muted">${e(message)}</p>` +
+      '<a class="btn" href="/">返回看板</a></div>',
+  );
+
+/** 把旧版公共素材 assets/<剧ID>/ 复制到管理员目录 assets/u1/（一次性）。 */
+async function migrateLegacyAssets(env: Env): Promise<void> {
+  const bucket = env.ASSETS;
+  const pairs: Array<[string, string]> = [];
+  let cursor: string | undefined;
+  for (;;) {
+    const listed = await bucket.list({ prefix: "assets/", cursor });
+    for (const obj of listed.objects) {
+      const rest = obj.key.slice("assets/".length);
+      if (/^u\d+\//.test(rest)) continue;
+      pairs.push([obj.key, `assets/u1/${rest}`]);
+    }
+    if (!listed.truncated) break;
+    cursor = listed.cursor;
+  }
+  for (const [src, dest] of pairs) {
+    try {
+      if (await bucket.head(dest)) continue;
+      const obj = await bucket.get(src);
+      if (!obj) continue;
+      await bucket.put(dest, obj.body, { httpMetadata: obj.httpMetadata });
+    } catch (err) {
+      console.error("migrate asset failed", src, err);
+    }
+  }
+}
+
+/** 为用户生成唯一的 6 位邀请码（唯一索引冲突时重试）。 */
+async function assignInviteCode(db: D1Database, userId: number): Promise<string> {
+  for (let i = 0; i < 12; i++) {
+    const code = randomInviteCode();
+    const exists = await db.prepare("SELECT 1 AS x FROM users WHERE invite_code=?")
+      .bind(code)
+      .first();
+    if (exists) continue;
+    try {
+      await db.prepare("UPDATE users SET invite_code=? WHERE id=?").bind(code, userId).run();
+      return code;
+    } catch (err) {
+      console.error("invite code collision", err);
+    }
+  }
+  throw new Error("邀请码生成失败");
+}
+
+// 初始化管理员；除登录、短链、素材、健康检查外，页面都要求登录
+app.use("*", async (c, next) => {
+  const { created } = await ensureBootstrapUser(c.env);
+  if (created) await migrateLegacyAssets(c.env);
+  const path = new URL(c.req.url).pathname;
+  if (
+    path === "/login" ||
+    path === "/register" ||
+    path === "/healthz" ||
+    path === "/download" ||
+    path.startsWith("/client/") ||
+    path.startsWith("/l/") ||
+    path.startsWith("/assets/") ||
+    path.startsWith("/download/") ||
+    path.startsWith("/api/")
+  ) {
+    return next();
+  }
+  const user = await cookieUser(c);
+  if (!user) return c.redirect("/login", 303);
+  c.set("user", user);
+  await next();
+});
+
+/**
+ * API 鉴权：用户主 Token（注册机器、素材上传）或机器 Token（发布/上报）。
+ * 机器 Token 命中时把 client 写入上下文，后续不再信任请求里的 machine。
+ */
+app.use("/api/*", async (c, next) => {
+  const token = (c.req.header("x-api-token") ?? c.req.header("x-upload-token") ?? "").trim();
+  if (!token) return c.json({ error: "缺少 API Token（Header: X-Api-Token）" }, 401);
+  const identity = await tokenIdentity(c.env, token);
+  if (!identity) return c.json({ error: "API Token 无效" }, 401);
+  c.set("user", identity.user);
+  if (identity.client) c.set("client", identity.client);
+  await next();
+});
+
+async function formReader(c: Ctx): Promise<(key: string) => string> {
+  const body = await c.req.parseBody();
+  return (key) => {
+    const v = body[key];
+    return typeof v === "string" ? v : "";
+  };
+}
+
+const MIME: Record<string, string> = {
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".m4v": "video/mp4",
+  ".m3u8": "application/vnd.apple.mpegurl",
+};
+
+function mimeOf(key: string): string {
+  const dot = key.lastIndexOf(".");
+  return MIME[key.slice(dot).toLowerCase()] ?? "application/octet-stream";
+}
+
+const isImage = (name: string) => /\.(jpe?g|png|webp)$/i.test(name);
+const isVideo = (name: string) => /\.(mp4|mov|webm|m4v)$/i.test(name);
+
+/** 个人主页 URL 归一化，用于客户端登录后幂等登记。 */
+function normalizeProfileUrl(raw: string): string {
+  const text = (raw || "").trim();
+  if (!text) return "";
+  try {
+    const u = new URL(text);
+    u.hash = "";
+    if (u.pathname === "/profile.php") {
+      const id = u.searchParams.get("id");
+      u.search = id ? `?id=${id}` : "";
+    } else {
+      u.search = "";
+    }
+    return u.toString().replace(/\/+$/, "");
+  } catch {
+    return text.replace(/\/+$/, "");
+  }
+}
+
+app.get("/healthz", (c) => c.json({ ok: true }));
+
+interface EpisodeMetaInput {
+  drama: string;
+  title: string;
+  upstream: string;
+  language: string;
+  publisher: string;
+  promo: string;
+  app: string;
+  copy: string;
+  series: string;
+  share: number;
+}
+
+/** 按客户端元数据登记或补全剧集；新建时自动生成该用户各主页的推广 / APP 短链。 */
+async function applyEpisodeMeta(
+  env: Env,
+  origin: string,
+  userId: number,
+  input: EpisodeMetaInput,
+) {
+  const db = env.DB;
+  const drama = input.drama;
+  const isPlaceholder = (v: string | null) => !v || v === drama;
+  let ep = await db
+    .prepare("SELECT * FROM episodes WHERE user_id=? AND external_id=?")
+    .bind(userId, drama)
+    .first<Episode>();
+  let created = false;
+  let changed = false;
+
+  if (!ep && input.title) {
+    const language = input.language || detectLanguage(input.title, input.copy);
+    const res = await db
+      .prepare(
+        "INSERT INTO episodes(user_id,external_id,title,publisher_id,upstream,language,share_rate,cover_file,video_file," +
+          "promo_url,app_url,promo_copy,series_name,note,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      )
+      .bind(userId, drama, input.title, input.publisher, input.upstream, language, input.share || 57.6, "", "",
+        input.promo, input.app, input.copy, input.series, "", nowTs())
+      .run();
+    ep = await db
+      .prepare("SELECT * FROM episodes WHERE user_id=? AND id=?")
+      .bind(userId, Number(res.meta.last_row_id))
+      .first<Episode>();
+    created = true;
+    if (ep) {
+      const accounts = await db
+        .prepare("SELECT * FROM accounts WHERE user_id=? AND status='active'")
+        .bind(userId)
+        .all<Account>();
+      for (const account of accounts.results) {
+        await ensureLink(db, account, ep, "episode", origin);
+        await ensureLink(db, account, ep, "app", origin);
+      }
+    }
+  } else if (ep) {
+    const updates: Record<string, string | number> = {};
+    if (input.title && isPlaceholder(ep.title)) updates.title = input.title;
+    if (input.upstream && !ep.upstream) updates.upstream = input.upstream;
+    if (!ep.language) {
+      const language =
+        input.language || detectLanguage(input.title || ep.title, input.copy || ep.promo_copy || "");
+      if (language) updates.language = language;
+    }
+    if (input.publisher && !ep.publisher_id) updates.publisher_id = input.publisher;
+    if (input.series && !ep.series_name) updates.series_name = input.series;
+    if (input.promo) {
+      if (isPlaceholder(ep.promo_url)) updates.promo_url = input.promo;
+    } else if (ep.promo_url === drama) {
+      updates.promo_url = "";
+    }
+    if (input.app && !ep.app_url) updates.app_url = input.app;
+    if (input.copy && !ep.promo_copy) updates.promo_copy = input.copy;
+    if (input.share && ep.share_rate !== input.share && (!ep.share_rate || ep.share_rate === 57.6)) {
+      updates.share_rate = input.share;
+    }
+
+    const cols = Object.keys(updates);
+    if (cols.length) {
+      await db
+        .prepare(`UPDATE episodes SET ${cols.map((col) => `${col}=?`).join(",")} WHERE user_id=? AND id=?`)
+        .bind(...cols.map((col) => updates[col]), userId, ep.id)
+        .run();
+      changed = true;
+      ep = { ...ep, ...updates } as Episode;
+      if (updates.promo_url) {
+        await db
+          .prepare("UPDATE links SET target_url=? WHERE user_id=? AND episode_id=? AND kind='episode'")
+          .bind(String(updates.promo_url), userId, ep.id)
+          .run();
+      }
+      if (updates.app_url) {
+        await db
+          .prepare("UPDATE links SET target_url=? WHERE user_id=? AND episode_id=? AND kind='app'")
+          .bind(String(updates.app_url), userId, ep.id)
+          .run();
+      }
+    }
+
+    if (ep.promo_url || ep.app_url) {
+      // 补齐历史上缺失的短链（ensureLink 已存在则直接复用）
+      const accounts = await db
+        .prepare("SELECT * FROM accounts WHERE user_id=? AND status='active'")
+        .bind(userId)
+        .all<Account>();
+      for (const account of accounts.results) {
+        await ensureLink(db, account, ep, "episode", origin);
+        await ensureLink(db, account, ep, "app", origin);
+      }
+    }
+  }
+
+  return { episode: ep, created, changed };
+}
+
+app.get("/api/stats", async (c) => c.json(await computeStats(c.env.DB, c.get("user").id)));
+
+/**
+ * 桌面客户端上传单个素材：原始字节 + 查询参数。
+ * POST /api/assets/upload?drama=462421&name=cover.jpg&primary=1&title=..&upstream=..&share=57.6&promo=..
+ * Header: X-Api-Token（兼容 X-Upload-Token）
+ * 带 title 时自动登记/补全剧集；primary=1 时自动写入封面/视频。
+ */
+app.post("/api/assets/upload", async (c) => {
+  const user = c.get("user");
+  const drama = (c.req.query("drama") ?? "").trim();
+  const name = (c.req.query("name") ?? "").trim();
+  const primary = c.req.query("primary") === "1";
+  if (!drama || !name) return c.json({ error: "缺少 drama 或 name 参数" }, 400);
+  if (/[\\/]/.test(name) || name.includes("..") || /[\\/]/.test(drama) || drama.includes("..")) {
+    return c.json({ error: "文件名或剧 ID 非法" }, 400);
+  }
+
+  const body = await c.req.arrayBuffer();
+  if (!body.byteLength) return c.json({ error: "文件为空" }, 400);
+
+  const key = `assets/u${user.id}/${drama}/${name}`;
+  await c.env.ASSETS.put(key, body, {
+    httpMetadata: { contentType: c.req.header("content-type") || mimeOf(name) },
+  });
+
+  // 客户端拉取时带上的元数据，用于登记/补全剧集
+  const title = (c.req.query("title") ?? "").trim();
+  const upstream = (c.req.query("upstream") ?? "").trim();
+  const language = (c.req.query("language") ?? "").trim();
+  const publisher = (c.req.query("publisher") ?? "").trim();
+  const promo = (c.req.query("promo") ?? "").trim();
+  const appUrl = (c.req.query("app") ?? "").trim();
+  const copy = (c.req.query("copy") ?? "").trim();
+  const series = (c.req.query("series") ?? "").trim();
+  const shareRaw = Number.parseFloat(c.req.query("share") ?? "");
+  const { episode: ep, created, changed } = await applyEpisodeMeta(c.env, originOf(c), user.id, {
+    drama,
+    title,
+    upstream,
+    language,
+    publisher,
+    promo,
+    app: appUrl,
+    copy,
+    series,
+    share: Number.isFinite(shareRaw) && shareRaw > 0 ? shareRaw : 0,
+  });
+
+  let updated = changed;
+  if (primary && ep) {
+    const db = c.env.DB;
+    if (isImage(name)) {
+      await db
+        .prepare("UPDATE episodes SET cover_file=? WHERE user_id=? AND id=?")
+        .bind(name, user.id, ep.id)
+        .run();
+      updated = true;
+    } else if (isVideo(name)) {
+      await db
+        .prepare("UPDATE episodes SET video_file=? WHERE user_id=? AND id=?")
+        .bind(name, user.id, ep.id)
+        .run();
+      updated = true;
+    }
+  }
+
+  return c.json({
+    ok: true,
+    key,
+    bytes: body.byteLength,
+    episode_id: ep?.id ?? null,
+    created,
+    episode_updated: updated,
+  });
+});
+
+/** 客户端的“仅同步剧信息”：不传文件，只登记/补全剧名、上游、分成、推广链接。 */
+app.post("/api/episodes/sync", async (c) => {
+  const user = c.get("user");
+
+  let body: Record<string, unknown>;
+  try {
+    body = await c.req.json<Record<string, unknown>>();
+  } catch {
+    return c.json({ error: "请求体不是合法 JSON" }, 400);
+  }
+  const drama = String(body.drama ?? "").trim();
+  if (!drama) return c.json({ error: "缺少 drama" }, 400);
+  if (/[\\/]/.test(drama) || drama.includes("..")) return c.json({ error: "剧 ID 非法" }, 400);
+
+  const share = Number.parseFloat(String(body.share ?? ""));
+  const { episode, created, changed } = await applyEpisodeMeta(c.env, originOf(c), user.id, {
+    drama,
+    title: String(body.title ?? "").trim(),
+    upstream: String(body.upstream ?? "").trim(),
+    language: String(body.language ?? "").trim(),
+    publisher: String(body.publisher ?? "").trim(),
+    promo: String(body.promo ?? "").trim(),
+    app: String(body.app ?? "").trim(),
+    copy: String(body.copy ?? "").trim(),
+    series: String(body.series ?? "").trim(),
+    share: Number.isFinite(share) && share > 0 ? share : 0,
+  });
+
+  return c.json({
+    ok: true,
+    episode_id: episode?.id ?? null,
+    created,
+    metadata_updated: changed,
+  });
+});
+
+/** 客户端浏览器自动化：拉取待发布的帖子（含视频公网地址）。 */
+app.get("/api/posts/pending", async (c) => {
+  const user = c.get("user");
+  const origin = originOf(c);
+  const rows = await c.env.DB.prepare(
+    "SELECT p.id, p.platform, p.part, p.caption, p.first_comment, p.link_url, p.video_file, p.status," +
+      " e.external_id AS ep_folder, e.title AS ep_title, a.name AS account_name, a.page_url AS account_page_url" +
+      " FROM posts p JOIN plans pl ON p.plan_id=pl.id JOIN episodes e ON p.episode_id=e.id" +
+      " JOIN accounts a ON p.account_id=a.id" +
+      " WHERE p.user_id=? AND p.status IN ('draft','failed') ORDER BY pl.scheduled_at, p.part",
+  )
+    .bind(user.id)
+    .all<{
+      id: number;
+      platform: string;
+      part: number;
+      caption: string;
+      first_comment: string | null;
+      link_url: string;
+      video_file: string | null;
+      status: string;
+      ep_folder: string | null;
+      ep_title: string;
+      account_name: string;
+      account_page_url: string | null;
+    }>();
+
+  const posts = rows.results.map((r) => ({
+    ...r,
+    video_url:
+      r.video_file && r.ep_folder
+        ? `${origin}/assets/u${user.id}/${encodeURIComponent(r.ep_folder)}/${encodeURIComponent(r.video_file)}`
+        : "",
+  }));
+  return c.json({ ok: true, count: posts.length, posts });
+});
+
+/** 客户端自动化发布成功后回写。 */
+app.post("/api/posts/:id/mark-published", async (c) => {
+  const id = Number(c.req.param("id"));
+  const ok = Number.isFinite(id)
+    ? await markPostPublished(c.env.DB, id, c.get("user").id, "playwright")
+    : false;
+  return c.json({ ok });
+});
+
+/**
+ * 客户端 FB 登录后自动登记个人主页账号（按 page_url / 名称幂等）。
+ * POST /api/accounts/upsert  {"name":"..","page_url":"..","handle":"@.."}
+ */
+app.post("/api/accounts/upsert", async (c) => {
+  const user = c.get("user");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    platform?: string;
+    name?: string;
+    handle?: string;
+    page_url?: string;
+    external_id?: string;
+  };
+  // 服务端管理 Facebook 主页（Graph API）与个人主页（客户端浏览器发布）
+  const rawPlatform = (body.platform ?? "").trim();
+  if (
+    rawPlatform !== "facebook" &&
+    rawPlatform !== "facebook_page" &&
+    rawPlatform !== "facebook_profile"
+  ) {
+    return c.json({ ok: true, skipped: true, error: "只支持 Facebook 主页或个人主页" });
+  }
+  const platform = rawPlatform === "facebook_profile" ? "facebook_profile" : "facebook";
+  const name = (body.name ?? "").trim();
+  const handle = (body.handle ?? "").trim();
+  const externalId = (body.external_id ?? "").trim();
+  const pageUrl = normalizeProfileUrl(body.page_url ?? "");
+  if (!name && !pageUrl) return c.json({ error: "缺少主页名称或 URL" }, 400);
+
+  const db = c.env.DB;
+  const rows = await db
+    .prepare("SELECT * FROM accounts WHERE user_id=? AND platform=? ORDER BY id")
+    .bind(user.id, platform)
+    .all<Account>();
+  const existing = rows.results.find((a) => {
+    const aUrl = normalizeProfileUrl(a.page_url ?? "");
+    if (pageUrl && aUrl) return aUrl.toLowerCase() === pageUrl.toLowerCase();
+    return Boolean(name) && (a.name ?? "").toLowerCase() === name.toLowerCase();
+  });
+
+  let account: Account | null | undefined = existing;
+  if (existing) {
+    await db
+      .prepare(
+        "UPDATE accounts SET name=?, handle=?, page_url=?, external_id=?, status='active'" +
+          " WHERE user_id=? AND id=?",
+      )
+      .bind(
+        name || existing.name,
+        handle || existing.handle || "",
+        pageUrl || existing.page_url || "",
+        externalId || existing.external_id || "",
+        user.id,
+        existing.id,
+      )
+      .run();
+  } else {
+    const res = await db
+      .prepare(
+        "INSERT INTO accounts(user_id,platform,name,handle,page_url,external_id,access_token,status,note,created_at)" +
+          " VALUES(?,?,?,?,?,?,?,?,?,?)",
+      )
+      .bind(
+        user.id,
+        platform,
+        name || (platform === "facebook_profile" ? "我的 FB 个人主页" : "我的 Facebook 主页"),
+        handle,
+        pageUrl,
+        externalId,
+        "",
+        "active",
+        platform === "facebook_profile" ? "客户端同步的 FB 个人主页" : "客户端同步的 Facebook 主页",
+        nowTs(),
+      )
+      .run();
+    account = await db
+      .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
+      .bind(user.id, Number(res.meta.last_row_id))
+      .first<Account>();
+  }
+
+  // 补齐该主页在各剧上的短链
+  if (account) {
+    const episodes = await db
+      .prepare("SELECT * FROM episodes WHERE user_id=? ORDER BY id")
+      .bind(user.id)
+      .all<Episode>();
+    for (const ep of episodes.results) {
+      await ensureLink(db, account, ep, "episode", originOf(c));
+      await ensureLink(db, account, ep, "app", originOf(c));
+    }
+    await ensureAccountPlans(db, user.id);
+  }
+  return c.json({ ok: true, created: !existing, account });
+});
+
+// ---------------------------------------------------------------- 云端下发任务（Phase 1）
+/** 与 nowTs 同格式（上海时区秒级字符串）偏移若干分钟，用于任务租约。 */
+function tsPlusMinutes(minutes: number): string {
+  return new Date(Date.now() + 8 * 3600_000 + minutes * 60_000).toISOString().slice(0, 19);
+}
+
+/** 客户端把本机负责的 page_url 绑定到当前机器凭证，后续只下发这些主页的任务。 */
+app.post("/api/agent/bind", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请升级客户端，改用机器凭证绑定主页" }, 401);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    page_urls?: unknown;
+  };
+  const machine = client.machine;
+  await touchClient(c, client);
+  const urls = (Array.isArray(body.page_urls) ? body.page_urls : [])
+    .map((v) => normalizeProfileUrl(String(v ?? "")))
+    .filter(Boolean);
+  if (!urls.length) return c.json({ ok: true, machine, bound: 0 });
+
+  const db = c.env.DB;
+  const wanted = new Set(urls.map((u) => u.toLowerCase()));
+  const rows = await db
+    .prepare("SELECT id, page_url FROM accounts WHERE user_id=? AND platform IN ('facebook','facebook_profile')")
+    .bind(user.id)
+    .all<{ id: number; page_url: string | null }>();
+  const bound: number[] = [];
+  for (const row of rows.results) {
+    const url = normalizeProfileUrl(row.page_url ?? "").toLowerCase();
+    if (!url || !wanted.has(url)) continue;
+    await db
+      .prepare("UPDATE accounts SET machine=? WHERE user_id=? AND id=?")
+      .bind(machine, user.id, row.id)
+      .run();
+    bound.push(row.id);
+  }
+  return c.json({ ok: true, machine, bound: bound.length, account_ids: bound });
+});
+
+/**
+ * 客户端领取发布任务。
+ * 只返回本机账号名下待发布 / 失败可重试 / 租约过期的帖子，领取后置为 processing 并加 30 分钟租约。
+ * ?machine=X&limit=1&daily=2（daily=0 表示不限每账号每日条数）
+ */
+app.get("/api/agent/jobs", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请升级客户端，改用机器凭证领取任务" }, 401);
+  const machine = client.machine;
+  await touchClient(c, client);
+  // 每天首次轮询时生成次日账号计划任务（幂等，不阻塞领取）
+  await generatePlanPosts(c.env.DB, c.env.ASSETS, originOf(c), user.id);
+  const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 1) || 1, 5));
+  const requestedDaily = Math.max(0, Math.min(Number(c.req.query("daily") ?? 0) || 0, 50));
+  const policy = await getPublishPolicy(c.env.DB, user.id);
+  if (!inPolicyWindow(policy.windows)) {
+    return c.json({ ok: true, count: 0, jobs: [], reason: "outside_window" });
+  }
+  const daily = requestedDaily ? Math.min(requestedDaily, policy.daily_limit) : policy.daily_limit;
+  const now = tsPlusMinutes(0);
+  const lease = tsPlusMinutes(30);
+  const db = c.env.DB;
+
+  const rows = await db
+    .prepare(
+      "SELECT p.id, p.plan_id, p.platform, p.part, p.caption, p.first_comment, p.link_url, p.video_file," +
+        " p.status, pl.scheduled_at, e.external_id AS ep_folder, e.title AS ep_title," +
+        " a.id AS account_id, a.name AS account_name, a.page_url AS account_page_url," +
+        " a.created_at AS account_created_at, a.fail_streak, a.paused_until," +
+        " (SELECT COUNT(*) FROM posts q WHERE q.user_id=p.user_id AND q.account_id=p.account_id" +
+        "   AND q.status='published' AND substr(q.published_at,1,10)=?) AS account_published_today" +
+        " FROM posts p JOIN plans pl ON p.plan_id=pl.id JOIN episodes e ON p.episode_id=e.id" +
+        " JOIN accounts a ON p.account_id=a.id" +
+        " WHERE p.user_id=? AND a.machine=? AND a.status='active'" +
+        " AND a.platform IN ('facebook','facebook_profile')" +
+        " AND (p.status='draft' OR (p.status IN ('failed','processing') AND p.lease_until<?))" +
+        " AND pl.scheduled_at<=?" +
+        " AND (a.paused_until='' OR a.paused_until<=?)" +
+        " ORDER BY pl.scheduled_at, p.part LIMIT 20",
+    )
+    .bind(todayStr(), user.id, machine, now, now, now)
+    .all<{
+      id: number;
+      plan_id: number;
+      platform: string;
+      part: number;
+      caption: string;
+      first_comment: string | null;
+      link_url: string;
+      video_file: string | null;
+      status: string;
+      scheduled_at: string;
+      ep_folder: string | null;
+      ep_title: string;
+      account_id: number;
+      account_name: string;
+      account_page_url: string | null;
+      account_created_at: string;
+      fail_streak: number;
+      paused_until: string;
+      account_published_today: number;
+    }>();
+
+  const origin = originOf(c);
+  const jobs = [];
+  for (const row of rows.results) {
+    if (jobs.length >= limit) break;
+    const cap = Math.min(daily, accountDailyLimit(policy, row.account_created_at));
+    if ((row.account_published_today || 0) >= cap) continue;
+    const claimed = await db
+      .prepare(
+        "UPDATE posts SET status='processing', lease_until=? WHERE user_id=? AND id=?" +
+          " AND (status='draft' OR (status IN ('failed','processing') AND lease_until<?))",
+      )
+      .bind(lease, user.id, row.id, now)
+      .run();
+    if (!claimed.meta.changes) continue;
+    jobs.push({
+      ...row,
+      video_url:
+        row.video_file && row.ep_folder
+          ? `${origin}/assets/u${user.id}/${encodeURIComponent(row.ep_folder)}/${encodeURIComponent(row.video_file)}`
+          : "",
+      lease_until: lease,
+      daily_limit: cap,
+    });
+  }
+  return c.json({ ok: true, count: jobs.length, jobs });
+});
+
+/** 客户端回传任务结果：成功标记已发布并保存帖子链接；失败记录原因并延后重试。 */
+app.post("/api/agent/jobs/:id/result", async (c) => {
+  const user = c.get("user");
+  const id = Number(c.req.param("id"));
+  if (!Number.isFinite(id)) return c.json({ error: "任务 ID 无效" }, 400);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    ok?: boolean;
+    post_url?: string;
+    error?: string;
+  };
+  const db = c.env.DB;
+
+  const post = await db
+    .prepare("SELECT account_id FROM posts WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<{ account_id: number }>();
+
+  if (body.ok) {
+    const published = await markPostPublished(db, id, user.id, "playwright-agent");
+    const url = clipText(body.post_url, 500);
+    await db
+      .prepare("UPDATE posts SET post_url=?, lease_until='' WHERE user_id=? AND id=?")
+      .bind(url, user.id, id)
+      .run();
+    if (post) {
+      await db
+        .prepare("UPDATE accounts SET fail_streak=0, paused_until='' WHERE user_id=? AND id=?")
+        .bind(user.id, post.account_id)
+        .run();
+    }
+    return c.json({ ok: true, published });
+  }
+
+  const message = clipText(body.error, 500) || "客户端发布失败";
+  await db
+    .prepare("UPDATE posts SET status='failed', error=?, lease_until=? WHERE user_id=? AND id=?")
+    .bind(message, tsPlusMinutes(15), user.id, id)
+    .run();
+  if (post) {
+    const policy = await getPublishPolicy(db, user.id);
+    await db
+      .prepare("UPDATE accounts SET fail_streak=fail_streak+1 WHERE user_id=? AND id=?")
+      .bind(user.id, post.account_id)
+      .run();
+    const row = await db
+      .prepare("SELECT fail_streak FROM accounts WHERE user_id=? AND id=?")
+      .bind(user.id, post.account_id)
+      .first<{ fail_streak: number }>();
+    if (row && row.fail_streak >= policy.fail_pause_count) {
+      await db
+        .prepare("UPDATE accounts SET paused_until=? WHERE user_id=? AND id=?")
+        .bind(tsPlusMinutes(policy.fail_cooldown_min), user.id, post.account_id)
+        .run();
+    }
+  }
+  return c.json({ ok: true });
+});
+
+/**
+ * 机器凭证注册：用用户主 Token 调用，每台机器换一个独立 Token。
+ * 同名机器但 instance_id 不同视为冲突（409），防止两台客户端共用机器名串任务。
+ */
+app.post("/api/client/register", async (c) => {
+  const user = c.get("user");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    machine?: string;
+    instance_id?: string;
+    role?: string;
+  };
+  const machine = clipText(body.machine, 64);
+  const instanceId = clipText(body.instance_id, 64);
+  if (!machine) return c.json({ error: "缺少 machine" }, 400);
+  if (!instanceId) return c.json({ error: "缺少 instance_id" }, 400);
+  const db = c.env.DB;
+  const ip = requestIp(c);
+  const seenAt = new Date().toISOString();
+  const existing = await db
+    .prepare("SELECT id,machine,instance_id,token FROM clients WHERE user_id=? AND machine=?")
+    .bind(user.id, machine)
+    .first<{ id: number; machine: string; instance_id: string; token: string }>();
+  if (existing) {
+    if (existing.instance_id && existing.instance_id !== instanceId) {
+      return c.json(
+        {
+          error: "machine_taken",
+          message:
+            `机器名「${machine}」已被另一台机器使用，请换一个机器名（如 ${machine}-02）；` +
+            "如确认是本机重装，请到服务端「设置 → 客户端机器凭证」移除旧记录。",
+        },
+        409,
+      );
+    }
+    if (!existing.instance_id) {
+      await db.prepare("UPDATE clients SET instance_id=? WHERE id=?")
+        .bind(instanceId, existing.id)
+        .run();
+    }
+    await db.prepare("UPDATE clients SET last_ip=?, last_seen_at=? WHERE id=?")
+      .bind(ip, seenAt, existing.id)
+      .run();
+    return c.json({ ok: true, machine, token: existing.token, client_id: existing.id, reused: true });
+  }
+  const token = randomToken(24);
+  const res = await db
+    .prepare(
+      "INSERT INTO clients(user_id,machine,instance_id,token,last_ip,last_seen_at,created_at)" +
+        " VALUES(?,?,?,?,?,?,?)",
+    )
+    .bind(user.id, machine, instanceId, token, ip, seenAt, seenAt)
+    .run();
+  return c.json({
+    ok: true,
+    machine,
+    token,
+    client_id: Number(res.meta.last_row_id),
+    role: clipText(body.role, 16) || "publish",
+    reused: false,
+  });
+});
+
+/** 发布程序拉取统一下发的发布策略与账号状态（必须带机器 Token）。 */
+app.get("/api/client/policy", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请升级客户端，改用机器凭证访问" }, 401);
+  const machine = client.machine;
+  await touchClient(c, client);
+  const policy = await getPublishPolicy(c.env.DB, user.id);
+  const rows = await c.env.DB.prepare(
+      "SELECT id,name,page_url,fail_streak,paused_until,created_at FROM accounts" +
+        " WHERE user_id=? AND machine=? AND platform='facebook' ORDER BY id",
+    )
+      .bind(user.id, machine)
+      .all<{
+        id: number;
+        name: string;
+        page_url: string | null;
+        fail_streak: number;
+        paused_until: string;
+        created_at: string;
+      }>();
+  return c.json({
+    ok: true,
+    machine,
+    now: nowTs(),
+    policy,
+    accounts: rows.results.map((a) => ({
+      ...a,
+      effective_daily: accountDailyLimit(policy, a.created_at),
+    })),
+  });
+});
+
+/** 客户端运行日志批量上传（清屏前必须先成功；必须带机器 Token）。 */
+app.post("/api/client/logs", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请升级客户端，改用机器凭证上报日志" }, 401);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    role?: string;
+    version?: string;
+    lines?: Array<{ ts?: string; level?: string; msg?: string }>;
+  };
+  const machine = client.machine;
+  await touchClient(c, client);
+  const role = clipText(body.role, 16) || "publish";
+  const version = clipText(body.version, 32);
+  const lines = (Array.isArray(body.lines) ? body.lines : []).slice(0, 500);
+  const rows: Array<[string, string, string, string, string]> = [];
+  for (const item of lines) {
+    const msg = clipText(item?.msg, 4000);
+    if (!msg) continue;
+    rows.push([
+      clipText(item?.ts, 32) || nowTs(),
+      clipText(item?.level, 16) || "info",
+      msg,
+      role,
+      version,
+    ]);
+  }
+  if (!rows.length) return c.json({ ok: true, accepted: 0 });
+  const db = c.env.DB;
+  await cleanupOldLogs(db);
+  const createdAt = nowTs();
+  // D1 单条语句最多 100 个参数，每行 8 个参数，按 10 行一批写入
+  for (let i = 0; i < rows.length; i += 10) {
+    const chunk = rows.slice(i, i + 10);
+    const placeholders = chunk.map(() => "(?,?,?,?,?,?,?,?)").join(",");
+    await db
+      .prepare(
+        "INSERT INTO client_logs(user_id,machine,role,version,ts,level,msg,created_at)" +
+          ` VALUES ${placeholders}`,
+      )
+      .bind(
+        ...chunk.flatMap((r) => [user.id, machine, r[3], r[4], r[0], r[1], r[2], createdAt]),
+      )
+      .run();
+  }
+  return c.json({ ok: true, accepted: rows.length });
+});
+
+// 临时诊断：确认 Workers AI 绑定与返回结构（验证后删除）
+app.get("/api/ai/ping", async (c) => {
+  if (!c.env.AI) return c.json({ ok: false, error: "未绑定 AI" });
+  try {
+    const res = await c.env.AI.run("@cf/meta/llama-3.3-70b-instruct-fp8-fast", {
+      messages: [
+        { role: "user", content: 'Return only JSON: {"ok":true,"n":1}' },
+      ],
+      max_tokens: 64,
+    });
+    return c.json({ ok: true, res });
+  } catch (err) {
+    return c.json({ ok: false, error: String(err) });
+  }
+});
+
+/** 用大模型生成发布规划（API 版，便于脚本或后续自动排期调用）。 */
+app.post("/api/plans/ai-generate", async (c) => {
+  const user = c.get("user");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    date?: string;
+    per_account?: number;
+    windows?: string;
+  };
+  const rawDate = String(body.date ?? "").trim();
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : todayStr();
+  const policy = await getPublishPolicy(c.env.DB, user.id);
+  const perAccount = Math.max(
+    1,
+    Math.min(Number(body.per_account) || policy.daily_limit || 1, 3),
+  );
+  const windows = String(body.windows ?? "").trim() || policy.windows;
+  const res = await generateAiPlans(c.env, user.id, originOf(c), { date, perAccount, windows });
+  return c.json({ ok: true, ...res });
+});
+
+app.get("/package/download", async (c) => {
+  const data = await packageText(c.env.DB, c.get("user").id);
+  return new Response(data, {
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Content-Disposition": `attachment; filename="package_${todayStr()}.txt"`,
+    },
+  });
+});
+
+// 客户端安装包下载（R2: downloads/wangpai-client.zip）
+app.get("/download/wangpai-client.zip", async (c) => {
+  const obj = await c.env.ASSETS.get("downloads/wangpai-client.zip");
+  if (!obj) return c.text("客户端安装包尚未上传", 404);
+  return new Response(obj.body, {
+    headers: {
+      "Content-Type": "application/zip",
+      "Content-Disposition": 'attachment; filename="wangpai-client.zip"',
+      "Cache-Control": "public, max-age=300",
+    },
+  });
+});
+
+// 客户端自动更新：版本清单与单文件程序
+app.get("/download/version.json", async (c) => {
+  const obj = await c.env.ASSETS.get("downloads/version.json");
+  if (!obj) return c.json({ version: "", notes: "" }, 404);
+  return new Response(obj.body, {
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    },
+  });
+});
+
+app.get("/download/wangpai_client.py", async (c) => {
+  const obj = await c.env.ASSETS.get("downloads/wangpai_client.py");
+  if (!obj) return c.text("客户端文件尚未上传", 404);
+  return new Response(obj.body, {
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-store",
+    },
+  });
+});
+
+// 独立 exe（自动更新下载用）；旧客户端地址指向发布版
+const exeResponse = async (
+  c: Ctx,
+  key: string,
+  filename: string,
+): Promise<Response> => {
+  const obj = await c.env.ASSETS.get(key);
+  if (!obj) return c.text("客户端 exe 尚未上传", 404);
+  return new Response(obj.body, {
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "Content-Disposition": `attachment; filename="${filename}"`,
+      "Content-Length": String(obj.size),
+      "Cache-Control": "no-store",
+    },
+  });
+};
+
+app.get("/download/wangpai-client.exe", (c) =>
+  exeResponse(c, "downloads/wangpai-publish.exe", "wangpai-client.exe"),
+);
+app.get("/download/wangpai-publish.exe", (c) =>
+  exeResponse(c, "downloads/wangpai-publish.exe", "wangpai-publish.exe"),
+);
+app.get("/download/wangpai-pull.exe", (c) =>
+  exeResponse(c, "downloads/wangpai-pull.exe", "wangpai-pull.exe"),
+);
+app.get("/download", (c) => c.html(viewDownload()));
+
+// 素材：R2 直出，支持 Range 便于拖动视频进度
+app.get("/assets/*", async (c) => {
+  let rel: string;
+  try {
+    rel = decodeURIComponent(c.req.path.slice("/assets/".length));
+  } catch {
+    return c.html(notFoundPage("路径无效", "素材路径无法解析"), 400);
+  }
+  const key = `assets/${rel}`;
+  const meta = await c.env.ASSETS.head(key);
+  if (!meta) return c.html(notFoundPage("素材不存在", `R2 中没有 ${key}`), 404);
+
+  const size = meta.size;
+  let start = 0;
+  let end = size - 1;
+  let partial = false;
+  const m = /^bytes=(\d*)-(\d*)$/.exec((c.req.header("range") ?? "").trim());
+  if (m && (m[1] || m[2])) {
+    if (m[1]) {
+      start = Number(m[1]);
+      if (m[2]) end = Math.min(Number(m[2]), size - 1);
+    } else {
+      start = Math.max(size - Number(m[2]), 0);
+    }
+    if (start > end || start >= size) {
+      return new Response(null, {
+        status: 416,
+        headers: { "Content-Range": `bytes */${size}` },
+      });
+    }
+    partial = true;
+  }
+
+  const obj = await c.env.ASSETS.get(
+    key,
+    partial ? { range: { offset: start, length: end - start + 1 } } : undefined,
+  );
+  if (!obj) return c.html(notFoundPage("素材不存在", `R2 中没有 ${key}`), 404);
+
+  const headers = new Headers();
+  headers.set("Content-Type", meta.httpMetadata?.contentType || mimeOf(key));
+  headers.set("Content-Length", String(end - start + 1));
+  headers.set("Accept-Ranges", "bytes");
+  headers.set("Cache-Control", "public, max-age=3600");
+  if (partial) headers.set("Content-Range", `bytes ${start}-${end}/${size}`);
+  return new Response(obj.body, { status: partial ? 206 : 200, headers });
+});
+
+// 短链：真实入库点击后 302 跳转
+app.get("/l/:code", async (c) => {
+  const link = await c.env.DB.prepare("SELECT * FROM links WHERE code=?")
+    .bind(c.req.param("code"))
+    .first<Link>();
+  if (!link) return c.html(notFoundPage("短链不存在", "该短链没有登记"), 404);
+
+  const cf = (c.req.raw as unknown as {
+    cf?: { country?: string; city?: string; colo?: string };
+  }).cf;
+  await c.env.DB.prepare(
+    "INSERT INTO clicks(user_id,link_id,ts,ip,ua,referer,country,city,colo) VALUES(?,?,?,?,?,?,?,?,?)",
+  )
+    .bind(
+      link.user_id,
+      link.id,
+      nowTs(),
+      c.req.header("CF-Connecting-IP") ?? "",
+      (c.req.header("user-agent") ?? "").slice(0, 300),
+      (c.req.header("referer") ?? "").slice(0, 300),
+      cf?.country ?? "",
+      cf?.city ?? "",
+      cf?.colo ?? "",
+    )
+    .run();
+  return c.redirect(link.target_url, 302);
+});
+
+// ---------------------------------------------------------------- 页面
+app.get("/", async (c) => c.html(await viewDashboard(c.env, c.get("user"))));
+
+app.get("/accounts", async (c) => c.html(await viewAccounts(c.env, c.get("user"))));
+
+app.get("/account-plans", async (c) => {
+  const user = c.get("user");
+  await generatePlanPosts(c.env.DB, c.env.ASSETS, originOf(c), user.id);
+  return c.html(await viewAccountPlans(c.env, user, c.req.query("msg") ?? ""));
+});
+
+app.post("/account-plans", async (c) => {
+  const user = c.get("user");
+  const f = await formReader(c);
+  const action = f("action") || "save";
+  const accountId = Number(f("account_id"));
+  const db = c.env.DB;
+  const plan = Number.isFinite(accountId)
+    ? await db
+        .prepare("SELECT * FROM account_plans WHERE user_id=? AND account_id=?")
+        .bind(user.id, accountId)
+        .first<AccountPlan>()
+    : null;
+  if (!plan) {
+    return c.redirect(`/account-plans?msg=${encodeURIComponent("账号计划不存在，请刷新页面")}`, 303);
+  }
+  let message = "已保存";
+  if (action === "pause" || action === "resume") {
+    await db
+      .prepare("UPDATE account_plans SET status=?, updated_at=? WHERE user_id=? AND id=?")
+      .bind(action === "pause" ? "paused" : "active", nowTs(), user.id, plan.id)
+      .run();
+    message = action === "pause" ? "计划已暂停" : "计划已恢复";
+  } else if (action === "generate") {
+    await db
+      .prepare("UPDATE account_plans SET last_generated='', updated_at=? WHERE user_id=? AND id=?")
+      .bind(nowTs(), user.id, plan.id)
+      .run();
+    const created = await generatePlanPosts(c.env.DB, c.env.ASSETS, originOf(c), user.id);
+    message = `已生成明日任务 ${created} 条`;
+  } else {
+    const templateId = Number(f("template_id"));
+    const startDate = f("start_date").trim() || plan.start_date;
+    const valid = templateId > 0
+      ? await db
+          .prepare("SELECT id FROM plan_templates WHERE user_id=? AND id=?")
+          .bind(user.id, templateId)
+          .first()
+      : null;
+    const nextTemplate = valid ? templateId : plan.template_id;
+    // 清掉尚未发布的自动任务，让新模板立即生效
+    await db
+      .prepare(
+        "DELETE FROM posts WHERE user_id=? AND account_id=? AND source='account_plan'" +
+          " AND status IN ('draft','failed') AND plan_id IN (SELECT id FROM plans WHERE scheduled_at>?)",
+      )
+      .bind(user.id, accountId, nowTs())
+      .run();
+    await db
+      .prepare(
+        "DELETE FROM plans WHERE user_id=? AND account_id=? AND note LIKE '自动计划%' AND scheduled_at>?" +
+          " AND id NOT IN (SELECT plan_id FROM posts)",
+      )
+      .bind(user.id, accountId, nowTs())
+      .run();
+    await db
+      .prepare(
+        "UPDATE account_plans SET template_id=?, start_date=?, last_generated='', updated_at=?" +
+          " WHERE user_id=? AND id=?",
+      )
+      .bind(nextTemplate, startDate, nowTs(), user.id, plan.id)
+      .run();
+    message = "已切换计划模板";
+  }
+  return c.redirect(`/account-plans?msg=${encodeURIComponent(message)}`, 303);
+});
+
+app.post("/plan-templates", async (c) => {
+  const user = c.get("user");
+  const body = await c.req.parseBody();
+  const db = c.env.DB;
+  const id = Number(body["id"] || 0);
+  if (body["action"] === "delete") {
+    const count = await db
+      .prepare("SELECT COUNT(*) AS c FROM plan_templates WHERE user_id=?")
+      .bind(user.id)
+      .first<{ c: number }>();
+    if ((count?.c ?? 0) <= 1) {
+      return c.redirect(`/account-plans?msg=${encodeURIComponent("至少保留一个计划模板")}`, 303);
+    }
+    const other = await db
+      .prepare("SELECT id FROM plan_templates WHERE user_id=? AND id<>? ORDER BY id LIMIT 1")
+      .bind(user.id, id)
+      .first<{ id: number }>();
+    await db
+      .prepare("UPDATE account_plans SET template_id=?, last_generated='' WHERE user_id=? AND template_id=?")
+      .bind(other?.id ?? 0, user.id, id)
+      .run();
+    await db.prepare("DELETE FROM plan_templates WHERE user_id=? AND id=?").bind(user.id, id).run();
+    return c.redirect(
+      `/account-plans?msg=${encodeURIComponent("模板已删除，使用它的账号已切到其他模板")}`,
+      303,
+    );
+  }
+  const name = String(body["name"] || "").trim() || "未命名计划";
+  const stages = String(body["stages"] || "").trim() || "3:1,7:2,14:3,0:2";
+  const slots = String(body["daily_slots"] || "").trim() || "10:00,20:00";
+  const scope = String(body["drama_scope"] || "all") === "selected" ? "selected" : "all";
+  const tzRaw = String(body["timezone"] || "").trim();
+  const tz = PUBLISH_TIMEZONES.some(([v]) => v === tzRaw) ? tzRaw : "America/New_York";
+  const raw = body["drama_ids"];
+  const ids = (Array.isArray(raw) ? raw : raw ? [raw] : [])
+    .map((v) => Number(v))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  const dramaIds = JSON.stringify([...new Set(ids)]);
+  if (id) {
+    await db
+      .prepare(
+        "UPDATE plan_templates SET name=?,stages=?,daily_slots=?,drama_scope=?,drama_ids=?,timezone=?," +
+          "updated_at=? WHERE user_id=? AND id=?",
+      )
+      .bind(name, stages, slots, scope, dramaIds, tz, nowTs(), user.id, id)
+      .run();
+    await db
+      .prepare("UPDATE account_plans SET last_generated='' WHERE user_id=? AND template_id=?")
+      .bind(user.id, id)
+      .run();
+    // 清掉未发布的自动任务，让时区/时段等修改立即生效
+    const affected = await db
+      .prepare("SELECT account_id FROM account_plans WHERE user_id=? AND template_id=?")
+      .bind(user.id, id)
+      .all<{ account_id: number }>();
+    for (const row of affected.results) {
+      await db
+        .prepare(
+          "DELETE FROM posts WHERE user_id=? AND account_id=? AND source='account_plan'" +
+            " AND status IN ('draft','failed') AND plan_id IN (SELECT id FROM plans WHERE scheduled_at>?)",
+        )
+        .bind(user.id, row.account_id, nowTs())
+        .run();
+      await db
+        .prepare(
+          "DELETE FROM plans WHERE user_id=? AND account_id=? AND note LIKE '自动计划%' AND scheduled_at>?" +
+            " AND id NOT IN (SELECT plan_id FROM posts)",
+        )
+        .bind(user.id, row.account_id, nowTs())
+        .run();
+    }
+  } else {
+    await db
+      .prepare(
+        "INSERT INTO plan_templates(user_id,name,stages,daily_slots,drama_scope,drama_ids,timezone,created_at,updated_at)" +
+          " VALUES(?,?,?,?,?,?,?,?,?)",
+      )
+      .bind(user.id, name, stages, slots, scope, dramaIds, tz, nowTs(), nowTs())
+      .run();
+  }
+  return c.redirect(`/account-plans?msg=${encodeURIComponent("计划模板已保存")}`, 303);
+});
+
+app.get("/episodes", async (c) =>
+  c.html(await viewEpisodes(c.env, originOf(c), c.get("user"))),
+);
+
+app.get("/episodes/:id", async (c) => {
+  const id = Number.parseInt(c.req.param("id"), 10);
+  if (!Number.isFinite(id)) return c.redirect("/episodes", 303);
+  return c.html(await viewEpisodeDetail(c.env, originOf(c), id, c.get("user")));
+});
+
+app.get("/queue", async (c) => {
+  const added = c.req.query("ai_added");
+  const warn = c.req.query("ai_warn") ?? "";
+  let note = "";
+  if (added !== undefined) {
+    note = `AI 规划完成：新增 ${Number(added) || 0} 条计划并生成文案。`;
+    if (warn) note += ` ${warn}`;
+  }
+  return c.html(await viewQueue(c.env, c.get("user"), note));
+});
+
+app.get("/package", async (c) => c.html(await viewPackage(c.env, c.get("user"))));
+
+app.get("/manual", (c) => c.html(viewManual(c.get("user"))));
+
+app.get("/logs", async (c) => {
+  await cleanupOldLogs(c.env.DB);
+  return c.html(await viewLogs(c.env, c.get("user"), new URL(c.req.url).searchParams));
+});
+
+// ---------------------------------------------------------------- 登录 / 设置 / 用户管理
+app.get("/login", (c) => c.html(viewLogin()));
+
+app.post("/login", async (c) => {
+  const f = await formReader(c);
+  const email = f("email").trim().toLowerCase();
+  const password = f("password");
+  const user = await c.env.DB.prepare("SELECT * FROM users WHERE email=?")
+    .bind(email)
+    .first<User & { password_hash: string }>();
+  if (!user || user.status !== "active" || !(await verifyPassword(password, user.password_hash))) {
+    return c.html(viewLogin("邮箱或密码不正确"), 401);
+  }
+  setSessionCookie(c, await createSession(user.id, c.env));
+  return c.redirect("/", 303);
+});
+
+app.get("/register", (c) => c.html(viewRegister()));
+
+app.post("/register", async (c) => {
+  const f = await formReader(c);
+  const invite = f("invite").trim().toUpperCase();
+  const email = f("email").trim().toLowerCase();
+  const name = f("name").trim().slice(0, 40);
+  const password = f("password");
+  const confirm = f("confirm");
+  const masterInvite = (c.env.INVITE_CODE ?? "").trim().toUpperCase();
+  let inviteOk = Boolean(masterInvite) && invite === masterInvite;
+  if (!inviteOk && invite) {
+    const owner = await c.env.DB.prepare(
+      "SELECT id FROM users WHERE invite_code=? AND status='active'",
+    )
+      .bind(invite)
+      .first();
+    inviteOk = Boolean(owner);
+  }
+  if (!inviteOk) {
+    return c.html(viewRegister("邀请码不正确或已失效", email, name), 403);
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return c.html(viewRegister("请输入有效的邮箱地址", email, name), 400);
+  }
+  if (password.length < 8) {
+    return c.html(viewRegister("密码至少需要 8 位", email, name), 400);
+  }
+  if (password !== confirm) {
+    return c.html(viewRegister("两次输入的密码不一致", email, name), 400);
+  }
+  const exists = await c.env.DB.prepare("SELECT id FROM users WHERE email=?")
+    .bind(email)
+    .first();
+  if (exists) {
+    return c.html(viewRegister("该邮箱已注册，请直接登录", email, name), 409);
+  }
+  try {
+    const res = await c.env.DB.prepare(
+      "INSERT INTO users(email,name,role,password_hash,api_token,status,created_at) VALUES(?,?,?,?,?,?,?)",
+    )
+      .bind(
+        email,
+        name || email.split("@")[0],
+        "user",
+        await hashPassword(password),
+        randomToken(),
+        "active",
+        nowTs(),
+      )
+      .run();
+    setSessionCookie(c, await createSession(Number(res.meta.last_row_id), c.env));
+  } catch (err) {
+    console.error("register failed", err);
+    return c.html(viewRegister("注册失败，请稍后重试", email, name), 500);
+  }
+  return c.redirect("/", 303);
+});
+
+app.post("/logout", (c) => {
+  clearSessionCookie(c);
+  return c.redirect("/login", 303);
+});
+
+app.get("/settings", async (c) => {
+  const user = c.get("user");
+  const policy = await getPublishPolicy(c.env.DB, user.id);
+  const clients = await c.env.DB.prepare(
+    "SELECT id,machine,instance_id,last_ip,last_seen_at,created_at FROM clients WHERE user_id=? ORDER BY machine",
+  )
+    .bind(user.id)
+    .all<{
+      id: number;
+      machine: string;
+      instance_id: string;
+      last_ip: string;
+      last_seen_at: string;
+      created_at: string;
+    }>();
+  return c.html(viewSettings(user, policy, clients.results));
+});
+
+/** 重置某台机器的 Token：旧 Token 立即失效，客户端下次请求会自动重新注册。 */
+app.post("/settings/client-token/reset", async (c) => {
+  const f = await formReader(c);
+  const user = c.get("user");
+  const id = Number(f("id"));
+  if (Number.isFinite(id) && id > 0) {
+    await c.env.DB.prepare("UPDATE clients SET token=? WHERE id=? AND user_id=?")
+      .bind(randomToken(24), id, user.id)
+      .run();
+  }
+  return c.redirect("/settings", 303);
+});
+
+/** 移除机器凭证：机器已被淘汰时使用，客户端重装后会重新注册。 */
+app.post("/settings/client-token/delete", async (c) => {
+  const f = await formReader(c);
+  const user = c.get("user");
+  const id = Number(f("id"));
+  if (Number.isFinite(id) && id > 0) {
+    await c.env.DB.prepare("DELETE FROM clients WHERE id=? AND user_id=?").bind(id, user.id).run();
+  }
+  return c.redirect("/settings", 303);
+});
+
+app.post("/settings/policy", async (c) => {
+  const f = await formReader(c);
+  const user = c.get("user");
+  const num = (key: string, def: number, low: number, high: number) => {
+    const n = Number(f(key));
+    return Number.isFinite(n) ? Math.max(low, Math.min(Math.floor(n), high)) : def;
+  };
+  const windows = f("windows").trim() || "09:00-12:00,18:00-22:00";
+  await c.env.DB.prepare(
+    "INSERT INTO publish_policy(user_id,windows,daily_limit,interval_min,interval_max,new_account_days," +
+      "new_account_daily,fail_pause_count,fail_cooldown_min,report_interval_sec,updated_at)" +
+      " VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET windows=excluded.windows," +
+      " daily_limit=excluded.daily_limit, interval_min=excluded.interval_min, interval_max=excluded.interval_max," +
+      " new_account_days=excluded.new_account_days, new_account_daily=excluded.new_account_daily," +
+      " fail_pause_count=excluded.fail_pause_count, fail_cooldown_min=excluded.fail_cooldown_min," +
+      " report_interval_sec=excluded.report_interval_sec, updated_at=excluded.updated_at",
+  )
+    .bind(
+      user.id,
+      windows,
+      num("daily_limit", 2, 1, 50),
+      num("interval_min", 10, 1, 240),
+      num("interval_max", 30, 1, 240),
+      num("new_account_days", 3, 0, 30),
+      num("new_account_daily", 1, 1, 10),
+      num("fail_pause_count", 3, 1, 20),
+      num("fail_cooldown_min", 60, 5, 1440),
+      num("report_interval_sec", 300, 60, 3600),
+      nowTs(),
+    )
+    .run();
+  return c.redirect("/settings", 303);
+});
+
+app.post("/settings/token", async (c) => {
+  const user = c.get("user");
+  await c.env.DB.prepare("UPDATE users SET api_token=? WHERE id=?")
+    .bind(randomToken(), user.id)
+    .run();
+  return c.redirect("/settings", 303);
+});
+
+app.post("/settings/invite", async (c) => {
+  const user = c.get("user");
+  try {
+    await assignInviteCode(c.env.DB, user.id);
+  } catch (err) {
+    console.error("invite generate failed", err);
+  }
+  return c.redirect("/settings", 303);
+});
+
+app.post("/settings/password", async (c) => {
+  const f = await formReader(c);
+  const user = c.get("user");
+  const current = f("current");
+  const password = f("password");
+  const confirm = f("confirm");
+  const stored = await c.env.DB.prepare("SELECT password_hash FROM users WHERE id=?")
+    .bind(user.id)
+    .first<{ password_hash: string }>();
+  if (!stored || !(await verifyPassword(current, stored.password_hash))) {
+    return c.redirect("/settings", 303);
+  }
+  if (password.length < 8 || password !== confirm) {
+    return c.redirect("/settings", 303);
+  }
+  await c.env.DB.prepare("UPDATE users SET password_hash=? WHERE id=?")
+    .bind(await hashPassword(password), user.id)
+    .run();
+  return c.redirect("/settings", 303);
+});
+
+const isAdmin = (c: Ctx) => c.get("user").role === "admin";
+
+app.get("/admin/users", async (c) => {
+  if (!isAdmin(c)) return c.redirect("/", 303);
+  const rows = await c.env.DB.prepare(
+    "SELECT id,email,name,role,api_token,status,created_at FROM users ORDER BY id",
+  ).all<User>();
+  return c.html(viewUsers(rows.results, c.get("user"), c.env.INVITE_CODE ?? ""));
+});
+
+app.post("/admin/users", async (c) => {
+  if (!isAdmin(c)) return c.redirect("/", 303);
+  const f = await formReader(c);
+  const email = f("email").trim().toLowerCase();
+  const password = f("password");
+  if (!email || password.length < 8) return c.redirect("/admin/users", 303);
+  const exists = await c.env.DB.prepare("SELECT id FROM users WHERE email=?")
+    .bind(email)
+    .first<{ id: number }>();
+  if (exists) return c.redirect("/admin/users", 303);
+  await c.env.DB.prepare(
+    "INSERT INTO users(email,name,role,password_hash,api_token,status,created_at) VALUES(?,?,?,?,?,?,?)",
+  )
+    .bind(
+      email,
+      f("name").trim(),
+      f("role") === "admin" ? "admin" : "user",
+      await hashPassword(password),
+      randomToken(),
+      "active",
+      nowTs(),
+    )
+    .run();
+  return c.redirect("/admin/users", 303);
+});
+
+app.post("/admin/users/:id/toggle", async (c) => {
+  if (!isAdmin(c)) return c.redirect("/", 303);
+  const id = Number(c.req.param("id"));
+  const row = await c.env.DB.prepare("SELECT status FROM users WHERE id=?")
+    .bind(id)
+    .first<{ status: string }>();
+  if (row && id !== c.get("user").id) {
+    await c.env.DB.prepare("UPDATE users SET status=? WHERE id=?")
+      .bind(row.status === "active" ? "inactive" : "active", id)
+      .run();
+  }
+  return c.redirect("/admin/users", 303);
+});
+
+app.post("/admin/users/:id/password", async (c) => {
+  if (!isAdmin(c)) return c.redirect("/", 303);
+  const f = await formReader(c);
+  const id = Number(c.req.param("id"));
+  const password = f("password");
+  if (!Number.isFinite(id) || password.length < 8) return c.redirect("/admin/users", 303);
+  await c.env.DB.prepare("UPDATE users SET password_hash=? WHERE id=?")
+    .bind(await hashPassword(password), id)
+    .run();
+  return c.redirect("/admin/users", 303);
+});
+
+// ---------------------------------------------------------------- 写操作
+app.post("/accounts/add", async (c) => {
+  const f = await formReader(c);
+  const db = c.env.DB;
+  const user = c.get("user");
+  const name = f("name").trim();
+  if (!name) return c.redirect("/accounts", 303);
+  // 服务端只管理可走 Graph API 的 Facebook 主页
+  const platform = "facebook";
+
+  const res = await db
+    .prepare(
+      "INSERT INTO accounts(user_id,platform,name,handle,page_url,external_id,access_token,status,note,created_at)" +
+        " VALUES(?,?,?,?,?,?,?,?,?,?)",
+    )
+    .bind(
+      user.id,
+      platform,
+      name,
+      f("handle").trim(),
+      f("page_url").trim(),
+      f("external_id").trim(),
+      f("access_token").trim(),
+      "active",
+      "",
+      nowTs(),
+    )
+    .run();
+  const aid = Number(res.meta.last_row_id);
+  const account = await db
+    .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
+    .bind(user.id, aid)
+    .first<Account>();
+  const episodes = await db
+    .prepare("SELECT * FROM episodes WHERE user_id=? ORDER BY id")
+    .bind(user.id)
+    .all<Episode>();
+  if (account) {
+    for (const ep of episodes.results) {
+      await ensureLink(db, account, ep, "episode", originOf(c));
+      await ensureLink(db, account, ep, "app", originOf(c));
+    }
+    await ensureAccountPlans(db, user.id);
+  }
+  return c.redirect("/accounts", 303);
+});
+
+app.post("/accounts/:id/update", async (c) => {
+  const f = await formReader(c);
+  const db = c.env.DB;
+  const user = c.get("user");
+  const id = Number(c.req.param("id"));
+  const current = await db
+    .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<Account>();
+  if (!current) return c.redirect("/accounts", 303);
+  const token = f("access_token").trim();
+  await db
+    .prepare(
+      "UPDATE accounts SET name=?, handle=?, page_url=?, external_id=?, access_token=? WHERE user_id=? AND id=?",
+    )
+    .bind(
+      f("name").trim() || current.name,
+      f("handle").trim(),
+      f("page_url").trim(),
+      f("external_id").trim(),
+      token || current.access_token || "",
+      user.id,
+      id,
+    )
+    .run();
+  return c.redirect("/accounts", 303);
+});
+
+app.post("/accounts/:id/toggle", async (c) => {
+  const id = Number(c.req.param("id"));
+  const user = c.get("user");
+  const row = await c.env.DB.prepare("SELECT status FROM accounts WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<{ status: string }>();
+  if (row) {
+    const next = row.status === "active" ? "inactive" : "active";
+    await c.env.DB.prepare("UPDATE accounts SET status=? WHERE user_id=? AND id=?")
+      .bind(next, user.id, id)
+      .run();
+  }
+  return c.redirect("/accounts", 303);
+});
+
+app.post("/accounts/:id/delete", async (c) => {
+  const db = c.env.DB;
+  const id = Number(c.req.param("id"));
+  const user = c.get("user");
+  await db
+    .prepare("DELETE FROM clicks WHERE user_id=? AND link_id IN (SELECT id FROM links WHERE account_id=? AND user_id=?)")
+    .bind(user.id, id, user.id)
+    .run();
+  await db.prepare("DELETE FROM links WHERE user_id=? AND account_id=?").bind(user.id, id).run();
+  await db.prepare("DELETE FROM posts WHERE user_id=? AND account_id=?").bind(user.id, id).run();
+  await db.prepare("DELETE FROM plans WHERE user_id=? AND account_id=?").bind(user.id, id).run();
+  await db.prepare("DELETE FROM accounts WHERE user_id=? AND id=?").bind(user.id, id).run();
+  return c.redirect("/accounts", 303);
+});
+
+app.post("/episodes/add", async (c) => {
+  const f = await formReader(c);
+  const db = c.env.DB;
+  const user = c.get("user");
+  const title = f("title").trim();
+  const promo = f("promo_url").trim();
+  if (!title || !promo) return c.redirect("/episodes", 303);
+  const share = Number.parseFloat(f("share_rate") || "57.6");
+
+  const res = await db
+    .prepare(
+      "INSERT INTO episodes(user_id,external_id,title,series_name,publisher_id,upstream,cover_file," +
+        "video_file,promo_url,app_url,share_rate,note,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    )
+    .bind(
+      user.id,
+      f("external_id").trim(),
+      title,
+      f("series_name").trim(),
+      f("publisher_id").trim(),
+      f("upstream").trim(),
+      f("cover_file").trim(),
+      f("video_file").trim(),
+      promo,
+      f("app_url").trim(),
+      Number.isFinite(share) ? share : 57.6,
+      f("note").trim(),
+      nowTs(),
+    )
+    .run();
+  const episode = await db
+    .prepare("SELECT * FROM episodes WHERE user_id=? AND id=?")
+    .bind(user.id, Number(res.meta.last_row_id))
+    .first<Episode>();
+  const accounts = await db
+    .prepare("SELECT * FROM accounts WHERE user_id=? AND status='active'")
+    .bind(user.id)
+    .all<Account>();
+  if (episode) {
+    for (const account of accounts.results) {
+      await ensureLink(db, account, episode, "episode", originOf(c));
+      await ensureLink(db, account, episode, "app", originOf(c));
+    }
+  }
+  return c.redirect(episode ? `/episodes/${episode.id}` : "/episodes", 303);
+});
+
+app.post("/episodes/:id/update", async (c) => {
+  const f = await formReader(c);
+  const db = c.env.DB;
+  const user = c.get("user");
+  const id = Number(c.req.param("id"));
+  const share = Number.parseFloat(f("share_rate") || "57.6");
+  const promo = f("promo_url").trim();
+  const appUrl = f("app_url").trim();
+
+  await db
+    .prepare(
+      "UPDATE episodes SET cover_file=?, video_file=?, share_rate=?, note=?, promo_url=?," +
+        " app_url=?, promo_copy=?, series_name=?, upstream=? WHERE user_id=? AND id=?",
+    )
+    .bind(
+      f("cover_file").trim(),
+      f("video_file").trim(),
+      Number.isFinite(share) ? share : 57.6,
+      f("note").trim(),
+      promo,
+      appUrl,
+      f("promo_copy").trim(),
+      f("series_name").trim(),
+      f("upstream").trim(),
+      user.id,
+      id,
+    )
+    .run();
+  await db
+    .prepare("UPDATE links SET target_url=? WHERE user_id=? AND episode_id=? AND kind='episode'")
+    .bind(promo, user.id, id)
+    .run();
+  await db
+    .prepare("UPDATE links SET target_url=? WHERE user_id=? AND episode_id=? AND kind='app'")
+    .bind(appUrl, user.id, id)
+    .run();
+  return c.redirect(`/episodes/${id}`, 303);
+});
+
+app.post("/episodes/:id/scan", async (c) => {
+  const id = Number(c.req.param("id"));
+  const user = c.get("user");
+  const episode = await c.env.DB.prepare("SELECT * FROM episodes WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<Episode>();
+  if (episode) await scanAssets(c.env, episode, user);
+  return c.redirect(`/episodes/${id}`, 303);
+});
+
+app.post("/episodes/:id/delete", async (c) => {
+  const db = c.env.DB;
+  const id = Number(c.req.param("id"));
+  const user = c.get("user");
+  const episode = await db
+    .prepare("SELECT * FROM episodes WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<Episode>();
+  if (!episode) return c.redirect("/episodes", 303);
+
+  // 先删点击明细和关联数据，再删剧本身
+  await db
+    .prepare(
+      "DELETE FROM clicks WHERE user_id=? AND link_id IN (SELECT id FROM links WHERE episode_id=? AND user_id=?)",
+    )
+    .bind(user.id, id, user.id)
+    .run();
+  await db.prepare("DELETE FROM links WHERE user_id=? AND episode_id=?").bind(user.id, id).run();
+  await db.prepare("DELETE FROM posts WHERE user_id=? AND episode_id=?").bind(user.id, id).run();
+  await db.prepare("DELETE FROM plans WHERE user_id=? AND episode_id=?").bind(user.id, id).run();
+  await db.prepare("DELETE FROM episodes WHERE user_id=? AND id=?").bind(user.id, id).run();
+
+  // 同步清空该用户 R2 里这部剧的素材目录（含旧公共目录）
+  const folder = String(episode.external_id || episode.id);
+  const prefixes = [`assets/${assetFolder(episode, user.id)}/`];
+  if (user.id === 1) prefixes.push(`assets/${folder}/`);
+  for (const prefix of prefixes) {
+    const keys: string[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const listed = await c.env.ASSETS.list({ prefix, cursor });
+      for (const obj of listed.objects) keys.push(obj.key);
+      if (!listed.truncated) break;
+      cursor = listed.cursor;
+    }
+    for (let i = 0; i < keys.length; i += 1000) {
+      await c.env.ASSETS.delete(keys.slice(i, i + 1000));
+    }
+  }
+  return c.redirect("/episodes", 303);
+});
+
+app.post("/plans/ai-generate", async (c) => {
+  const f = await formReader(c);
+  const user = c.get("user");
+  const rawDate = f("date").trim();
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : todayStr();
+  const policy = await getPublishPolicy(c.env.DB, user.id);
+  const perAccount = Math.max(
+    1,
+    Math.min(Number.parseInt(f("per_account"), 10) || policy.daily_limit || 1, 3),
+  );
+  const windows = f("windows").trim() || policy.windows;
+  const res = await generateAiPlans(c.env, user.id, originOf(c), {
+    date,
+    perAccount,
+    windows,
+  });
+  const params = new URLSearchParams({ ai_added: String(res.created) });
+  if (res.warning) params.set("ai_warn", res.warning.slice(0, 120));
+  return c.redirect(`/queue?${params.toString()}`, 303);
+});
+
+app.post("/plans/add", async (c) => {
+  const f = await formReader(c);
+  const db = c.env.DB;
+  const user = c.get("user");
+  const aid = Number.parseInt(f("account_id"), 10);
+  const eid = Number.parseInt(f("episode_id"), 10);
+  if (!Number.isFinite(aid) || !Number.isFinite(eid)) return c.redirect("/queue", 303);
+
+  const account = await db
+    .prepare("SELECT platform FROM accounts WHERE user_id=? AND id=?")
+    .bind(user.id, aid)
+    .first<{ platform: string }>();
+  const episode = await db
+    .prepare("SELECT id FROM episodes WHERE user_id=? AND id=?")
+    .bind(user.id, eid)
+    .first<{ id: number }>();
+  const publishable = new Set(["facebook", "facebook_profile"]);
+  if (!account || !episode || !publishable.has(account.platform)) return c.redirect("/queue", 303);
+
+  const date = f("date").trim() || todayStr();
+  const time = f("time").trim() || "20:00";
+  await db
+    .prepare(
+      "INSERT INTO plans(user_id,episode_id,account_id,platform,scheduled_at,status,note,created_at)" +
+        " VALUES(?,?,?,?,?,?,?,?)",
+    )
+    .bind(user.id, eid, aid, account.platform, `${date} ${time}`, "planned", "", nowTs())
+    .run();
+  return c.redirect("/queue", 303);
+});
+
+app.post("/plans/:id/generate", async (c) => {
+  const f = await formReader(c);
+  const user = c.get("user");
+  const plan = await c.env.DB.prepare("SELECT * FROM plans WHERE user_id=? AND id=?")
+    .bind(user.id, Number(c.req.param("id")))
+    .first<Plan>();
+  if (plan) await generatePost(c.env.DB, c.env.ASSETS, plan, originOf(c));
+  return c.redirect(f("to") === "package" ? "/package" : "/queue", 303);
+});
+
+app.post("/plans/:id/regenerate", async (c) => {
+  const db = c.env.DB;
+  const user = c.get("user");
+  const id = Number(c.req.param("id"));
+  const plan = await db
+    .prepare("SELECT * FROM plans WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<Plan>();
+  if (!plan) return c.redirect("/queue", 303);
+  await db.prepare("DELETE FROM posts WHERE user_id=? AND plan_id=?").bind(user.id, id).run();
+  await db.prepare("UPDATE plans SET status='planned' WHERE user_id=? AND id=?").bind(user.id, id).run();
+  await generatePost(db, c.env.ASSETS, { ...plan, status: "planned" }, originOf(c));
+  return c.redirect("/queue", 303);
+});
+
+app.post("/plans/:id/delete", async (c) => {
+  const db = c.env.DB;
+  const user = c.get("user");
+  const id = Number(c.req.param("id"));
+  await db.prepare("DELETE FROM posts WHERE user_id=? AND plan_id=?").bind(user.id, id).run();
+  await db.prepare("DELETE FROM plans WHERE user_id=? AND id=?").bind(user.id, id).run();
+  return c.redirect("/queue", 303);
+});
+
+app.post("/plans/:id/publish", async (c) => {
+  const planId = Number(c.req.param("id"));
+  if (Number.isFinite(planId)) {
+    await publishPlan(
+      c.env.DB,
+      planId,
+      {
+        origin: originOf(c),
+        ASSETS: c.env.ASSETS,
+        META_PAGE_ID: c.env.META_PAGE_ID,
+        META_PAGE_ACCESS_TOKEN: c.env.META_PAGE_ACCESS_TOKEN,
+      },
+      c.get("user").id,
+    );
+  }
+  const origin = originOf(c);
+  const referer = c.req.header("referer") ?? "";
+  return c.redirect(referer.startsWith(origin) ? referer : "/package", 303);
+});
+
+app.post("/posts/:id/publish", async (c) => {
+  await publishPost(
+    c.env.DB,
+    Number(c.req.param("id")),
+    {
+      origin: originOf(c),
+      ASSETS: c.env.ASSETS,
+      META_PAGE_ID: c.env.META_PAGE_ID,
+      META_PAGE_ACCESS_TOKEN: c.env.META_PAGE_ACCESS_TOKEN,
+    },
+    c.get("user").id,
+  );
+  const origin = originOf(c);
+  const referer = c.req.header("referer") ?? "";
+  return c.redirect(referer.startsWith(origin) ? referer : "/package", 303);
+});
+
+app.post("/plans/:id/mark-published", async (c) => {
+  const planId = Number(c.req.param("id"));
+  if (Number.isFinite(planId)) await markPlanPublished(c.env.DB, planId, c.get("user").id, "manual");
+  const origin = originOf(c);
+  const referer = c.req.header("referer") ?? "";
+  return c.redirect(referer.startsWith(origin) ? referer : "/package", 303);
+});
+
+app.post("/posts/:id/mark-published", async (c) => {
+  await markPostPublished(c.env.DB, Number(c.req.param("id")), c.get("user").id, "manual");
+  const origin = originOf(c);
+  const referer = c.req.header("referer") ?? "";
+  return c.redirect(referer.startsWith(origin) ? referer : "/package", 303);
+});
+
+app.post("/package/generate", async (c) => {
+  await generateTodayPosts(c.env.DB, c.env.ASSETS, originOf(c), c.get("user").id);
+  return c.redirect("/package", 303);
+});
+
+app.post("/demo/click", async (c) => {
+  const user = c.get("user");
+  const link = await c.env.DB.prepare(
+    "SELECT id FROM links WHERE user_id=? AND kind='episode' ORDER BY id LIMIT 1",
+  )
+    .bind(user.id)
+    .first<{ id: number }>();
+  if (link) {
+    await c.env.DB.prepare(
+      "INSERT INTO clicks(user_id,link_id,ts,ip,ua,referer,country,city,colo) VALUES(?,?,?,?,?,?,?,?,?)",
+    )
+      .bind(user.id, link.id, nowTs(), "127.0.0.1", "demo-simulator (MVP)", originOf(c) + "/", "CN", "Local", "LOCAL")
+      .run();
+  }
+  return c.redirect("/", 303);
+});
+
+// ---------------------------------------------------------------- 客户端状态上报
+const clampInt = (v: unknown): number => {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(0, Math.min(Math.floor(n), 1_000_000)) : 0;
+};
+const clipText = (v: unknown, max: number): string => String(v ?? "").trim().slice(0, max);
+
+let lastLogCleanupAt = 0;
+/** 懒清理 30 天前的客户端日志（每小时最多一次，避免依赖 cron）。 */
+async function cleanupOldLogs(db: D1Database): Promise<void> {
+  const now = Date.now();
+  if (now - lastLogCleanupAt < 3600_000) return;
+  lastLogCleanupAt = now;
+  const cutoff = new Date(now + 8 * 3600_000 - 30 * 86400_000)
+    .toISOString()
+    .slice(0, 19)
+    .replace("T", " ");
+  await db.prepare("DELETE FROM client_logs WHERE ts < ?").bind(cutoff).run();
+}
+
+/** 客户端定期上报本机状态（必须带机器 Token，服务端记录来源 IP）。 */
+app.post("/client/report", async (c) => {
+  const token = (c.req.header("x-api-token") ?? "").trim();
+  const identity = await tokenIdentity(c.env, token);
+  if (!identity) return c.json({ error: "API Token 无效" }, 401);
+  if (!identity.client) {
+    return c.json({ error: "请升级客户端，改用机器凭证上报状态" }, 401);
+  }
+  const user = identity.user;
+  const client = identity.client;
+  const machine = client.machine;
+  const ip = requestIp(c);
+  let body: Record<string, unknown>;
+  try {
+    body = await c.req.json<Record<string, unknown>>();
+  } catch {
+    return c.json({ error: "请求体不是合法 JSON" }, 400);
+  }
+  const rawPages = Array.isArray(body.pages) ? body.pages : [];
+  const pages = rawPages
+    .slice(0, 200)
+    .map((item) => {
+      const p = (item ?? {}) as Record<string, unknown>;
+      return {
+        name: clipText(p.name, 80),
+        url: clipText(p.url ?? p.page_url, 300),
+        platform: clipText(p.platform, 30),
+        status: clipText(p.status, 20),
+      };
+    })
+    .filter((p) => p.name || p.url);
+  const now = new Date().toISOString();
+  await c.env.DB.prepare(
+    "INSERT INTO client_status(client_id,machine,version,accounts,pending,published_today,failed,speed,last_error,last_publish_at,updated_at,pages,role,user_id,instance_id,last_ip)" +
+      " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)" +
+      " ON CONFLICT(client_id) DO UPDATE SET machine=excluded.machine, version=excluded.version, accounts=excluded.accounts," +
+      " pending=excluded.pending, published_today=excluded.published_today, failed=excluded.failed," +
+      " speed=excluded.speed, last_error=excluded.last_error, last_publish_at=excluded.last_publish_at," +
+      " updated_at=excluded.updated_at, pages=excluded.pages, role=excluded.role," +
+      " user_id=excluded.user_id, instance_id=excluded.instance_id, last_ip=excluded.last_ip",
+  )
+    .bind(
+      client.id,
+      machine,
+      clipText(body.version, 32),
+      clampInt(body.accounts),
+      clampInt(body.pending),
+      clampInt(body.published_today),
+      clampInt(body.failed),
+      clipText(body.speed, 200),
+      clipText(body.last_error, 300),
+      clipText(body.last_publish_at, 32),
+      now,
+      JSON.stringify(pages).slice(0, 60000),
+      clipText(body.role, 16) || "publish",
+      user.id,
+      client.instance_id,
+      ip,
+    )
+    .run();
+  await c.env.DB.prepare("UPDATE clients SET last_ip=?, last_seen_at=? WHERE id=?")
+    .bind(ip, now, client.id)
+    .run();
+  return c.json({ ok: true, machine });
+});
+
+app.get("/client/reports", async (c) => {
+  const user = await cookieUser(c);
+  if (!user) return c.json({ error: "请先登录" }, 401);
+  const rows = await c.env.DB.prepare(
+    "SELECT machine,version,accounts,pending,published_today,failed,speed,last_error,last_publish_at,updated_at,pages,role,last_ip,instance_id" +
+      " FROM client_status WHERE user_id=? ORDER BY updated_at DESC LIMIT 200",
+  )
+    .bind(user.id)
+    .all();
+  return c.json({ ok: true, now: new Date().toISOString(), reports: rows.results });
+});
+
+// 旧的独立机器状态页已合并到运营看板，保留跳转兼容旧书签
+app.get("/status", (c) => c.redirect("/#machines", 302));
+
+app.notFound((c) => c.html(notFoundPage("404", "页面不存在"), 404));
+
+app.onError((err, c) => {
+  console.error(err);
+  return c.html(notFoundPage("500", String(err)), 500);
+});
+
+export default app;
