@@ -103,7 +103,6 @@ flowchart LR
 │   ├── entry_pull.py           # 选剧程序入口
 │   ├── entry_publish.py        # 发布程序入口
 │   └── requirements.txt
-├── mvp/                        # 早期 Flask 原型（仅存档）
 ├── .gitignore
 └── README.md
 ```

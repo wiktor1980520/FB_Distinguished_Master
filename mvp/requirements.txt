@@ -1,2 +1,0 @@
-# 仅「素材导出」需要；MVP 面板本身只用 Python 标准库
-playwright>=1.40
