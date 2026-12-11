@@ -1152,7 +1152,8 @@ export async function viewQueue(env: Env, user: User, note = ""): Promise<string
     "SELECT p.*, a.name AS account_name, e.title AS ep_title," +
       " (SELECT id FROM posts x WHERE x.plan_id=p.id) AS post_id," +
       " (SELECT status FROM posts x WHERE x.plan_id=p.id) AS post_status," +
-      " (SELECT COUNT(*) FROM posts x WHERE x.plan_id=p.id) AS post_parts" +
+      " (SELECT COUNT(*) FROM posts x WHERE x.plan_id=p.id) AS post_parts," +
+      " (SELECT group_concat(x.video_file, ',') FROM posts x WHERE x.plan_id=p.id) AS post_files" +
       " FROM plans p JOIN accounts a ON p.account_id=a.id JOIN episodes e ON p.episode_id=e.id" +
       " WHERE p.user_id=? ORDER BY p.scheduled_at DESC, p.id DESC",
   )
@@ -1164,6 +1165,7 @@ export async function viewQueue(env: Env, user: User, note = ""): Promise<string
       post_id: number | null;
       post_status: string | null;
       post_parts: number;
+      post_files: string | null;
     }
   >();
 
@@ -1189,11 +1191,26 @@ export async function viewQueue(env: Env, user: User, note = ""): Promise<string
         (profile ? (p.post_parts > 1 ? markAll : markOne) : p.post_parts > 1 ? publishAll : publishOne)
       : `<form method="post" action="/plans/${p.id}/generate" style="display:inline">` +
         `<button class="btn sm" type="submit">生成文案</button></form>`) + " " + del;
+    const epNumbers = [
+      ...new Set(
+        (p.post_files || "")
+          .split(",")
+          .map((file) => Number(/ep(\d+)/i.exec(file)?.[1]))
+          .filter((n) => Number.isFinite(n) && n > 0),
+      ),
+    ].sort((a, b) => a - b);
+    const epLabel = epNumbers.length
+      ? `EP${String(epNumbers[0]).padStart(2, "0")}` +
+        (epNumbers.length > 1
+          ? `–EP${String(epNumbers[epNumbers.length - 1]).padStart(2, "0")}`
+          : "")
+      : "";
     rows +=
       `<tr><td class="mono">${e(p.scheduled_at)}</td><td>${platformBadge(p.platform)}</td>` +
       `<td>${e(p.account_name)}</td>` +
-      `<td class="muted" style="max-width:260px">${e(p.ep_title)}` +
-      `${p.post_parts > 1 ? ` · ${p.post_parts} 集` : ""}</td>` +
+      `<td class="muted" style="max-width:260px">` +
+      `${epLabel ? `<span class="tag" style="margin-right:6px">${epLabel}</span>` : ""}` +
+      `${e(p.ep_title)}${p.post_parts > 1 ? ` · ${p.post_parts} 集` : ""}</td>` +
       `<td>${statusBadge(p.post_status ?? p.status)}</td><td>${action}</td></tr>`;
   }
   if (!rows) rows = '<tr><td colspan="6" class="muted">暂无计划。</td></tr>';
