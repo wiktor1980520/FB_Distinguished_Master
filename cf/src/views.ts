@@ -72,7 +72,7 @@ nav{display:flex;gap:6px;flex-wrap:wrap}
 .navlink{padding:6px 12px;border-radius:999px;color:var(--muted);font-size:13px}
 .navlink:hover{color:var(--txt);background:#18222e}
 .navlink.active{color:#1a1206;background:var(--gold);font-weight:600}
-main{max-width:1180px;margin:0 auto;padding:24px 24px 60px}
+main{max-width:none;margin:0;padding:20px 28px 48px}
 h1{font-size:22px;margin:0 0 4px}
 h2{font-size:14px;margin:0 0 12px;letter-spacing:.3px}
 .sub{color:var(--muted);font-size:13px;margin-bottom:18px}
@@ -992,16 +992,17 @@ export async function viewEpisodes(env: Env, origin: string, user: User): Promis
       const hasCopy = Boolean(ep.promo_copy);
       const parts = videoCountFor(ep);
       const lang = ep.language || detectLanguage(ep.title, ep.promo_copy ?? "");
+      const offline = ep.status === "offline";
       return (
-        `<a class="dramacard" data-ep href="/episodes/${ep.id}" data-q="${e(q)}">` +
+        `<a class="dramacard" data-ep href="/episodes/${ep.id}" data-q="${e(q)}"${offline ? ' style="opacity:.66"' : ""}>` +
         posterBlock(ep, user.id) +
         '<div class="body">' +
-        `<div class="name">${e(ep.title)}</div>` +
+        `<div class="name">${e(ep.title)}${offline ? ' <span class="tag" style="color:var(--red);border-color:var(--red)">已下线</span>' : ""}</div>` +
         `<div class="sub">ID ${e(ep.external_id || "-")}${lang ? ` · ${e(lang)}` : ""}${ep.series_name ? ` · ${e(ep.series_name)}` : ""}</div>` +
         '<div class="foot">' +
         `<span><b>${parts}</b> 集</span>` +
         `<span>短链 <b>${linkMap.get(ep.id) ?? 0}</b></span>` +
-        `<span class="${hasCopy ? "ok" : "miss"}" style="margin-left:auto">${hasCopy ? "文案 ✓" : "缺文案"}</span>` +
+        `<span class="${hasCopy ? "ok" : "miss"}" style="margin-left:auto">${offline ? "暂停发布" : hasCopy ? "文案 ✓" : "缺文案"}</span>` +
         "</div></div></a>"
       );
     })
@@ -1086,6 +1087,7 @@ export async function viewEpisodeDetail(
   }
 
   const assetDir = assetFolder(ep, user.id);
+  const offline = ep.status === "offline";
   const links = await env.DB.prepare(
     "SELECT l.*, a.platform, a.name, (SELECT COUNT(*) FROM clicks k WHERE k.link_id=l.id) AS clicks" +
       " FROM links l LEFT JOIN accounts a ON l.account_id=a.id WHERE l.user_id=? AND l.episode_id=? ORDER BY l.id",
@@ -1149,6 +1151,7 @@ export async function viewEpisodeDetail(
     <h1>${e(ep.title)}</h1>
     <div class="sub" style="margin-bottom:0">${e(ep.series_name || "未填写系列 / 来源")}</div>
     <div class="pills">
+      <span class="pill" style="color:${offline ? "var(--red)" : "var(--green)"};border-color:${offline ? "var(--red)" : "var(--green)"}">${offline ? "已下线" : "发布中"}</span>
       <span class="pill">剧 ID ${e(ep.external_id || "-")}</span>
       <span class="pill">语言 ${e(lang || "未识别")}</span>
       <span class="pill">剧方 ${e(ep.publisher_id || "-")}</span>
@@ -1160,6 +1163,11 @@ export async function viewEpisodeDetail(
       <span class="pill">${ep.promo_copy ? "推广文案已拉取" : "缺推广文案"}</span>
     </div>
     <div class="actions">
+      <form method="post" action="/episodes/${ep.id}/status" style="display:inline"
+        onsubmit="return confirm('${offline ? "重新上线后，自动计划会重新纳入这部剧。确定上线？" : "下线后不再生成新的发布任务，未开始的计划会被取消；已发布内容保留。确定下线？"}')">
+        <input type="hidden" name="status" value="${offline ? "active" : "offline"}">
+        <button class="btn sm ${offline ? "primary" : "danger"}" type="submit">${offline ? "重新上线" : "下线剧集"}</button>
+      </form>
       <form method="post" action="/episodes/${ep.id}/scan" style="display:inline">
         <button class="btn sm" type="submit">扫描 R2 素材</button>
       </form>
@@ -1287,7 +1295,7 @@ export async function viewQueue(env: Env, user: User, note = ""): Promise<string
   )
     .bind(user.id)
     .all<{ id: number; platform: string; name: string }>();
-  const episodes = await env.DB.prepare("SELECT id, title FROM episodes WHERE user_id=? ORDER BY id")
+  const episodes = await env.DB.prepare("SELECT id, title FROM episodes WHERE user_id=? AND status='active' ORDER BY id")
     .bind(user.id)
     .all<{
     id: number;
@@ -2229,7 +2237,7 @@ export async function viewAccountPlans(env: Env, user: User, note = ""): Promise
       timezone: string;
     }>();
   const episodes = await db
-    .prepare("SELECT id, title, external_id FROM episodes WHERE user_id=? ORDER BY created_at, id")
+    .prepare("SELECT id, title, external_id FROM episodes WHERE user_id=? AND status='active' ORDER BY created_at, id")
     .bind(user.id)
     .all<{ id: number; title: string; external_id: string | null }>();
   const templateIds = new Map(templates.results.map((t) => [t.id, t]));

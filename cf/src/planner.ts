@@ -227,7 +227,7 @@ export async function generateAiPlans(
       "SELECT e.id, e.title, e.language, e.series_name, e.promo_copy," +
         " (SELECT COUNT(*) FROM clicks k JOIN links l ON k.link_id=l.id" +
         "   WHERE l.user_id=e.user_id AND l.episode_id=e.id) AS clicks" +
-        " FROM episodes e WHERE e.user_id=? ORDER BY e.id",
+        " FROM episodes e WHERE e.user_id=? AND e.status='active' ORDER BY e.id",
     )
     .bind(userId)
     .all<{

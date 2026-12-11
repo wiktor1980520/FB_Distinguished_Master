@@ -35,6 +35,7 @@ export interface Episode {
   promo_copy: string | null;
   share_rate: number;
   note: string | null;
+  status: string;
   created_at: string;
 }
 
@@ -656,6 +657,13 @@ export async function publishPost(
     .first<Post>();
   if (!post || post.status === "published") return false;
 
+  // 已下线的剧不再发布（含手动发布）
+  const episodeStatus = await db
+    .prepare("SELECT status FROM episodes WHERE user_id=? AND id=?")
+    .bind(userId, post.episode_id)
+    .first<{ status: string }>();
+  if (episodeStatus?.status === "offline") return false;
+
   // 个人主页没有发帖 API，只能人工或浏览器自动化，这里直接按人工发布处理
   if (post.platform === "facebook_profile") {
     return markPostPublished(db, postId, userId, "manual");
@@ -1059,7 +1067,7 @@ export async function generatePlanPosts(
       if (!content) {
         content = [];
         const episodes = await db
-          .prepare("SELECT * FROM episodes WHERE user_id=? ORDER BY created_at, id")
+          .prepare("SELECT * FROM episodes WHERE user_id=? AND status='active' ORDER BY created_at, id")
           .bind(userId)
           .all<Episode>();
         for (const ep of episodes.results) {
@@ -1205,7 +1213,7 @@ export async function computeMaterialGaps(
   if (!plans.results.length) return [];
 
   const episodes = await db
-    .prepare("SELECT * FROM episodes WHERE user_id=? ORDER BY created_at, id")
+    .prepare("SELECT * FROM episodes WHERE user_id=? AND status='active' ORDER BY created_at, id")
     .bind(userId)
     .all<Episode>();
   const content: Array<{ episodeId: number; file: string }> = [];

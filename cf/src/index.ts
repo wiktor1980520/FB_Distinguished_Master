@@ -807,6 +807,7 @@ app.get("/api/agent/jobs", async (c) => {
         " FROM posts p JOIN plans pl ON p.plan_id=pl.id JOIN episodes e ON p.episode_id=e.id" +
         " JOIN accounts a ON p.account_id=a.id" +
         " WHERE p.user_id=? AND a.machine=? AND a.status='active'" +
+        " AND e.status='active'" +
         " AND a.platform IN ('facebook','facebook_profile')" +
         " AND (p.status='draft' OR (p.status IN ('failed','processing') AND p.lease_until<?))" +
         " AND pl.scheduled_at<=?" +
@@ -1982,6 +1983,44 @@ app.post("/episodes/:id/scan", async (c) => {
   return c.redirect(`/episodes/${id}`, 303);
 });
 
+app.post("/episodes/:id/status", async (c) => {
+  const db = c.env.DB;
+  const id = Number(c.req.param("id"));
+  const user = c.get("user");
+  const next = (await formReader(c))("status") === "offline" ? "offline" : "active";
+  const episode = await db
+    .prepare("SELECT id, title, status FROM episodes WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<{ id: number; title: string; status: string }>();
+  if (!episode) return c.redirect("/episodes", 303);
+
+  if (next === "offline" && episode.status !== "offline") {
+    // 下线时取消尚未开始的自动任务；已发布内容与进行中的任务保留
+    await db.batch([
+      db
+        .prepare("DELETE FROM posts WHERE user_id=? AND episode_id=? AND status='draft'")
+        .bind(user.id, id),
+      db
+        .prepare(
+          "DELETE FROM plans WHERE user_id=? AND episode_id=? AND status<>'published'" +
+            " AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.plan_id=plans.id)",
+        )
+        .bind(user.id, id),
+    ]);
+  }
+  await db
+    .prepare("UPDATE episodes SET status=? WHERE user_id=? AND id=?")
+    .bind(next, user.id, id)
+    .run();
+  await audit(
+    c,
+    next === "offline" ? "下线剧集" : "重新上线剧集",
+    `episode#${id}`,
+    episode.title,
+  );
+  return c.redirect(`/episodes/${id}`, 303);
+});
+
 app.post("/episodes/:id/delete", async (c) => {
   const db = c.env.DB;
   const id = Number(c.req.param("id"));
@@ -2058,7 +2097,7 @@ app.post("/plans/add", async (c) => {
     .bind(user.id, aid)
     .first<{ platform: string }>();
   const episode = await db
-    .prepare("SELECT id FROM episodes WHERE user_id=? AND id=?")
+    .prepare("SELECT id FROM episodes WHERE user_id=? AND id=? AND status='active'")
     .bind(user.id, eid)
     .first<{ id: number }>();
   const publishable = new Set(["facebook", "facebook_profile"]);
