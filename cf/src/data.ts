@@ -1148,3 +1148,109 @@ export async function generatePlanPosts(
   return created;
 }
 
+export interface MaterialGap {
+  account_id: number;
+  account_name: string;
+  machine: string;
+  /** 该账号按当前模板范围还剩多少条可追更素材 */
+  remaining: number;
+  /** 未来 7 天按阶段与策略需要发布的条数 */
+  need: number;
+}
+
+/**
+ * 计算各账号的素材缺口：可追更集数 vs 未来 N 天计划需求。
+ * 复用运营计划同一套范围、阶段与实际文件口径，避免看板与真实排期不一致。
+ */
+export async function computeMaterialGaps(
+  db: D1Database,
+  bucket: R2Bucket,
+  userId: number,
+  days = 7,
+): Promise<MaterialGap[]> {
+  const policy = await getPublishPolicy(db, userId);
+  const plans = await db
+    .prepare(
+      "SELECT ap.account_id, ap.start_date, ap.stages AS plan_stages, ap.daily_slots AS plan_slots," +
+        " a.name AS account_name, a.machine, a.created_at AS account_created_at," +
+        " t.stages AS t_stages, t.daily_slots AS t_slots, t.drama_scope AS t_scope, t.drama_ids AS t_drama_ids" +
+        " FROM account_plans ap JOIN accounts a ON a.id=ap.account_id" +
+        " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
+        " WHERE ap.user_id=? AND ap.status='active' AND a.status='active'" +
+        " AND a.platform IN ('facebook','facebook_profile')",
+    )
+    .bind(userId)
+    .all<{
+      account_id: number;
+      start_date: string;
+      plan_stages: string | null;
+      plan_slots: string | null;
+      account_name: string;
+      machine: string | null;
+      account_created_at: string;
+      t_stages: string | null;
+      t_slots: string | null;
+      t_scope: string | null;
+      t_drama_ids: string | null;
+    }>();
+  if (!plans.results.length) return [];
+
+  const episodes = await db
+    .prepare("SELECT * FROM episodes WHERE user_id=? ORDER BY created_at, id")
+    .bind(userId)
+    .all<Episode>();
+  const content: Array<{ episodeId: number; file: string }> = [];
+  for (const ep of episodes.results) {
+    const files = await episodeVideoFiles(bucket, ep, userId);
+    for (const file of files) content.push({ episodeId: ep.id, file });
+  }
+
+  const today = todayStr();
+  const gaps: MaterialGap[] = [];
+  for (const plan of plans.results) {
+    let scopeIds: number[] | null = null;
+    if ((plan.t_scope || "all") === "selected") {
+      try {
+        const parsed = JSON.parse(plan.t_drama_ids || "[]");
+        if (Array.isArray(parsed)) scopeIds = parsed.map((v) => Number(v)).filter(Number.isFinite);
+      } catch {
+        scopeIds = [];
+      }
+    }
+    const pool = scopeIds ? content.filter((item) => scopeIds!.includes(item.episodeId)) : content;
+    const usedRows = await db
+      .prepare("SELECT episode_id, video_file FROM posts WHERE user_id=? AND account_id=?")
+      .bind(userId, plan.account_id)
+      .all<{ episode_id: number; video_file: string | null }>();
+    const used = new Set(usedRows.results.map((r) => `${r.episode_id}|${r.video_file ?? ""}`));
+    const remaining = pool.filter((item) => !used.has(`${item.episodeId}|${item.file}`)).length;
+
+    const stages = plan.t_stages || plan.plan_stages || DEFAULT_PLAN_STAGES;
+    const slotsText = plan.t_slots || plan.plan_slots || DEFAULT_PLAN_SLOTS;
+    const slotCount =
+      slotsText
+        .split(/[,，;；\s]+/)
+        .filter((s) => /^\d{1,2}:\d{2}$/.test(s)).length || 1;
+    let need = 0;
+    for (let i = 1; i <= days; i++) {
+      const date = addDateStr(today, i);
+      need += Math.max(
+        0,
+        Math.min(
+          stageDaily(stages, planDayNo(plan.start_date, date)),
+          accountDailyLimitOn(policy, plan.account_created_at, date),
+          slotCount,
+        ),
+      );
+    }
+    gaps.push({
+      account_id: plan.account_id,
+      account_name: plan.account_name,
+      machine: plan.machine || "",
+      remaining,
+      need,
+    });
+  }
+  return gaps.sort((a, b) => a.remaining - a.need - (b.remaining - b.need));
+}
+

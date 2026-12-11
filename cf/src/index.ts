@@ -49,6 +49,7 @@ import {
   scanAssets,
   viewAccounts,
   viewAccountPlans,
+  viewAudit,
   viewDashboard,
   viewDownload,
   viewEpisodeDetail,
@@ -80,6 +81,111 @@ async function touchClient(c: Ctx, client: ClientCred): Promise<void> {
 }
 
 const originOf = (c: Ctx) => new URL(c.req.url).origin;
+
+interface AlertSettings {
+  webhook: string;
+  notify_offline: number;
+  notify_fail: number;
+  offline_minutes: number;
+}
+
+const DEFAULT_ALERT: AlertSettings = {
+  webhook: "",
+  notify_offline: 1,
+  notify_fail: 1,
+  offline_minutes: 20,
+};
+
+async function getAlertSettings(env: Env, userId: number): Promise<AlertSettings> {
+  const row = await env.DB.prepare(
+    "SELECT webhook,notify_offline,notify_fail,offline_minutes FROM alert_settings WHERE user_id=?",
+  )
+    .bind(userId)
+    .first<AlertSettings>();
+  return row ?? DEFAULT_ALERT;
+}
+
+/** 调用群机器人 Webhook；同时带飞书与钉钉/企微字段，兼容常见机器人。 */
+async function postWebhook(webhook: string, text: string): Promise<void> {
+  if (!webhook) return;
+  try {
+    const res = await fetch(webhook, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        msg_type: "text",
+        content: { text },
+        msgtype: "text",
+        text: { content: text },
+      }),
+    });
+    if (!res.ok) console.error("alert webhook failed", res.status);
+  } catch (err) {
+    console.error("alert webhook error", err);
+  }
+}
+
+/** 按用户告警开关推送；未配置 Webhook 时静默跳过。 */
+async function sendAlert(
+  env: Env,
+  userId: number,
+  kind: "offline" | "fail",
+  text: string,
+): Promise<void> {
+  const settings = await getAlertSettings(env, userId);
+  if (!settings.webhook) return;
+  if (kind === "offline" && !settings.notify_offline) return;
+  if (kind === "fail" && !settings.notify_fail) return;
+  await postWebhook(settings.webhook, text);
+}
+
+/** 检查超时未上报的机器并推送离线告警；同一次离线只提醒一次。 */
+async function checkOfflineAlerts(env: Env, userId: number): Promise<void> {
+  const settings = await getAlertSettings(env, userId);
+  if (!settings.webhook || !settings.notify_offline) return;
+  const cutoff = new Date(
+    Date.now() - Math.max(1, settings.offline_minutes) * 60000,
+  ).toISOString();
+  const rows = await env.DB.prepare(
+    "SELECT id,machine,last_seen_at FROM clients WHERE user_id=? AND last_seen_at<>'' AND last_seen_at<?" +
+      " AND (offline_notified_at='' OR offline_notified_at<last_seen_at)",
+  )
+    .bind(userId, cutoff)
+    .all<{ id: number; machine: string; last_seen_at: string }>();
+  for (const row of rows.results) {
+    await sendAlert(
+      env,
+      userId,
+      "offline",
+      `【发布客户端离线】机器 ${row.machine} 已超过 ${settings.offline_minutes} 分钟未上报，最后在线 ${row.last_seen_at}。`,
+    );
+    await env.DB.prepare("UPDATE clients SET offline_notified_at=last_seen_at WHERE id=?")
+      .bind(row.id)
+      .run();
+  }
+}
+
+/** 记录关键操作审计（失败不影响主流程）。 */
+async function audit(c: Ctx, action: string, target: string, detail = ""): Promise<void> {
+  try {
+    const user = c.get("user");
+    await c.env.DB.prepare(
+      "INSERT INTO audit_logs(user_id,actor,action,target,detail,ip,created_at) VALUES(?,?,?,?,?,?,?)",
+    )
+      .bind(
+        user.id,
+        user.email,
+        action,
+        target.slice(0, 200),
+        detail.slice(0, 500),
+        requestIp(c),
+        new Date().toISOString(),
+      )
+      .run();
+  } catch (err) {
+    console.error("audit failed", err);
+  }
+}
 
 const notFoundPage = (title: string, message: string) =>
   page(
@@ -339,28 +445,62 @@ async function applyEpisodeMeta(
 app.get("/api/stats", async (c) => c.json(await computeStats(c.env.DB, c.get("user").id)));
 
 /**
+ * 客户端上传前查询服务端已有素材：命中且大小一致时可直接复用，跳过文件传输。
+ * GET /api/assets/stat?drama=462421&name=cover.jpg
+ */
+app.get("/api/assets/stat", async (c) => {
+  const user = c.get("user");
+  const drama = (c.req.query("drama") ?? "").trim();
+  const name = (c.req.query("name") ?? "").trim();
+  if (!drama || !name) return c.json({ error: "缺少 drama 或 name 参数" }, 400);
+  if (/[\\/]/.test(name) || name.includes("..") || /[\\/]/.test(drama) || drama.includes("..")) {
+    return c.json({ error: "文件名或剧 ID 非法" }, 400);
+  }
+  const key = `assets/u${user.id}/${drama}/${name}`;
+  const head = await c.env.ASSETS.head(key);
+  return c.json({
+    ok: true,
+    exists: Boolean(head),
+    size: head?.size ?? 0,
+    etag: head?.etag ?? "",
+  });
+});
+
+/**
  * 桌面客户端上传单个素材：原始字节 + 查询参数。
  * POST /api/assets/upload?drama=462421&name=cover.jpg&primary=1&title=..&upstream=..&share=57.6&promo=..
  * Header: X-Api-Token（兼容 X-Upload-Token）
  * 带 title 时自动登记/补全剧集；primary=1 时自动写入封面/视频。
+ * reuse=1 时跳过文件字节，仅复用服务端已有对象并补元数据；对象不存在或大小不一致返回 409。
  */
 app.post("/api/assets/upload", async (c) => {
   const user = c.get("user");
   const drama = (c.req.query("drama") ?? "").trim();
   const name = (c.req.query("name") ?? "").trim();
   const primary = c.req.query("primary") === "1";
+  const reuse = c.req.query("reuse") === "1";
   if (!drama || !name) return c.json({ error: "缺少 drama 或 name 参数" }, 400);
   if (/[\\/]/.test(name) || name.includes("..") || /[\\/]/.test(drama) || drama.includes("..")) {
     return c.json({ error: "文件名或剧 ID 非法" }, 400);
   }
 
-  const body = await c.req.arrayBuffer();
-  if (!body.byteLength) return c.json({ error: "文件为空" }, 400);
-
   const key = `assets/u${user.id}/${drama}/${name}`;
-  await c.env.ASSETS.put(key, body, {
-    httpMetadata: { contentType: c.req.header("content-type") || mimeOf(name) },
-  });
+  let bytes = 0;
+  if (reuse) {
+    const head = await c.env.ASSETS.head(key);
+    const expected = Number.parseInt(c.req.query("size") ?? "", 10);
+    if (!head || (Number.isFinite(expected) && expected > 0 && head.size !== expected)) {
+      return c.json({ error: "服务端素材不存在或大小不一致，请完整上传" }, 409);
+    }
+    bytes = head.size;
+  } else {
+    const body = await c.req.arrayBuffer();
+    if (!body.byteLength) return c.json({ error: "文件为空" }, 400);
+    await c.env.ASSETS.put(key, body, {
+      httpMetadata: { contentType: c.req.header("content-type") || mimeOf(name) },
+    });
+    bytes = body.byteLength;
+  }
 
   // 客户端拉取时带上的元数据，用于登记/补全剧集
   const title = (c.req.query("title") ?? "").trim();
@@ -406,7 +546,8 @@ app.post("/api/assets/upload", async (c) => {
   return c.json({
     ok: true,
     key,
-    bytes: body.byteLength,
+    bytes,
+    reused: reuse,
     episode_id: ep?.id ?? null,
     created,
     episode_updated: updated,
@@ -775,6 +916,16 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
         .prepare("UPDATE accounts SET paused_until=? WHERE user_id=? AND id=?")
         .bind(tsPlusMinutes(policy.fail_cooldown_min), user.id, post.account_id)
         .run();
+      const account = await db
+        .prepare("SELECT name FROM accounts WHERE user_id=? AND id=?")
+        .bind(user.id, post.account_id)
+        .first<{ name: string }>();
+      await sendAlert(
+        c.env,
+        user.id,
+        "fail",
+        `【账号已暂停】${account?.name ?? "账号"} 连续 ${row.fail_streak} 次发布失败，已暂停 ${policy.fail_cooldown_min} 分钟。最近错误：${message}`,
+      );
     }
   }
   return c.json({ ok: true });
@@ -1111,7 +1262,11 @@ app.get("/l/:code", async (c) => {
 });
 
 // ---------------------------------------------------------------- 页面
-app.get("/", async (c) => c.html(await viewDashboard(c.env, c.get("user"))));
+app.get("/", async (c) => {
+  const user = c.get("user");
+  await checkOfflineAlerts(c.env, user.id);
+  return c.html(await viewDashboard(c.env, user));
+});
 
 app.get("/accounts", async (c) => c.html(await viewAccounts(c.env, c.get("user"))));
 
@@ -1184,6 +1339,15 @@ app.post("/account-plans", async (c) => {
       .run();
     message = "已切换计划模板";
   }
+  const actionLabel =
+    action === "pause"
+      ? "暂停账号计划"
+      : action === "resume"
+        ? "恢复账号计划"
+        : action === "generate"
+          ? "手动生成自动任务"
+          : "切换账号计划";
+  await audit(c, actionLabel, `account#${accountId}`, message);
   return c.redirect(`/account-plans?msg=${encodeURIComponent(message)}`, 303);
 });
 
@@ -1209,6 +1373,7 @@ app.post("/plan-templates", async (c) => {
       .bind(other?.id ?? 0, user.id, id)
       .run();
     await db.prepare("DELETE FROM plan_templates WHERE user_id=? AND id=?").bind(user.id, id).run();
+    await audit(c, "删除计划模板", `template#${id}`);
     return c.redirect(
       `/account-plans?msg=${encodeURIComponent("模板已删除，使用它的账号已切到其他模板")}`,
       303,
@@ -1267,6 +1432,12 @@ app.post("/plan-templates", async (c) => {
       .bind(user.id, name, stages, slots, scope, dramaIds, tz, nowTs(), nowTs())
       .run();
   }
+  await audit(
+    c,
+    id ? "修改计划模板" : "新建计划模板",
+    `template#${id || "new"}`,
+    `${name} · 阶段 ${stages} · 时段 ${slots} · ${tz} · ${scope === "selected" ? "指定剧集" : "全部剧集"}`,
+  );
   return c.redirect(`/account-plans?msg=${encodeURIComponent("计划模板已保存")}`, 303);
 });
 
@@ -1396,7 +1567,8 @@ app.get("/settings", async (c) => {
       last_seen_at: string;
       created_at: string;
     }>();
-  return c.html(viewSettings(user, policy, clients.results));
+  const alerts = await getAlertSettings(c.env, user.id);
+  return c.html(viewSettings(user, policy, clients.results, alerts));
 });
 
 /** 重置某台机器的 Token：旧 Token 立即失效，客户端下次请求会自动重新注册。 */
@@ -1405,9 +1577,13 @@ app.post("/settings/client-token/reset", async (c) => {
   const user = c.get("user");
   const id = Number(f("id"));
   if (Number.isFinite(id) && id > 0) {
+    const row = await c.env.DB.prepare("SELECT machine FROM clients WHERE id=? AND user_id=?")
+      .bind(id, user.id)
+      .first<{ machine: string }>();
     await c.env.DB.prepare("UPDATE clients SET token=? WHERE id=? AND user_id=?")
       .bind(randomToken(24), id, user.id)
       .run();
+    await audit(c, "重置机器凭证", row?.machine || `client#${id}`);
   }
   return c.redirect("/settings", 303);
 });
@@ -1418,7 +1594,11 @@ app.post("/settings/client-token/delete", async (c) => {
   const user = c.get("user");
   const id = Number(f("id"));
   if (Number.isFinite(id) && id > 0) {
+    const row = await c.env.DB.prepare("SELECT machine FROM clients WHERE id=? AND user_id=?")
+      .bind(id, user.id)
+      .first<{ machine: string }>();
     await c.env.DB.prepare("DELETE FROM clients WHERE id=? AND user_id=?").bind(id, user.id).run();
+    await audit(c, "移除机器凭证", row?.machine || `client#${id}`);
   }
   return c.redirect("/settings", 303);
 });
@@ -1454,7 +1634,50 @@ app.post("/settings/policy", async (c) => {
       nowTs(),
     )
     .run();
+  await audit(
+    c,
+    "修改发布策略",
+    "publish_policy",
+    `时段 ${windows} · 每日 ${num("daily_limit", 2, 1, 50)} 条 · 间隔 ${num("interval_min", 10, 1, 240)}-${num("interval_max", 30, 1, 240)} 分钟`,
+  );
   return c.redirect("/settings", 303);
+});
+
+/** 保存告警 Webhook；勾选测试时立即推送一条测试消息。 */
+app.post("/settings/alerts", async (c) => {
+  const f = await formReader(c);
+  const user = c.get("user");
+  const webhook = f("webhook").trim().slice(0, 500);
+  const notifyOffline = f("notify_offline") === "1" ? 1 : 0;
+  const notifyFail = f("notify_fail") === "1" ? 1 : 0;
+  const minutesRaw = Number.parseInt(f("offline_minutes"), 10);
+  const offlineMinutes = Number.isFinite(minutesRaw)
+    ? Math.max(5, Math.min(minutesRaw, 1440))
+    : 20;
+  await c.env.DB.prepare(
+    "INSERT INTO alert_settings(user_id,webhook,notify_offline,notify_fail,offline_minutes,updated_at)" +
+      " VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET webhook=excluded.webhook," +
+      " notify_offline=excluded.notify_offline, notify_fail=excluded.notify_fail," +
+      " offline_minutes=excluded.offline_minutes, updated_at=excluded.updated_at",
+  )
+    .bind(user.id, webhook, notifyOffline, notifyFail, offlineMinutes, nowTs())
+    .run();
+  if (f("test") === "1" && webhook) {
+    await postWebhook(webhook, `【测试】${user.email} 的发布告警已接通，${nowTs()}。`);
+  }
+  await audit(
+    c,
+    "修改告警设置",
+    "alert_settings",
+    `${webhook ? "已配置 Webhook" : "未配置"} · 离线 ${offlineMinutes} 分钟 · 离线告警${notifyOffline ? "开" : "关"} · 失败告警${notifyFail ? "开" : "关"}`,
+  );
+  return c.redirect("/settings", 303);
+});
+
+/** 操作审计查询。 */
+app.get("/audit", async (c) => {
+  const user = c.get("user");
+  return c.html(await viewAudit(c.env, user, new URL(c.req.url).searchParams));
 });
 
 app.post("/settings/token", async (c) => {
@@ -1901,6 +2124,7 @@ app.post("/plans/:id/publish", async (c) => {
       },
       c.get("user").id,
     );
+    await audit(c, "手动发布计划", `plan#${planId}`, "立即发布");
   }
   const origin = originOf(c);
   const referer = c.req.header("referer") ?? "";
@@ -1908,9 +2132,10 @@ app.post("/plans/:id/publish", async (c) => {
 });
 
 app.post("/posts/:id/publish", async (c) => {
+  const postId = Number(c.req.param("id"));
   await publishPost(
     c.env.DB,
-    Number(c.req.param("id")),
+    postId,
     {
       origin: originOf(c),
       ASSETS: c.env.ASSETS,
@@ -1919,6 +2144,7 @@ app.post("/posts/:id/publish", async (c) => {
     },
     c.get("user").id,
   );
+  await audit(c, "手动发布帖子", `post#${postId}`, "立即发布");
   const origin = originOf(c);
   const referer = c.req.header("referer") ?? "";
   return c.redirect(referer.startsWith(origin) ? referer : "/package", 303);
@@ -2044,6 +2270,7 @@ app.post("/client/report", async (c) => {
   await c.env.DB.prepare("UPDATE clients SET last_ip=?, last_seen_at=? WHERE id=?")
     .bind(ip, now, client.id)
     .run();
+  await checkOfflineAlerts(c.env, user.id);
   return c.json({ ok: true, machine });
 });
 

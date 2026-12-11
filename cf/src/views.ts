@@ -9,6 +9,7 @@ import {
   Post,
   accountDailyLimitOn,
   assetFolder,
+  computeMaterialGaps,
   computeStats,
   DEFAULT_PLAN_SLOTS,
   DEFAULT_PLAN_STAGES,
@@ -51,6 +52,7 @@ const NAV: Array<[string, string]> = [
   ["/queue", "发布队列"],
   ["/package", "今日发布包"],
   ["/logs", "运行日志"],
+  ["/audit", "操作审计"],
   ["/manual", "操作手册"],
 ];
 
@@ -402,11 +404,13 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
     .all<{ plan_id: number; status: string }>();
   const links = await db
     .prepare(
-      "SELECT l.*, a.name AS account_name, (SELECT COUNT(*) FROM clicks k WHERE k.link_id=l.id) AS clicks" +
-        " FROM links l LEFT JOIN accounts a ON l.account_id=a.id WHERE l.user_id=? ORDER BY l.kind, l.id",
+      "SELECT l.*, a.name AS account_name, (SELECT COUNT(*) FROM clicks k WHERE k.link_id=l.id) AS clicks," +
+        " (SELECT COUNT(*) FROM clicks k WHERE k.link_id=l.id AND substr(k.ts,1,10)=?) AS today_clicks" +
+        " FROM links l LEFT JOIN accounts a ON l.account_id=a.id WHERE l.user_id=?" +
+        " ORDER BY clicks DESC, l.id DESC LIMIT 20",
     )
-    .bind(userId)
-    .all<{ code: string; kind: string; account_name: string | null; clicks: number }>();
+    .bind(d, userId)
+    .all<{ code: string; kind: string; account_name: string | null; clicks: number; today_clicks: number }>();
   const machines = await db
     .prepare(
       "SELECT cs.machine, cs.version, cs.speed, cs.last_error, cs.last_publish_at," +
@@ -466,6 +470,8 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
   }
 
   const postStatus = new Map(posts.results.map((r) => [r.plan_id, r.status]));
+  const gaps = await computeMaterialGaps(db, env.ASSETS, userId);
+  const gapAlerts = gaps.filter((g) => g.remaining < g.need);
 
   const rows =
     recent.results
@@ -492,7 +498,7 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
       (l) =>
         `<tr><td class="mono">${e(l.code)}</td><td>${e(l.kind === "episode" ? "推广" : "APP")}</td>` +
         `<td>${e(l.account_name ?? "-")}</td><td class="mono muted">/l/${e(l.code)}</td>` +
-        `<td>${l.clicks}</td>` +
+        `<td><strong>${l.clicks}</strong></td><td>${l.today_clicks}</td>` +
         `<td><a class="btn sm" href="/l/${e(l.code)}" target="_blank" rel="noopener">打开</a></td></tr>`,
     )
     .join("");
@@ -611,9 +617,25 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
     <div class="tile"><div class="k">待发布</div><div class="v">${planStat.draft}</div></div>
     <div class="tile"><div class="k">已发布</div><div class="v">${planStat.published}</div></div>
     <div class="tile"><div class="k">失败</div><div class="v">${planStat.failed}</div></div>
+    <div class="tile"><div class="k">素材缺口</div><div class="v"${gapAlerts.length ? ' style="color:var(--red)"' : ""}>${gapAlerts.length}</div></div>
   </div>
-  <div class="actions"><a class="btn sm" href="/queue">去发布队列</a></div>
+  <div class="actions"><a class="btn sm" href="/queue">去发布队列</a><a class="btn sm" href="/account-plans">查看运营计划</a></div>
 </div>
+${gapAlerts.length
+  ? `<div class="card" style="border-color:var(--red)">
+  <h2>素材缺口预警</h2>
+  <div class="muted" style="font-size:12px;margin-bottom:8px">以下账号按当前计划未来 7 天需要的内容超过可追更集数，需尽快补充素材或调整模板。</div>
+  <table><thead><tr><th>账号</th><th>机器</th><th>可追更</th><th>7 天需求</th><th>缺口</th></tr></thead><tbody>` +
+  gapAlerts
+    .map(
+      (g) =>
+        `<tr><td>${e(g.account_name)}</td><td class="mono">${e(g.machine || "-")}</td>` +
+        `<td>${g.remaining}</td><td>${g.need}</td>` +
+        `<td style="color:var(--red)">${Math.max(0, g.need - g.remaining)}</td></tr>`,
+    )
+    .join("") +
+  `</tbody></table></div>`
+  : ""}
 <div class="card" id="machines">
   <h2>客户端机器</h2>
   <div class="muted" style="font-size:12px;margin-bottom:8px">账号 / 待发 / 今日已发 / 失败由服务端实时统计；版本、FB 网络、最近错误与在线状态来自客户端上报（5 分钟一次，10 分钟内算在线）。</div>
@@ -653,9 +675,10 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
       <div class="muted" style="font-size:12px;margin-top:8px">每个主页使用独立短链，点击自动归因到该主页。</div>
     </div>
     <div class="card">
-      <h2>短链（点击归因）</h2>
-      <table><thead><tr><th>代码</th><th>类型</th><th>归属主页</th><th>路径</th><th>点击</th><th></th></tr></thead>
+      <h2>短链点击排行</h2>
+      <table><thead><tr><th>代码</th><th>类型</th><th>归属主页</th><th>路径</th><th>累计点击</th><th>今日</th><th></th></tr></thead>
       <tbody>${linkRows}</tbody></table>
+      <div class="muted" style="font-size:12px;margin-top:8px">按累计点击倒序，最多展示 20 条；点击由短链入口实时入库。</div>
     </div>
   </div>
   <div>
@@ -1518,6 +1541,12 @@ export function viewSettings(
     last_seen_at: string;
     created_at: string;
   }> = [],
+  alerts: {
+    webhook: string;
+    notify_offline: number;
+    notify_fail: number;
+    offline_minutes: number;
+  } = { webhook: "", notify_offline: 1, notify_fail: 1, offline_minutes: 20 },
 ): string {
   const body = `
 ${banner()}
@@ -1584,6 +1613,30 @@ ${banner()}
       <div><label>状态上报间隔（秒）</label><input name="report_interval_sec" type="number" min="60" max="3600" value="${policy.report_interval_sec}"></div>
     </div>
     <div class="actions"><button class="btn primary" type="submit">保存策略</button></div>
+  </form>
+</div>
+<div class="card">
+  <h2>告警通知（Webhook）</h2>
+  <div class="sub">支持飞书 / 钉钉 / 企业微信群机器人地址。机器超时未上报、账号连续失败被暂停时会推送一条文本消息。</div>
+  <form method="post" action="/settings/alerts">
+    <div class="formrow">
+      <div style="grid-column:1/3"><label>群机器人 Webhook</label>
+        <input name="webhook" value="${e(alerts.webhook)}" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."></div>
+      <div><label>离线判定（分钟）</label>
+        <input name="offline_minutes" type="number" min="5" max="1440" value="${alerts.offline_minutes}"></div>
+    </div>
+    <div class="formrow">
+      <div style="grid-column:1/3;display:flex;gap:24px;align-items:center">
+        <label style="margin:0;text-transform:none;color:var(--txt)">
+          <input type="checkbox" name="notify_offline" value="1"${alerts.notify_offline ? " checked" : ""}> 机器离线告警</label>
+        <label style="margin:0;text-transform:none;color:var(--txt)">
+          <input type="checkbox" name="notify_fail" value="1"${alerts.notify_fail ? " checked" : ""}> 账号连续失败 / 暂停告警</label>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn primary" type="submit">保存告警设置</button>
+      <button class="btn" type="submit" name="test" value="1">保存并发送测试</button>
+    </div>
   </form>
 </div>
 <div class="card">
@@ -1739,6 +1792,7 @@ export function viewManual(user: User): string {
           <tr><td>今日发布包</td><td class="mono">/package</td><td>集中下载视频、复制文案、打开 Facebook，用于人工补发与备份</td></tr>
           <tr><td>设置</td><td class="mono">/settings</td><td>API Token、发布策略、客户端机器凭证、邀请码与密码</td></tr>
           <tr><td>运行日志</td><td class="mono">/logs</td><td>按机器与时间查看客户端运行日志，保留 30 天</td></tr>
+          <tr><td>操作审计</td><td class="mono">/audit</td><td>关键操作留痕：策略、模板、账号计划、手动发布、机器凭证</td></tr>
           <tr><td>用户管理</td><td class="mono">/admin/users</td><td>仅管理员：创建/停用用户、重置密码、查看全局邀请码</td></tr>
           <tr><td>客户端下载</td><td class="mono">/download</td><td>选剧程序（拉取+上传素材）与发布程序（发布+日志）</td></tr>
         </tbody>
@@ -1797,6 +1851,7 @@ export function viewManual(user: User): string {
         <li>系统会自动识别剧集语言并写入语言字段，剧卡片、详情页、发布包与导出文本都会带上语言。</li>
         <li>官方推广文案随拉取自动写入，作为生成帖文文案的基础；可在剧集详情页人工修订。</li>
         <li>在页面手动上传或扫描素材时，上传接口必须携带有效的 <span class="mono">X-Api-Token</span> 请求头。</li>
+        <li>上传去重：客户端先查询服务端是否已有同名同大小文件，命中时只补元数据、不再传输文件；服务端返回对象大小不一致时会自动回退完整上传。</li>
       </ul>
 
       <h3 id="m-queue">3.3 发布队列</h3>
@@ -1851,6 +1906,8 @@ export function viewManual(user: User): string {
         <li>管理员可创建子用户、停用账号、重置密码；所有业务数据按用户完全隔离，子用户看不到他人数据。</li>
         <li>「客户端机器凭证」列出每台机器的机器名、最近 IP、实例 ID 与最近上报时间；可重置单台机器 Token（客户端会自动重新注册）或移除记录。</li>
         <li>多台客户端共用同一个 API Token，靠机器名区分。机器名必须唯一，同名不同实例会注册失败（409）。</li>
+        <li>告警通知：在「设置 → 告警通知」填写飞书/钉钉/企业微信群机器人 Webhook，可设置机器离线判定分钟；机器超过该时长未上报、账号连续失败被暂停时会推送消息。首次可点「保存并发送测试」验证。</li>
+        <li>操作审计：<span class="mono">/audit</span> 记录策略修改、计划模板增删改、账号计划暂停/恢复、手动发布、机器凭证重置等关键操作，含操作人、对象、详情与 IP。</li>
       </ul>
 
       <h3 id="m-client">3.8 客户端（选剧程序 / 发布程序）</h3>
@@ -1891,6 +1948,8 @@ export function viewManual(user: User): string {
           <tr><td>手动发布提示不在发布时段</td><td>手动发布按云电脑本机时区判断，不是模板的市场时区</td><td>核对本机时区与策略时段；以运营计划页显示的市场时间为准，或改用自动任务</td></tr>
           <tr><td>看板机器数据与客户端不一致</td><td>旧版看板显示客户端本地上报值</td><td>服务端升级后账号/待发/已发/失败均由服务端统计，刷新即可</td></tr>
           <tr><td>大视频上传失败</td><td>单次请求体上限约 100MB</td><td>压缩视频或使用客户端本地上传与发布</td></tr>
+          <tr><td>重复上传同一部剧很慢</td><td>旧客户端不做去重</td><td>升级到 2026-12-11.1 及以上；服务端已有同大小文件时会跳过传输</td></tr>
+          <tr><td>收不到离线/失败告警</td><td>未配置 Webhook、开关关闭，或机器一直在正常上报</td><td>在「设置 → 告警通知」填写 Webhook 并勾选对应开关，点「保存并发送测试」验证</td></tr>
           <tr><td>发布后账号被限流或要求验证</td><td>操作频率过高或环境异常</td><td>立即暂停自动化，按养号规范降频并人工完成验证</td></tr>
         </tbody>
       </table>
@@ -2195,6 +2254,9 @@ export async function viewAccountPlans(env: Env, user: User, note = ""): Promise
     .bind(user.id, today)
     .all<{ account_id: number; c: number }>();
   const publishedMap = new Map(published.results.map((r) => [r.account_id, r.c]));
+  const gapMap = new Map(
+    (await computeMaterialGaps(db, env.ASSETS, user.id)).map((g) => [g.account_id, g]),
+  );
 
   const tzNames = new Map(PUBLISH_TIMEZONES);
   const rows =
@@ -2209,6 +2271,7 @@ export async function viewAccountPlans(env: Env, user: User, note = ""): Promise
           accountDailyLimitOn(policy, a.created_at, today),
         );
         const done = publishedMap.get(a.id) ?? 0;
+        const gap = gapMap.get(a.id);
         const tz = a.template_tz || "Asia/Shanghai";
         const nextBj = a.next_auto_at || "";
         const nextMarket = nextBj ? beijingToMarketText(nextBj, tz) : "";
@@ -2231,11 +2294,14 @@ export async function viewAccountPlans(env: Env, user: User, note = ""): Promise
           `<button class="btn sm" type="submit" name="action" value="generate">生成明日</button>` +
           `</form></td>` +
           `<td class="mono">${done}/${Math.max(0, target)}<div class="muted" style="font-size:11px">第 ${planDayNo(start, today)} 天</div></td>` +
-          `<td class="mono">${nextBj ? `${e(nextMarket)}<div class="muted" style="font-size:11px">北京 ${e(nextBj.replace("T", " ").slice(5, 16))}</div>` : "待生成"}</td></tr>`
+          `<td class="mono">${nextBj ? `${e(nextMarket)}<div class="muted" style="font-size:11px">北京 ${e(nextBj.replace("T", " ").slice(5, 16))}</div>` : "待生成"}</td>` +
+          `<td class="mono"${gap && gap.remaining < gap.need ? ' style="color:var(--red)"' : ""}>` +
+          `${gap ? `${gap.remaining}/${gap.need}` : "-"}` +
+          `${gap && gap.remaining < gap.need ? '<div class="muted" style="font-size:11px;color:var(--red)">需补素材</div>' : ""}</td></tr>`
         );
       })
       .join("") ||
-    '<tr><td colspan="5" class="muted">还没有 Facebook 账号，先在「主页账号」新增或由客户端同步。</td></tr>';
+    '<tr><td colspan="6" class="muted">还没有 Facebook 账号，先在「主页账号」新增或由客户端同步。</td></tr>';
 
   const body = `
 <h1>账号运营计划</h1>
@@ -2253,7 +2319,7 @@ ${note ? `<div class="card" style="border-color:var(--gold)">${e(note)}</div>` :
 <div class="card">
   <h2>账号计划</h2>
   <div style="overflow-x:auto">
-  <table><thead><tr><th>账号</th><th>状态</th><th>计划模板 / 开始日期</th><th>今日完成/目标</th><th>下一条自动任务</th></tr></thead>
+  <table><thead><tr><th>账号</th><th>状态</th><th>计划模板 / 开始日期</th><th>今日完成/目标</th><th>下一条自动任务</th><th>素材（剩余/7天需求）</th></tr></thead>
   <tbody>${rows}</tbody></table>
   </div>
 </div>
@@ -2266,6 +2332,7 @@ ${note ? `<div class="card" style="border-color:var(--gold)">${e(note)}</div>` :
     <li>模板选「指定剧集」时只在勾选的剧内追更；切换模板会清掉尚未发布的自动任务并立即重排。</li>
     <li>账号在策略中被暂停时，计划仍会排期但不下发；失败任务保持待重试。</li>
     <li>人工在「发布队列」建的计划优先占用当日名额，自动计划会自动扣减，避免超发。</li>
+    <li>「素材」列显示剩余可追更条数 / 未来 7 天计划需求；标红表示素材不足，需要及时补剧或调整模板。</li>
   </ul>
 </div>
 <script>
@@ -2384,4 +2451,63 @@ ${banner()}
 </div>
 `;
   return page("运行日志", "/logs", body, user);
+}
+
+// ---------------------------------------------------------------- 操作审计
+export async function viewAudit(
+  env: Env,
+  user: User,
+  params: URLSearchParams,
+): Promise<string> {
+  const q = (params.get("q") ?? "").trim();
+  const where = ["user_id=?"];
+  const binds: unknown[] = [user.id];
+  if (q) {
+    where.push("(action LIKE ? OR target LIKE ? OR detail LIKE ?)");
+    binds.push(`%${q}%`, `%${q}%`, `%${q}%`);
+  }
+  const clause = where.join(" AND ");
+  const rows = await env.DB.prepare(
+    `SELECT actor,action,target,detail,ip,created_at FROM audit_logs WHERE ${clause}` +
+      " ORDER BY id DESC LIMIT 300",
+  )
+    .bind(...binds)
+    .all<{
+      actor: string;
+      action: string;
+      target: string;
+      detail: string;
+      ip: string;
+      created_at: string;
+    }>();
+
+  const trs =
+    rows.results
+      .map(
+        (r) =>
+          `<tr><td class="mono">${e(fmtOrDash(r.created_at.replace("T", " ").slice(0, 19)))}</td>` +
+          `<td>${e(r.actor || "-")}</td><td><strong>${e(r.action)}</strong></td>` +
+          `<td class="mono">${e(r.target || "-")}</td>` +
+          `<td class="muted" style="max-width:420px">${e(r.detail || "-")}</td>` +
+          `<td class="mono">${e(r.ip || "-")}</td></tr>`,
+      )
+      .join("") || '<tr><td colspan="6" class="muted">还没有审计记录。</td></tr>';
+
+  const body = `
+<h1>操作审计</h1>
+<div class="sub">记录策略修改、计划模板增删改、账号计划暂停/恢复、手动发布、机器凭证管理等关键操作，最多展示最近 300 条。</div>
+<div class="card">
+  <form method="get" action="/audit">
+    <div class="formrow">
+      <div style="grid-column:1/4"><label>关键词</label><input name="q" value="${e(q)}" placeholder="发布 / 模板 / 账号名"></div>
+    </div>
+    <div class="actions"><button class="btn primary" type="submit">查询</button>
+      <a class="btn" href="/audit">重置</a></div>
+  </form>
+</div>
+<div class="card nopad">
+  <table><thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>对象</th><th>详情</th><th>IP</th></tr></thead>
+  <tbody>${trs}</tbody></table>
+</div>`;
+  return page("操作审计", "/audit", body, user);
 }

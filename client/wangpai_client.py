@@ -45,7 +45,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-10.5"
+CLIENT_VERSION = "2026-12-11.1"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -2064,10 +2064,29 @@ class App:
         except Exception as exc:
             messagebox.showerror("打开素材目录", str(exc))
 
+    def _asset_exists(self, drama: str, name: str, size: int) -> bool:
+        """服务端已有同名且大小一致的对象时返回 True（老服务端无接口则返回 False）。"""
+        try:
+            res = self._api_request(
+                "GET",
+                "/api/assets/stat?" + urllib.parse.urlencode({"drama": drama, "name": name}),
+                timeout=15,
+            )
+        except Exception:
+            return False
+        if not res.get("exists"):
+            return False
+        try:
+            return int(res.get("size") or 0) == size
+        except Exception:
+            return False
+
     def _upload_file(self, drama: str, path: Path, kind: str, sort: int,
                      meta: dict, with_meta: bool) -> tuple[bool, str]:
-        if path.stat().st_size > 95 * 1024 * 1024:
+        size = path.stat().st_size
+        if size > 95 * 1024 * 1024:
             return False, "文件超过 95MB，请手动压缩后上传"
+        self._last_upload_reused = False
         primary = "1" if (kind == "image" or sort == 1) else "0"
         params = {"drama": drama, "name": path.name, "primary": primary}
         if kind == "episode" and sort > 0:
@@ -2083,7 +2102,9 @@ class App:
             ".webp": "image/webp", ".mp4": "video/mp4", ".mov": "video/quicktime",
             ".webm": "video/webm",
         }.get(path.suffix.lower(), "application/octet-stream")
-        data = path.read_bytes()
+        # 服务端已有同名同大小文件时只补元数据，不再重复传输（省上行带宽）
+        reuse = self._asset_exists(drama, path.name, size)
+        data = None if reuse else path.read_bytes()
         last = ""
         for attempt in range(3):
             try:
@@ -2091,8 +2112,9 @@ class App:
             except Exception as exc:
                 return False, str(exc)[:160]
             try:
+                req_url = url + ("&reuse=1&size=%d" % size if reuse else "")
                 req = urllib.request.Request(
-                    url, data=data, method="POST",
+                    req_url, data=(b"" if reuse else data), method="POST",
                     headers={"User-Agent": UA, "X-Api-Token": token,
                              "Content-Type": content_type},
                 )
@@ -2103,9 +2125,15 @@ class App:
                 res = json.loads(raw) if raw.strip() else {}
                 if res.get("error"):
                     raise RuntimeError(str(res["error"]))
+                self._last_upload_reused = reuse
                 return True, ""
             except urllib.error.HTTPError as exc:
                 last = f"HTTP {exc.code}"
+                if exc.code == 409 and reuse:
+                    # 服务端对象缺失或大小不一致，回退为完整上传
+                    reuse = False
+                    data = path.read_bytes()
+                    continue
                 if exc.code in (401, 403):
                     self._reset_client_token()
                 if attempt < 2:
@@ -2146,7 +2174,10 @@ class App:
             rec["error"] = "" if ok else err
             if ok:
                 first_uploaded = True
-                self.log(f"[{drama}] 已上传 {item['name']}（{human_size(item['size'])}）")
+                if getattr(self, "_last_upload_reused", False):
+                    self.log(f"[{drama}] 服务端已有 {item['name']}，跳过重复上传")
+                else:
+                    self.log(f"[{drama}] 已上传 {item['name']}（{human_size(item['size'])}）")
             else:
                 all_ok = False
                 self.log(f"[{drama}] 上传失败 {item['name']}：{err}")

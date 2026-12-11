@@ -55,12 +55,14 @@ flowchart LR
 
 | 模块 | 说明 |
 | --- | --- |
-| 看板 | KPI、今日发布、发布计划概览、机器状态（含 IP/在线/计划完成度）、客户端主页，180 秒自动局部刷新，支持全屏与字号缩放 |
+| 看板 | KPI、今日发布、发布计划概览、短链点击排行、素材缺口预警、机器状态（含 IP/在线/计划完成度）、客户端主页，180 秒自动局部刷新，支持全屏与字号缩放 |
 | 剧集 | 素材列表、详情、多集视频、短链（剧集短链 + APP 短链）、文案 |
 | 主页账号 | 仅管理 Facebook 主页与个人主页；按机器归属，支持批量同步 |
 | 发布队列 | 人工计划、逐条发布/失败重试、发布到 Facebook |
-| 运营计划 | 多套计划模板（阶段、时段、发布时区、全部/指定剧集），账号选择模板后每日自动生成次日任务 |
+| 运营计划 | 多套计划模板（阶段、时段、发布时区、全部/指定剧集），账号选择模板后每日自动生成次日任务；展示素材剩余与 7 天需求 |
 | 发布策略 | 发布时段、每日上限、间隔抖动、新号限额、连续失败暂停与冷却、上报间隔，客户端不可覆盖 |
+| 告警通知 | 群机器人 Webhook（飞书/钉钉/企微），机器离线超时、账号连续失败暂停时推送 |
+| 操作审计 | 记录策略修改、模板增删改、账号计划暂停/恢复、手动发布、机器凭证管理等关键操作 |
 | 运行日志 | 客户端日志上传，按机器/时间筛选，保留 30 天，自动清屏前强制上传 |
 | 机器凭证 | 每台客户端独立 Token，同名机器不同实例注册返回 409，记录最近 IP |
 | 下载页 | 发布程序/选剧程序安装包、`version.json` 自动更新清单 |
@@ -78,6 +80,7 @@ flowchart LR
 - 单文件 Python/Tkinter，PyInstaller onefile 打包。
 - Playwright 持久化浏览器环境，每个主页可复用同一环境目录。
 - 机器级凭证：首次用主 API Token 注册，换取独立机器 Token；重置后自动重新注册。
+- 上传去重：上传前查询服务端同名同大小素材，命中则只补元数据、跳过文件传输，节省上行带宽。
 - 日志：本地 `.state/logs/*.log` + `pending.jsonl`，批量上传成功后才清除待传队列；界面 2000 行自动清屏。
 - 自动更新：按角色读取 `version.json` 的 `publish` / `pull` 条目。
 
@@ -94,7 +97,7 @@ flowchart LR
 │   │   ├── views.ts            # 服务端渲染页面与内置手册
 │   │   ├── planner.ts          # AI 规划文案
 │   │   └── auth.ts             # 会话、Token 与用户
-│   ├── migrations/             # D1 迁移（0001–0017）
+│   ├── migrations/             # D1 迁移（0001–0018）
 │   ├── scripts/upload-assets.mjs
 │   ├── wrangler.jsonc
 │   └── package.json
@@ -201,10 +204,10 @@ downloads/version.json
 
 ```json
 {
-  "version": "2026-12-10.5",
+  "version": "2026-12-11.1",
   "notes": "更新说明",
-  "publish": { "version": "2026-12-10.5", "notes": "...", "url": "/download/wangpai-publish.exe" },
-  "pull": { "version": "2026-12-10.5", "notes": "...", "url": "/download/wangpai-pull.exe" }
+  "publish": { "version": "2026-12-11.1", "notes": "...", "url": "/download/wangpai-publish.exe" },
+  "pull": { "version": "2026-12-11.1", "notes": "...", "url": "/download/wangpai-pull.exe" }
 }
 ```
 
@@ -241,7 +244,8 @@ downloads/version.json
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/api/assets/upload` | 上传素材（需用户 API Token） |
+| POST | `/api/assets/upload` | 上传素材（需用户 API Token）；`reuse=1` 时仅复用已有对象并补元数据 |
+| GET | `/api/assets/stat` | 查询服务端是否已有同名素材及大小（上传去重） |
 | GET | `/api/agent/jobs` | 领取发布任务（需机器 Token） |
 | POST | `/api/agent/bind` | 绑定账号到机器 |
 | POST | `/api/agent/result` | 上报发布结果 |
