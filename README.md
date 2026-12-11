@@ -272,3 +272,11 @@ downloads/version.json
 - 数据库变更一律新增 `cf/migrations/00xx_*.sql`，不要改动已应用的迁移。
 - 页面使用服务端渲染（`views.ts`），不引入前端框架；交互脚本保持原生 JS。
 - 客户端保持单文件主程序，新增功能按 `APP_ROLE` 区分选剧/发布两种模式。
+
+---
+
+## 许可证
+
+本项目采用 **GNU Affero General Public License v3.0**（`AGPL-3.0-only`），完整文本见 [LICENSE](LICENSE)。
+
+允许使用、修改和分发；如果修改后的程序通过网络向用户提供服务，必须按 AGPL-3.0 向这些用户提供对应源代码。
