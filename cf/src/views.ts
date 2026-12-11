@@ -484,7 +484,8 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
     const t = new Date(iso).getTime();
     return Number.isFinite(t) ? (Date.now() - t) / 60000 : 99999;
   };
-  const onlineMachines = machines.results.filter((r) => machineAgeMin(r.updated_at) <= 10).length;
+  const shownMachines = machines.results.filter((r) => machineAgeMin(r.updated_at) <= 48 * 60);
+  const onlineMachines = shownMachines.filter((r) => machineAgeMin(r.updated_at) <= 10).length;
 
   const policy = await getPublishPolicy(db, userId);
   const accountPlanRows = await db
@@ -559,11 +560,14 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
       .join("") || '<tr><td colspan="3" class="muted">还没有登记剧集。</td></tr>';
 
   const machineRows =
-    machines.results
+    shownMachines
       .map((r) => {
         const age = machineAgeMin(r.updated_at);
         const state = age <= 10 ? ["on", "在线"] : age <= 30 ? ["warn", "延迟"] : ["off", "离线"];
-        const err = r.last_error || "-";
+        const offline = age > 30;
+        const stale = "机器已离线，过期上报信息已清空";
+        const speed = offline ? "" : r.speed;
+        const err = offline ? "" : r.last_error;
         return (
           `<tr><td>${e(r.machine)}<div class="muted mono">${e(r.role || "publish")}</div></td>` +
           `<td><span class="dot ${state[0]}"></span>${state[1]}</td>` +
@@ -571,8 +575,8 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
           `<td class="mono">${e(r.last_ip || "-")}</td>` +
           `<td>${r.accounts}</td><td>${r.pending}</td><td>${r.published_today}</td>` +
           `<td>${r.published_today}/${planTargets.get(r.machine) ?? 0}</td><td>${r.failed}</td>` +
-          `<td class="muted" style="max-width:220px" title="${e(r.speed)}">${e(r.speed || "-")}</td>` +
-          `<td class="muted" style="max-width:260px" title="${e(err)}">${e(err.slice(0, 50))}</td>` +
+          `<td class="muted" style="max-width:220px" title="${e(speed || stale)}">${e(speed || (offline ? "已清空" : "-"))}</td>` +
+          `<td class="muted" style="max-width:260px" title="${e(err || stale)}">${e(err ? err.slice(0, 50) : offline ? "已清空" : "-")}</td>` +
           `<td class="mono">${e(fmtOrDash(r.updated_at))}</td></tr>`
         );
       })
@@ -580,8 +584,9 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
     '<tr><td colspan="12" class="muted">还没有客户端上报，启动客户端后约 10 秒出现。</td></tr>';
 
   const clientPageRows =
-    machines.results
+    shownMachines
       .flatMap((m) => {
+        if (machineAgeMin(m.updated_at) > 30) return [];
         let list: Array<{ name?: string; url?: string; platform?: string; status?: string }> = [];
         try {
           const parsed = JSON.parse(m.pages || "[]");
@@ -707,6 +712,7 @@ ${gapAlerts.length
   <table><thead><tr><th>机器</th><th>状态</th><th>版本</th><th>IP</th><th>账号</th><th>待发</th><th>今日已发</th><th>计划</th><th>失败</th><th>FB 网络</th><th>最近错误</th><th>更新时间</th></tr></thead>
   <tbody>${machineRows}</tbody></table>
   </div>
+  <div class="muted" style="font-size:11px;margin-top:6px">离线超过 30 分钟的机器不再展示旧的网络与错误信息；超过 48 小时未上报的机器自动隐藏。</div>
 </div>
 </div>
 </section>

@@ -2309,6 +2309,11 @@ app.post("/client/report", async (c) => {
   await c.env.DB.prepare("UPDATE clients SET last_ip=?, last_seen_at=? WHERE id=?")
     .bind(ip, now, client.id)
     .run();
+  // 超过 48 小时未上报的状态视为过期，直接清理
+  const staleBefore = new Date(Date.now() - 48 * 3600_000).toISOString();
+  await c.env.DB.prepare("DELETE FROM client_status WHERE user_id=? AND datetime(updated_at) < datetime(?)")
+    .bind(user.id, staleBefore)
+    .run();
   await checkOfflineAlerts(c.env, user.id);
   return c.json({ ok: true, machine });
 });
