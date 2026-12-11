@@ -1579,9 +1579,6 @@ export function viewLogin(error?: string): string {
   <div class="sub" style="margin:14px 0 0;font-size:12px">
     还没有账号？<a href="/register" style="color:var(--gold)">使用邀请码注册</a>
   </div>
-  <div class="sub" style="margin:8px 0 0;font-size:12px">
-    还没有客户端？<a href="/download" style="color:var(--gold)">下载桌面客户端</a>
-  </div>
 </div>`;
   return page("登录", "", body, null);
 }
