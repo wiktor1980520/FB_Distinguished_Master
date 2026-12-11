@@ -2278,14 +2278,19 @@ app.post("/client/report", async (c) => {
     })
     .filter((p) => p.name || p.url);
   const now = new Date().toISOString();
+  const cf = (c.req.raw as Request & { cf?: { country?: string; city?: string; colo?: string } }).cf;
+  const lastCountry = clipText(cf?.country, 8);
+  const lastCity = clipText(cf?.city, 80);
+  const lastColo = clipText(cf?.colo, 8);
   await c.env.DB.prepare(
-    "INSERT INTO client_status(client_id,machine,version,accounts,pending,published_today,failed,speed,last_error,last_publish_at,updated_at,pages,role,user_id,instance_id,last_ip)" +
-      " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)" +
+    "INSERT INTO client_status(client_id,machine,version,accounts,pending,published_today,failed,speed,last_error,last_publish_at,updated_at,pages,role,user_id,instance_id,last_ip,last_country,last_city,last_colo)" +
+      " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)" +
       " ON CONFLICT(client_id) DO UPDATE SET machine=excluded.machine, version=excluded.version, accounts=excluded.accounts," +
       " pending=excluded.pending, published_today=excluded.published_today, failed=excluded.failed," +
       " speed=excluded.speed, last_error=excluded.last_error, last_publish_at=excluded.last_publish_at," +
       " updated_at=excluded.updated_at, pages=excluded.pages, role=excluded.role," +
-      " user_id=excluded.user_id, instance_id=excluded.instance_id, last_ip=excluded.last_ip",
+      " user_id=excluded.user_id, instance_id=excluded.instance_id, last_ip=excluded.last_ip," +
+      " last_country=excluded.last_country, last_city=excluded.last_city, last_colo=excluded.last_colo",
   )
     .bind(
       client.id,
@@ -2304,6 +2309,9 @@ app.post("/client/report", async (c) => {
       user.id,
       client.instance_id,
       ip,
+      lastCountry,
+      lastCity,
+      lastColo,
     )
     .run();
   await c.env.DB.prepare("UPDATE clients SET last_ip=?, last_seen_at=? WHERE id=?")

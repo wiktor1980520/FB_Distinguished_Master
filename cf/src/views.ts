@@ -451,7 +451,7 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
   const machines = await db
     .prepare(
       "SELECT cs.machine, cs.version, cs.speed, cs.last_error, cs.last_publish_at," +
-        " cs.updated_at, cs.pages, cs.role, cs.last_ip," +
+        " cs.updated_at, cs.pages, cs.role, cs.last_ip, cs.last_country, cs.last_city, cs.last_colo," +
         " (SELECT COUNT(*) FROM accounts a WHERE a.user_id=cs.user_id AND a.machine=cs.machine" +
         "   AND a.status='active') AS accounts," +
         " (SELECT COUNT(*) FROM posts p JOIN accounts a ON p.account_id=a.id" +
@@ -479,6 +479,9 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
       pages: string;
       role: string;
       last_ip: string;
+      last_country: string;
+      last_city: string;
+      last_colo: string;
     }>();
   const machineAgeMin = (iso: string): number => {
     const t = new Date(iso).getTime();
@@ -568,11 +571,17 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
         const stale = "机器已离线，过期上报信息已清空";
         const speed = offline ? "" : r.speed;
         const err = offline ? "" : r.last_error;
+        const place = [r.last_country, r.last_city].filter(Boolean).join(" · ");
+        const location = offline
+          ? ""
+          : `${place}${place && r.last_colo ? " / " : ""}${r.last_colo}`;
         return (
           `<tr><td>${e(r.machine)}<div class="muted mono">${e(r.role || "publish")}</div></td>` +
           `<td><span class="dot ${state[0]}"></span>${state[1]}</td>` +
           `<td class="mono">${e(r.version || "-")}</td>` +
-          `<td class="mono">${e(r.last_ip || "-")}</td>` +
+          `<td class="mono">${e(r.last_ip || "-")}${
+            location ? `<div class="muted" style="font-size:11px">${e(location)}</div>` : ""
+          }</td>` +
           `<td>${r.accounts}</td><td>${r.pending}</td><td>${r.published_today}</td>` +
           `<td>${r.published_today}/${planTargets.get(r.machine) ?? 0}</td><td>${r.failed}</td>` +
           `<td class="muted" style="max-width:220px" title="${e(speed || stale)}">${e(speed || (offline ? "已清空" : "-"))}</td>` +
@@ -709,7 +718,7 @@ ${gapAlerts.length
   <h2>客户端机器</h2>
   <div class="muted" style="font-size:12px;margin-bottom:8px">账号 / 待发 / 今日已发 / 失败由服务端实时统计；版本、FB 网络、最近错误与在线状态来自客户端上报（5 分钟一次，10 分钟内算在线）。</div>
   <div style="overflow-x:auto">
-  <table><thead><tr><th>机器</th><th>状态</th><th>版本</th><th>IP</th><th>账号</th><th>待发</th><th>今日已发</th><th>计划</th><th>失败</th><th>FB 网络</th><th>最近错误</th><th>更新时间</th></tr></thead>
+  <table><thead><tr><th>机器</th><th>状态</th><th>版本</th><th>IP / 位置</th><th>账号</th><th>待发</th><th>今日已发</th><th>计划</th><th>失败</th><th>FB 网络</th><th>最近错误</th><th>更新时间</th></tr></thead>
   <tbody>${machineRows}</tbody></table>
   </div>
   <div class="muted" style="font-size:11px;margin-top:6px">离线超过 30 分钟的机器不再展示旧的网络与错误信息；超过 48 小时未上报的机器自动隐藏。</div>
