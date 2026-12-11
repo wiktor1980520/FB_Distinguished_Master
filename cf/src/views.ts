@@ -1886,6 +1886,7 @@ export function viewManual(user: User): string {
     <a href="#notice">五、注意事项</a>
     <a href="#fb">六、Facebook 养号规范</a>
     <a href="#checklist">七、检查清单</a>
+    <a href="#license">八、开源协议与版权</a>
   </aside>
   <div>
     <div class="docsec" id="overview">
@@ -1895,7 +1896,7 @@ export function viewManual(user: User): string {
       <table>
         <thead><tr><th>模块</th><th>路径</th><th>用途</th></tr></thead>
         <tbody>
-          <tr><td>运营看板</td><td class="mono">/</td><td>点击与发布数据、发布计划概览、客户端机器状态；全屏宽度左右两屏翻页，支持自动刷新、全屏与字号缩放</td></tr>
+          <tr><td>运营看板</td><td class="mono">/</td><td>点击与发布数据、发布计划概览、客户端机器状态（含 IP/位置与离线清理）；全屏宽度左右两屏翻页，支持自动刷新、全屏与字号缩放</td></tr>
           <tr><td>主页账号</td><td class="mono">/accounts</td><td>登记 Facebook 主页与个人主页，查看所属机器与账号短链</td></tr>
           <tr><td>剧集素材</td><td class="mono">/episodes</td><td>管理剧集、封面、视频、语言、官方推广文案与素材扫描</td></tr>
           <tr><td>发布队列</td><td class="mono">/queue</td><td>为「账号 × 剧集」建计划、生成文案、发布或标记</td></tr>
@@ -1962,6 +1963,7 @@ export function viewManual(user: User): string {
         <li>官方推广文案随拉取自动写入，作为生成帖文文案的基础；可在剧集详情页人工修订。</li>
         <li>在页面手动上传或扫描素材时，上传接口必须携带有效的 <span class="mono">X-Api-Token</span> 请求头。</li>
         <li>上传去重：客户端先查询服务端是否已有同名同大小文件，命中时只补元数据、不再传输文件；服务端返回对象大小不一致时会自动回退完整上传。</li>
+        <li>剧集支持下线：在剧集详情页点「下线剧集」后不再生成新任务，未开始的草稿计划会取消，已发布内容保留；需要恢复时点「重新上线」。</li>
       </ul>
 
       <h3 id="m-queue">3.3 发布队列</h3>
@@ -2234,6 +2236,26 @@ export function viewManual(user: User): string {
         <li>回顾违规记录与封号原因，修订养号与发布节奏。</li>
       </ul>
       <div class="docnote">本手册随系统功能更新而调整；遇到未覆盖的问题，先保证账号安全，再排查素材、网络与版本因素。</div>
+    </div>
+
+    <div class="docsec" id="license">
+      <h2>八、开源协议与版权</h2>
+      <p class="lead">本项目采用 GNU Affero General Public License v3.0（AGPL-3.0-only）。</p>
+      <p><strong>版权信息：</strong>Copyright (C) 2026 wiktor1980520。</p>
+      <h3>使用权利</h3>
+      <ul>
+        <li>可以自由使用、修改和分发本项目源代码，包括商业用途。</li>
+        <li>分发时必须保留 AGPL-3.0 协议文本、版权声明与许可证声明。</li>
+      </ul>
+      <h3>主要义务</h3>
+      <ul>
+        <li>修改后的作品继续按 AGPL-3.0 授权，分发时需附完整对应源代码。</li>
+        <li>如果修改后的程序以网络服务方式提供给用户，必须向这些用户提供对应源代码。</li>
+        <li>不得移除或伪造版权、许可证与来源说明。</li>
+      </ul>
+      <h3>免责声明</h3>
+      <p>本软件按“现状”提供，不附带任何明示或默示担保；因使用本软件产生的风险与损失由使用者自行承担。</p>
+      <div class="docnote">完整协议文本见仓库根目录 LICENSE 文件。对外分发或提供在线服务时，请同时保留本页的版权与协议说明。</div>
     </div>
   </div>
 </div>
