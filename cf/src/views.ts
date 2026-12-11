@@ -190,10 +190,10 @@ document.addEventListener('click', function (e) {
 
 (function () {
   var KEY = 'wp_dash_autorefresh';
-  var ZKEY = 'wp_dash_zoom';
+  var ZKEY = 'wp_dash_zoom_v2';
   var LEVELS = [1, 1.25, 1.5, 1.75, 2, 2.5, 3];
-  var zoom = parseFloat(localStorage.getItem(ZKEY) || '2');
-  if (LEVELS.indexOf(zoom) < 0) zoom = 2;
+  var zoom = parseFloat(localStorage.getItem(ZKEY) || '1');
+  if (LEVELS.indexOf(zoom) < 0) zoom = 1;
   var on = localStorage.getItem(KEY) !== '0';
   var total = 180;
   var left = 180;
@@ -580,7 +580,9 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
           `<td><span class="dot ${state[0]}"></span>${state[1]}</td>` +
           `<td class="mono">${e(r.version || "-")}</td>` +
           `<td class="mono">${e(r.last_ip || "-")}${
-            location ? `<div class="muted" style="font-size:11px">${e(location)}</div>` : ""
+            location
+              ? `<div style="font-size:12px;color:#b9c7d8;margin-top:2px">${e(location)}</div>`
+              : ""
           }</td>` +
           `<td>${r.accounts}</td><td>${r.pending}</td><td>${r.published_today}</td>` +
           `<td>${r.published_today}/${planTargets.get(r.machine) ?? 0}</td><td>${r.failed}</td>` +
@@ -639,7 +641,15 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
   const body = `
 <style>
 body{overflow:hidden}
-main.dash-main{max-width:none;padding:8px 16px 6px;display:flex;flex-direction:column;gap:8px;height:calc(100vh - 64px)}
+main.dash-main{max-width:none;padding:8px 16px 6px;display:flex;flex-direction:column;gap:8px;height:calc(100vh - 64px);font-size:18px}
+main.dash-main th,main.dash-main .tag,main.dash-main .badge,main.dash-main .kpi .hint,main.dash-main .tile .k{font-size:14px}
+main.dash-main .mono,main.dash-main .kpi .label,main.dash-main .btn.sm,main.dash-main .envlist li{font-size:15px}
+main.dash-main .sub,main.dash-main .tile .v{font-size:16px}
+main.dash-main h1{font-size:28px}
+main.dash-main h2{font-size:18px}
+main.dash-main .kpi .val{font-size:33px}
+main.dash-main [style*="font-size:11px"]{font-size:14px!important}
+main.dash-main [style*="font-size:12px"]{font-size:15px!important}
 .dash-top{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
 .dash-top h1{margin:0}
 .dash-top .sub{margin:0}
@@ -650,13 +660,12 @@ main.dash-main{max-width:none;padding:8px 16px 6px;display:flex;flex-direction:c
 .dash-main .card{margin:0}
 .dash-main td{padding:6px 8px}
 .dash-main .kpis{margin:0}
-.dash-cols{display:grid;gap:10px;grid-template-columns:.95fr 1.9fr;align-items:start}
 .dash-grid{display:grid;gap:10px;grid-template-columns:repeat(3,1fr);align-items:start}
 .dash-grid .span2{grid-column:span 2}
 .dash-grid .span3{grid-column:span 3}
 .dash-nav{display:flex;align-items:center;justify-content:center;gap:10px;padding:2px 0 0}
 .dash-nav .tag{min-width:60px;text-align:center}
-@media(max-width:1100px){.dash-cols,.dash-grid{grid-template-columns:1fr}.dash-grid .span2,.dash-grid .span3{grid-column:auto}}
+@media(max-width:1100px){.dash-grid{grid-template-columns:1fr}.dash-grid .span2,.dash-grid .span3{grid-column:auto}}
 </style>
 <div class="dash-top">
   <h1>运营看板</h1>
@@ -667,7 +676,7 @@ main.dash-main{max-width:none;padding:8px 16px 6px;display:flex;flex-direction:c
     <button class="btn sm" type="button" data-fs>全屏查看</button>
     <span style="display:inline-flex;gap:6px;align-items:center">
       <button class="btn sm" type="button" data-zoom-out>A−</button>
-      <span class="tag" data-zoom-label>200%</span>
+      <span class="tag" data-zoom-label>100%</span>
       <button class="btn sm" type="button" data-zoom-in>A+</button>
     </span>
   </div>
@@ -698,22 +707,6 @@ main.dash-main{max-width:none;padding:8px 16px 6px;display:flex;flex-direction:c
   </div>
   <div class="actions"><a class="btn sm" href="/queue">去发布队列</a><a class="btn sm" href="/account-plans">查看运营计划</a></div>
 </div>
-<div class="dash-cols">
-${gapAlerts.length
-  ? `<div class="card" style="border-color:var(--red)">
-  <h2>素材缺口预警</h2>
-  <div class="muted" style="font-size:12px;margin-bottom:8px">未来 7 天需求超过可追更集数，需尽快补素材或调整模板。</div>
-  <table><thead><tr><th>账号</th><th>可追更</th><th>7 天需求</th><th>缺口</th></tr></thead><tbody>` +
-  gapAlerts
-    .map(
-      (g) =>
-        `<tr><td>${e(g.account_name)}<div class="muted mono" style="font-size:11px">${e(g.machine || "-")}</div></td>` +
-        `<td>${g.remaining}</td><td>${g.need}</td>` +
-        `<td style="color:var(--red)">${Math.max(0, g.need - g.remaining)}</td></tr>`,
-    )
-    .join("") +
-  `</tbody></table></div>`
-  : '<div class="card"><h2>素材状态</h2><div class="muted" style="font-size:12px">未来 7 天素材充足，无缺口。</div></div>'}
 <div class="card" id="machines">
   <h2>客户端机器</h2>
   <div class="muted" style="font-size:12px;margin-bottom:8px">账号 / 待发 / 今日已发 / 失败由服务端实时统计；版本、FB 网络、最近错误与在线状态来自客户端上报（5 分钟一次，10 分钟内算在线）。</div>
@@ -722,7 +715,21 @@ ${gapAlerts.length
   <tbody>${machineRows}</tbody></table>
   </div>
   <div class="muted" style="font-size:11px;margin-top:6px">离线超过 30 分钟的机器不再展示旧的网络与错误信息；超过 48 小时未上报的机器自动隐藏。</div>
-</div>
+  <div class="hr"></div>
+  <h2>素材状态</h2>
+  ${gapAlerts.length
+    ? `<div class="muted" style="font-size:12px;margin-bottom:8px">未来 7 天需求超过可追更集数，需尽快补素材或调整模板。</div>
+  <table><thead><tr><th>账号</th><th>可追更</th><th>7 天需求</th><th>缺口</th></tr></thead><tbody>` +
+      gapAlerts
+        .map(
+          (g) =>
+            `<tr><td>${e(g.account_name)}<div class="muted mono" style="font-size:11px">${e(g.machine || "-")}</div></td>` +
+            `<td>${g.remaining}</td><td>${g.need}</td>` +
+            `<td style="color:var(--red)">${Math.max(0, g.need - g.remaining)}</td></tr>`,
+        )
+        .join("") +
+      `</tbody></table>`
+    : '<div class="muted" style="font-size:12px">未来 7 天素材充足，无缺口。</div>'}
 </div>
 </section>
 <section class="dash-screen">
