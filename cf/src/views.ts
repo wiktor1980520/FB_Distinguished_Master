@@ -200,7 +200,15 @@ document.addEventListener('click', function (e) {
   function bar() { return document.querySelector('[data-autorefresh]'); }
   function applyZoom() {
     var m = document.querySelector('main');
-    if (m) { m.style.zoom = zoom; m.style.maxWidth = zoom > 1 ? 'none' : ''; }
+    if (m) {
+      m.style.zoom = zoom;
+      m.style.maxWidth = zoom > 1 ? 'none' : '';
+      if (m.classList.contains('dash-main')) {
+        var hd = document.querySelector('header');
+        var hh = hd ? hd.offsetHeight : 60;
+        m.style.height = Math.max(320, (window.innerHeight - hh) / zoom) + 'px';
+      }
+    }
     var b = bar();
     var lb = b && b.querySelector('[data-zoom-label]');
     if (lb) lb.textContent = Math.round(zoom * 100) + '%';
@@ -212,6 +220,27 @@ document.addEventListener('click', function (e) {
     var toggle = b.querySelector('[data-af-toggle]');
     if (label) label.textContent = on ? (left + ' 秒后自动刷新') : '自动刷新已暂停';
     if (toggle) toggle.textContent = on ? '暂停刷新' : '开启刷新';
+  }
+  var pageIdx = 0;
+  var pagerGo = null;
+  function bindPager() {
+    var track = document.querySelector('[data-dash-track]');
+    if (!track) { pagerGo = null; return; }
+    var screens = track.children.length || 1;
+    var label = document.querySelector('[data-dash-label]');
+    var prev = document.querySelector('[data-dash-prev]');
+    var next = document.querySelector('[data-dash-next]');
+    function go(i) {
+      pageIdx = Math.max(0, Math.min(screens - 1, i));
+      track.style.transform = 'translateX(-' + (pageIdx * 100) + '%)';
+      if (label) label.textContent = (pageIdx + 1) + ' / ' + screens;
+      if (prev) prev.disabled = pageIdx === 0;
+      if (next) next.disabled = pageIdx >= screens - 1;
+    }
+    if (prev) prev.onclick = function () { go(pageIdx - 1); };
+    if (next) next.onclick = function () { go(pageIdx + 1); };
+    pagerGo = function (delta) { go(pageIdx + delta); };
+    go(pageIdx);
   }
   function bind() {
     var b = bar();
@@ -243,6 +272,7 @@ document.addEventListener('click', function (e) {
     if (zoomIn) zoomIn.onclick = function () { step(1); };
     applyZoom();
     paint();
+    bindPager();
   }
   // 局部刷新，避免整页 reload 导致全屏退出
   function refresh() {
@@ -264,6 +294,13 @@ document.addEventListener('click', function (e) {
     left = total;
     refresh();
   }, 1000);
+  window.addEventListener('resize', applyZoom);
+  document.addEventListener('keydown', function (ev) {
+    var tag = document.activeElement && document.activeElement.tagName;
+    if (!pagerGo || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+    if (ev.key === 'ArrowRight') { ev.preventDefault(); pagerGo(1); }
+    else if (ev.key === 'ArrowLeft') { ev.preventDefault(); pagerGo(-1); }
+  });
   bind();
 })();
 `;
@@ -331,7 +368,7 @@ export function page(title: string, active: string, body: string, user?: User | 
   <nav>${nav}</nav>
   ${account}
 </header>
-<main>
+<main${active === "/" ? ' class="dash-main"' : ""}>
 ${body}
 </main>
 <script>${JS}</script>
@@ -586,18 +623,44 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
   };
 
   const body = `
-<h1>运营看板</h1>
-<div class="sub">多剧分发 · 短链按「主页 × 剧」归因 · 主页与个人主页均可参与规划</div>
-<div class="livebar" data-autorefresh="180">
-  <span class="tag" data-af-label>180 秒后自动刷新</span>
-  <button class="btn sm" type="button" data-af-toggle>暂停刷新</button>
-  <button class="btn sm" type="button" data-fs>全屏查看</button>
-  <span style="display:inline-flex;gap:6px;align-items:center;margin-left:auto">
-    <button class="btn sm" type="button" data-zoom-out>A−</button>
-    <span class="tag" data-zoom-label>200%</span>
-    <button class="btn sm" type="button" data-zoom-in>A+</button>
-  </span>
+<style>
+body{overflow:hidden}
+main.dash-main{max-width:none;padding:8px 16px 6px;display:flex;flex-direction:column;gap:8px;height:calc(100vh - 64px)}
+.dash-top{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.dash-top h1{margin:0}
+.dash-top .sub{margin:0}
+.dash-top .livebar{margin:0 0 0 auto}
+.dash-view{flex:1;min-height:0;overflow:hidden}
+.dash-track{display:flex;height:100%;transition:transform .35s ease;will-change:transform}
+.dash-screen{flex:0 0 100%;height:100%;overflow-y:auto;padding-right:4px;display:grid;gap:10px;align-content:start}
+.dash-main .card{margin:0}
+.dash-main td{padding:6px 8px}
+.dash-main .kpis{margin:0}
+.dash-cols{display:grid;gap:10px;grid-template-columns:.95fr 1.9fr;align-items:start}
+.dash-grid{display:grid;gap:10px;grid-template-columns:repeat(3,1fr);align-items:start}
+.dash-grid .span2{grid-column:span 2}
+.dash-grid .span3{grid-column:span 3}
+.dash-nav{display:flex;align-items:center;justify-content:center;gap:10px;padding:2px 0 0}
+.dash-nav .tag{min-width:60px;text-align:center}
+@media(max-width:1100px){.dash-cols,.dash-grid{grid-template-columns:1fr}.dash-grid .span2,.dash-grid .span3{grid-column:auto}}
+</style>
+<div class="dash-top">
+  <h1>运营看板</h1>
+  <div class="sub">多剧分发 · 短链按「主页 × 剧」归因 · 主页与个人主页均可参与规划</div>
+  <div class="livebar" data-autorefresh="180">
+    <span class="tag" data-af-label>180 秒后自动刷新</span>
+    <button class="btn sm" type="button" data-af-toggle>暂停刷新</button>
+    <button class="btn sm" type="button" data-fs>全屏查看</button>
+    <span style="display:inline-flex;gap:6px;align-items:center">
+      <button class="btn sm" type="button" data-zoom-out>A−</button>
+      <span class="tag" data-zoom-label>200%</span>
+      <button class="btn sm" type="button" data-zoom-in>A+</button>
+    </span>
+  </div>
 </div>
+<div class="dash-view">
+<div class="dash-track" data-dash-track>
+<section class="dash-screen">
 <div class="kpis">
   <div class="kpi"><div class="label">今日点击</div><div class="val">${s.today_clicks}</div>
     <div class="hint">短链真实入库</div></div>
@@ -610,7 +673,7 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
 </div>
 <div class="card">
   <h2>发布计划概览</h2>
-  <div class="tiles" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr))">
+  <div class="tiles" style="grid-template-columns:repeat(7,1fr)">
     <div class="tile"><div class="k">今日计划</div><div class="v">${planStat.total}</div></div>
     <div class="tile"><div class="k">待生成文案</div><div class="v">${planStat.waiting}</div></div>
     <div class="tile"><div class="k">已生成</div><div class="v">${planStat.generated}</div></div>
@@ -621,21 +684,22 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
   </div>
   <div class="actions"><a class="btn sm" href="/queue">去发布队列</a><a class="btn sm" href="/account-plans">查看运营计划</a></div>
 </div>
+<div class="dash-cols">
 ${gapAlerts.length
   ? `<div class="card" style="border-color:var(--red)">
   <h2>素材缺口预警</h2>
-  <div class="muted" style="font-size:12px;margin-bottom:8px">以下账号按当前计划未来 7 天需要的内容超过可追更集数，需尽快补充素材或调整模板。</div>
-  <table><thead><tr><th>账号</th><th>机器</th><th>可追更</th><th>7 天需求</th><th>缺口</th></tr></thead><tbody>` +
+  <div class="muted" style="font-size:12px;margin-bottom:8px">未来 7 天需求超过可追更集数，需尽快补素材或调整模板。</div>
+  <table><thead><tr><th>账号</th><th>可追更</th><th>7 天需求</th><th>缺口</th></tr></thead><tbody>` +
   gapAlerts
     .map(
       (g) =>
-        `<tr><td>${e(g.account_name)}</td><td class="mono">${e(g.machine || "-")}</td>` +
+        `<tr><td>${e(g.account_name)}<div class="muted mono" style="font-size:11px">${e(g.machine || "-")}</div></td>` +
         `<td>${g.remaining}</td><td>${g.need}</td>` +
         `<td style="color:var(--red)">${Math.max(0, g.need - g.remaining)}</td></tr>`,
     )
     .join("") +
   `</tbody></table></div>`
-  : ""}
+  : '<div class="card"><h2>素材状态</h2><div class="muted" style="font-size:12px">未来 7 天素材充足，无缺口。</div></div>'}
 <div class="card" id="machines">
   <h2>客户端机器</h2>
   <div class="muted" style="font-size:12px;margin-bottom:8px">账号 / 待发 / 今日已发 / 失败由服务端实时统计；版本、FB 网络、最近错误与在线状态来自客户端上报（5 分钟一次，10 分钟内算在线）。</div>
@@ -644,7 +708,11 @@ ${gapAlerts.length
   <tbody>${machineRows}</tbody></table>
   </div>
 </div>
-<div class="card">
+</div>
+</section>
+<section class="dash-screen">
+<div class="dash-grid">
+<div class="card span3">
   <h2>客户端主页（本机登记）</h2>
   <div class="muted" style="font-size:12px;margin-bottom:8px">仅展示各客户端本机登录/创建的主页；要参与服务端规划与发布，需在客户端点「同步账号并绑定本机」。</div>
   <div style="overflow-x:auto">
@@ -652,57 +720,55 @@ ${gapAlerts.length
   <tbody>${clientPageRows}</tbody></table>
   </div>
 </div>
-<div class="grid2">
-  <div>
-    <div class="card">
-      <h2>最近点击</h2>
-      <table><thead><tr><th>平台</th><th>主页</th><th>时间</th><th>地区 / 节点</th><th>User-Agent</th></tr></thead>
-      <tbody>${rows}</tbody></table>
-      <div class="actions">
-        <form method="post" action="/demo/click"><button class="btn" type="submit">模拟一次点击</button></form>
-      </div>
-    </div>
-    <div class="card">
-      <h2>今日发布计划</h2>
-      <table><thead><tr><th>时间</th><th>平台</th><th>主页</th><th>状态</th></tr></thead>
-      <tbody>${planRows}</tbody></table>
-      <div class="actions"><a class="btn" href="/queue">去发布队列</a><a class="btn" href="/package">查看今日发布包</a></div>
-    </div>
-    <div class="card">
-      <h2>按主页归因</h2>
-      <table><thead><tr><th>平台</th><th>主页</th><th>已发布</th><th>点击</th></tr></thead>
-      <tbody>${accRows}</tbody></table>
-      <div class="muted" style="font-size:12px;margin-top:8px">每个主页使用独立短链，点击自动归因到该主页。</div>
-    </div>
-    <div class="card">
-      <h2>短链点击排行</h2>
-      <table><thead><tr><th>代码</th><th>类型</th><th>归属主页</th><th>路径</th><th>累计点击</th><th>今日</th><th></th></tr></thead>
-      <tbody>${linkRows}</tbody></table>
-      <div class="muted" style="font-size:12px;margin-top:8px">按累计点击倒序，最多展示 20 条；点击由短链入口实时入库。</div>
-    </div>
+<div class="card span2">
+  <h2>最近点击</h2>
+  <table><thead><tr><th>平台</th><th>主页</th><th>时间</th><th>地区 / 节点</th><th>User-Agent</th></tr></thead>
+  <tbody>${rows}</tbody></table>
+  <div class="actions">
+    <form method="post" action="/demo/click"><button class="btn sm" type="submit">模拟一次点击</button></form>
   </div>
-  <div>
-    <div class="card">
-      <h2>分剧表现</h2>
-      <table><thead><tr><th>剧集</th><th>已发布</th><th>点击</th></tr></thead>
-      <tbody>${epRows}</tbody></table>
-    </div>
-    <div class="card">
-      <h2>平台 API 接入状态</h2>
-      <ul class="envlist">${envRows}</ul>
-      <div class="hr"></div>
-      <div class="muted" style="font-size:12px">密钥用 <span class="mono">wrangler secret put</span> 配置；当前发布仍走 mock，
-      需要按 Meta Graph / IG Content Publishing 实现适配器调用。</div>
-    </div>
-    <div class="card">
-      <h2>真实素材与链接</h2>
-      <div class="meta muted" style="font-size:12px;line-height:1.9">
-        推广短链：<span class="mono">${e(PROMO_URL)}</span><br>
-        APP 链接：<span class="mono">${e(APP_URL)}</span><br>
-        口令：981146386 · 剧方 28512 · 上游 StardustTV
-      </div>
-    </div>
+</div>
+<div class="card">
+  <h2>今日发布计划</h2>
+  <table><thead><tr><th>时间</th><th>平台</th><th>主页</th><th>状态</th></tr></thead>
+  <tbody>${planRows}</tbody></table>
+  <div class="actions"><a class="btn sm" href="/queue">去发布队列</a><a class="btn sm" href="/package">查看发布包</a></div>
+</div>
+<div class="card">
+  <h2>按主页归因</h2>
+  <table><thead><tr><th>平台</th><th>主页</th><th>已发布</th><th>点击</th></tr></thead>
+  <tbody>${accRows}</tbody></table>
+</div>
+<div class="card span2">
+  <h2>短链点击排行</h2>
+  <table><thead><tr><th>代码</th><th>类型</th><th>归属主页</th><th>路径</th><th>累计点击</th><th>今日</th><th></th></tr></thead>
+  <tbody>${linkRows}</tbody></table>
+</div>
+<div class="card">
+  <h2>分剧表现</h2>
+  <table><thead><tr><th>剧集</th><th>已发布</th><th>点击</th></tr></thead>
+  <tbody>${epRows}</tbody></table>
+</div>
+<div class="card">
+  <h2>平台 API 接入状态</h2>
+  <ul class="envlist">${envRows}</ul>
+</div>
+<div class="card">
+  <h2>真实素材与链接</h2>
+  <div class="meta muted" style="font-size:12px;line-height:1.9">
+    推广短链：<span class="mono">${e(PROMO_URL)}</span><br>
+    APP 链接：<span class="mono">${e(APP_URL)}</span><br>
+    口令：981146386 · 剧方 28512 · 上游 StardustTV
   </div>
+</div>
+</div>
+</section>
+</div>
+</div>
+<div class="dash-nav">
+  <button class="btn sm" type="button" data-dash-prev>← 上一屏</button>
+  <span class="tag" data-dash-label>1 / 2</span>
+  <button class="btn sm" type="button" data-dash-next>下一屏 →</button>
 </div>
 `;
   return page("运营看板", "/", body, user);
@@ -1802,7 +1868,7 @@ export function viewManual(user: User): string {
       <table>
         <thead><tr><th>模块</th><th>路径</th><th>用途</th></tr></thead>
         <tbody>
-          <tr><td>运营看板</td><td class="mono">/</td><td>点击与发布数据、发布计划概览、客户端机器状态；支持自动刷新、全屏与字号缩放</td></tr>
+          <tr><td>运营看板</td><td class="mono">/</td><td>点击与发布数据、发布计划概览、客户端机器状态；全屏宽度左右两屏翻页，支持自动刷新、全屏与字号缩放</td></tr>
           <tr><td>主页账号</td><td class="mono">/accounts</td><td>登记 Facebook 主页与个人主页，查看所属机器与账号短链</td></tr>
           <tr><td>剧集素材</td><td class="mono">/episodes</td><td>管理剧集、封面、视频、语言、官方推广文案与素材扫描</td></tr>
           <tr><td>发布队列</td><td class="mono">/queue</td><td>为「账号 × 剧集」建计划、生成文案、发布或标记</td></tr>
