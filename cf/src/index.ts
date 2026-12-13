@@ -17,7 +17,7 @@ import {
   generatePlanPosts,
   generatePost,
   getPublishPolicy,
-  inPolicyWindow,
+  inPolicyWindowAt,
   generateTodayPosts,
   markPlanPublished,
   markPostPublished,
@@ -735,7 +735,10 @@ app.post("/api/accounts/upsert", async (c) => {
 // ---------------------------------------------------------------- 云端下发任务（Phase 1）
 /** 与 nowTs 同格式（上海时区秒级字符串）偏移若干分钟，用于任务租约。 */
 function tsPlusMinutes(minutes: number): string {
-  return new Date(Date.now() + 8 * 3600_000 + minutes * 60_000).toISOString().slice(0, 19);
+  return new Date(Date.now() + 8 * 3600_000 + minutes * 60_000)
+    .toISOString()
+    .slice(0, 19)
+    .replace("T", " ");
 }
 
 /** 客户端把本机负责的 page_url 绑定到当前机器凭证，后续只下发这些主页的任务。 */
@@ -788,9 +791,6 @@ app.get("/api/agent/jobs", async (c) => {
   const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 1) || 1, 5));
   const requestedDaily = Math.max(0, Math.min(Number(c.req.query("daily") ?? 0) || 0, 50));
   const policy = await getPublishPolicy(c.env.DB, user.id);
-  if (!inPolicyWindow(policy.windows)) {
-    return c.json({ ok: true, count: 0, jobs: [], reason: "outside_window" });
-  }
   const daily = requestedDaily ? Math.min(requestedDaily, policy.daily_limit) : policy.daily_limit;
   const now = tsPlusMinutes(0);
   const lease = tsPlusMinutes(30);
@@ -802,16 +802,19 @@ app.get("/api/agent/jobs", async (c) => {
         " p.status, pl.scheduled_at, e.external_id AS ep_folder, e.title AS ep_title," +
         " a.id AS account_id, a.name AS account_name, a.page_url AS account_page_url," +
         " a.created_at AS account_created_at, a.fail_streak, a.paused_until," +
+        " COALESCE(t.timezone,ap.timezone,'Asia/Shanghai') AS plan_tz," +
         " (SELECT COUNT(*) FROM posts q WHERE q.user_id=p.user_id AND q.account_id=p.account_id" +
         "   AND q.status='published' AND substr(q.published_at,1,10)=?) AS account_published_today" +
         " FROM posts p JOIN plans pl ON p.plan_id=pl.id JOIN episodes e ON p.episode_id=e.id" +
         " JOIN accounts a ON p.account_id=a.id" +
+        " LEFT JOIN account_plans ap ON ap.account_id=a.id AND ap.user_id=p.user_id" +
+        " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
         " WHERE p.user_id=? AND a.machine=? AND a.status='active'" +
         " AND e.status='active'" +
         " AND a.platform IN ('facebook','facebook_profile')" +
-        " AND (p.status='draft' OR (p.status IN ('failed','processing') AND p.lease_until<?))" +
-        " AND pl.scheduled_at<=?" +
-        " AND (a.paused_until='' OR a.paused_until<=?)" +
+        " AND (p.status='draft' OR (p.status IN ('failed','processing') AND datetime(p.lease_until)<datetime(?)))" +
+        " AND datetime(pl.scheduled_at)<=datetime(?)" +
+        " AND (a.paused_until='' OR datetime(a.paused_until)<=datetime(?))" +
         " ORDER BY pl.scheduled_at, p.part LIMIT 20",
     )
     .bind(todayStr(), user.id, machine, now, now, now)
@@ -834,19 +837,25 @@ app.get("/api/agent/jobs", async (c) => {
       account_created_at: string;
       fail_streak: number;
       paused_until: string;
+      plan_tz: string;
       account_published_today: number;
     }>();
 
   const origin = originOf(c);
   const jobs = [];
+  let windowSkipped = 0;
   for (const row of rows.results) {
     if (jobs.length >= limit) break;
+    if (!inPolicyWindowAt(policy.windows, row.plan_tz)) {
+      windowSkipped++;
+      continue;
+    }
     const cap = Math.min(daily, accountDailyLimit(policy, row.account_created_at));
     if ((row.account_published_today || 0) >= cap) continue;
     const claimed = await db
       .prepare(
         "UPDATE posts SET status='processing', lease_until=? WHERE user_id=? AND id=?" +
-          " AND (status='draft' OR (status IN ('failed','processing') AND lease_until<?))",
+          " AND (status='draft' OR (status IN ('failed','processing') AND datetime(lease_until)<datetime(?)))",
       )
       .bind(lease, user.id, row.id, now)
       .run();
@@ -860,6 +869,9 @@ app.get("/api/agent/jobs", async (c) => {
       lease_until: lease,
       daily_limit: cap,
     });
+  }
+  if (!jobs.length && windowSkipped) {
+    return c.json({ ok: true, count: 0, jobs: [], reason: "outside_window" });
   }
   return c.json({ ok: true, count: jobs.length, jobs });
 });
@@ -882,6 +894,10 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
     .first<{ account_id: number }>();
 
   if (body.ok) {
+    const plan = await db
+      .prepare("SELECT pl.scheduled_at FROM posts p JOIN plans pl ON pl.id=p.plan_id WHERE p.user_id=? AND p.id=?")
+      .bind(user.id, id)
+      .first<{ scheduled_at: string }>();
     const published = await markPostPublished(db, id, user.id, "playwright-agent");
     const url = clipText(body.post_url, 500);
     await db
@@ -893,6 +909,27 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
         .prepare("UPDATE accounts SET fail_streak=0, paused_until='' WHERE user_id=? AND id=?")
         .bind(user.id, post.account_id)
         .run();
+    }
+    // 兜底：实际发布时间明显早于计划时间时告警，避免调度比较错误悄悄放大
+    const scheduledMs = plan?.scheduled_at
+      ? Date.parse(`${plan.scheduled_at.replace(" ", "T").slice(0, 19)}+08:00`)
+      : NaN;
+    const actual = nowTs();
+    const actualMs = Date.parse(`${actual.replace(" ", "T").slice(0, 19)}+08:00`);
+    const earlyMin = Math.round((scheduledMs - actualMs) / 60000);
+    if (Number.isFinite(earlyMin) && earlyMin > 60) {
+      await audit(
+        c,
+        "early_publish",
+        `post:${id}`,
+        `计划 ${plan?.scheduled_at}，实际 ${actual}，提前 ${earlyMin} 分钟`,
+      );
+      await sendAlert(
+        c.env,
+        user.id,
+        "fail",
+        `【发布提前】任务 #${id} 计划 ${plan?.scheduled_at} 发布，实际 ${actual} 已发布，提前 ${earlyMin} 分钟，请检查任务调度。`,
+      );
     }
     return c.json({ ok: true, published });
   }
@@ -1320,13 +1357,13 @@ app.post("/account-plans", async (c) => {
     await db
       .prepare(
         "DELETE FROM posts WHERE user_id=? AND account_id=? AND source='account_plan'" +
-          " AND status IN ('draft','failed') AND plan_id IN (SELECT id FROM plans WHERE scheduled_at>?)",
+          " AND status IN ('draft','failed') AND plan_id IN (SELECT id FROM plans WHERE datetime(scheduled_at)>datetime(?))",
       )
       .bind(user.id, accountId, nowTs())
       .run();
     await db
       .prepare(
-        "DELETE FROM plans WHERE user_id=? AND account_id=? AND note LIKE '自动计划%' AND scheduled_at>?" +
+        "DELETE FROM plans WHERE user_id=? AND account_id=? AND note LIKE '自动计划%' AND datetime(scheduled_at)>datetime(?)" +
           " AND id NOT IN (SELECT plan_id FROM posts)",
       )
       .bind(user.id, accountId, nowTs())
@@ -1412,13 +1449,13 @@ app.post("/plan-templates", async (c) => {
       await db
         .prepare(
           "DELETE FROM posts WHERE user_id=? AND account_id=? AND source='account_plan'" +
-            " AND status IN ('draft','failed') AND plan_id IN (SELECT id FROM plans WHERE scheduled_at>?)",
+            " AND status IN ('draft','failed') AND plan_id IN (SELECT id FROM plans WHERE datetime(scheduled_at)>datetime(?))",
         )
         .bind(user.id, row.account_id, nowTs())
         .run();
       await db
         .prepare(
-          "DELETE FROM plans WHERE user_id=? AND account_id=? AND note LIKE '自动计划%' AND scheduled_at>?" +
+          "DELETE FROM plans WHERE user_id=? AND account_id=? AND note LIKE '自动计划%' AND datetime(scheduled_at)>datetime(?)" +
             " AND id NOT IN (SELECT plan_id FROM posts)",
         )
         .bind(user.id, row.account_id, nowTs())

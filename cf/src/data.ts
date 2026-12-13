@@ -274,6 +274,34 @@ export function inPolicyWindow(windows: string, now = nowTs()): boolean {
   return false;
 }
 
+/** 指定时区当前时间是否落在策略发布时段内；空时段表示不限。 */
+export function inPolicyWindowAt(windows: string, tz: string, at = new Date()): boolean {
+  const parts = (windows || "").split(/[,，;；\s]+/).filter(Boolean);
+  if (!parts.length) return true;
+  let minute = 0;
+  try {
+    const formatted = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz || "Asia/Shanghai",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(at);
+    const get = (t: string) => Number(formatted.find((p) => p.type === t)?.value ?? 0);
+    minute = get("hour") * 60 + get("minute");
+  } catch {
+    return inPolicyWindow(windows);
+  }
+  for (const part of parts) {
+    const m = /^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})$/.exec(part);
+    if (!m) continue;
+    const start = Number(m[1]) * 60 + Number(m[2]);
+    let end = Number(m[3]) * 60 + Number(m[4]);
+    if (end === 0) end = 1440;
+    if (start < end ? minute >= start && minute < end : minute >= start || minute < end) return true;
+  }
+  return false;
+}
+
 /** 账号当日可发上限：新号按养号条数，老号按策略上限。 */
 export function accountDailyLimit(
   policy: PublishPolicy,
@@ -1057,7 +1085,7 @@ export async function generatePlanPosts(
     const existing = await db
       .prepare(
         "SELECT COUNT(*) AS c FROM posts p JOIN plans pl ON p.plan_id=pl.id" +
-          " WHERE p.user_id=? AND p.account_id=? AND pl.scheduled_at>=? AND pl.scheduled_at<?",
+          " WHERE p.user_id=? AND p.account_id=? AND datetime(pl.scheduled_at)>=datetime(?) AND datetime(pl.scheduled_at)<datetime(?)",
       )
       .bind(userId, plan.account_id, dayStart, dayEnd)
       .first<{ c: number }>();

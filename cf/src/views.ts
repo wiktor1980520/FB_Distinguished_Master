@@ -2358,7 +2358,7 @@ export async function viewAccountPlans(env: Env, user: User, note = ""): Promise
         " ap.template_id, ap.last_generated, COALESCE(NULLIF(t.stages,''),ap.stages) AS stages," +
         " t.timezone AS template_tz," +
         " (SELECT MIN(pl.scheduled_at) FROM plans pl WHERE pl.account_id=a.id" +
-        "   AND pl.note LIKE '自动计划%' AND pl.scheduled_at>?) AS next_auto_at" +
+        "   AND pl.note LIKE '自动计划%' AND datetime(pl.scheduled_at)>datetime(?)) AS next_auto_at" +
         " FROM accounts a LEFT JOIN account_plans ap ON ap.account_id=a.id AND ap.user_id=a.user_id" +
         " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
         " WHERE a.user_id=? AND a.status='active' AND a.platform IN ('facebook','facebook_profile')" +
