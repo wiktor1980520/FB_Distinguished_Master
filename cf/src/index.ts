@@ -1281,12 +1281,16 @@ app.get("/l/:code", async (c) => {
   const cf = (c.req.raw as unknown as {
     cf?: { country?: string; city?: string; colo?: string };
   }).cf;
+  // 短链按「账号 × 剧集」复用，用 ?p=<post_id> 归因到具体帖子
+  const rawPost = Number(c.req.query("p") ?? "");
+  const postId = Number.isInteger(rawPost) && rawPost > 0 ? rawPost : 0;
   await c.env.DB.prepare(
-    "INSERT INTO clicks(user_id,link_id,ts,ip,ua,referer,country,city,colo) VALUES(?,?,?,?,?,?,?,?,?)",
+    "INSERT INTO clicks(user_id,link_id,post_id,ts,ip,ua,referer,country,city,colo) VALUES(?,?,?,?,?,?,?,?,?,?)",
   )
     .bind(
       link.user_id,
       link.id,
+      postId,
       nowTs(),
       c.req.header("CF-Connecting-IP") ?? "",
       (c.req.header("user-agent") ?? "").slice(0, 300),

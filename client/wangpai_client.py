@@ -45,7 +45,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-11.1"
+CLIENT_VERSION = "2026-12-13.1"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -219,6 +219,20 @@ def human_size(n: int) -> str:
 
 def now_text() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def permalink_of(url: str) -> str:
+    """判断地址是否是帖子/Reel 的永久链接，是则原样返回，否则返回空。"""
+    text = (url or "").strip()
+    if not text.startswith("http"):
+        return ""
+    bare = text.split("?")[0].rstrip("/")
+    for mark in ("/reel/", "/posts/", "/videos/", "/permalink", "/story.php"):
+        if mark in bare:
+            return text
+    if "story_fbid=" in text or "fbid=" in text:
+        return text
+    return ""
 
 
 def parse_publish_windows(text: str) -> list:
@@ -4692,39 +4706,51 @@ class App:
 
     @staticmethod
     def _capture_post_url(page, account_url: str, marker: str = "") -> str:
-        """发布后回主页抓取这条帖子自己的链接；抓不到就返回空。"""
+        """发布后抓取这条帖子自己的链接；抓不到就返回空。"""
         if not account_url:
             return ""
+        # 发布完成后若已停在帖子详情页，直接取当前地址
         try:
-            page.goto(account_url, wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(4500)
-            for _ in range(2):
-                page.mouse.wheel(0, 1200)
-                page.wait_for_timeout(1200)
-            href = page.evaluate(
-                """(marker) => {
-                  const sels = 'a[href*="/posts/"], a[href*="/videos/"],' +
-                               'a[href*="permalink"], a[href*="story_fbid"]';
-                  const arts = [...document.querySelectorAll('div[role="article"]')];
-                  for (const art of arts) {
-                    if (marker && !(art.innerText || '').includes(marker)) continue;
-                    for (const a of art.querySelectorAll(sels)) {
-                      if (a.href && !a.href.includes('/comments/')) return a.href;
-                    }
-                  }
-                  if (!marker) {
-                    for (const a of document.querySelectorAll(sels)) {
-                      if (a.href && !a.href.includes('/comments/')) return a.href;
-                    }
-                  }
-                  return '';
-                }""",
-                marker,
-            )
-            if isinstance(href, str) and href.startswith("http"):
-                return href
+            current = permalink_of(page.url or "")
+            if current and (not marker or marker in page.inner_text("body")):
+                return current
         except Exception:
             pass
+        sels = (
+            'a[href*="/reel/"], a[href*="/posts/"], a[href*="/videos/"],'
+            'a[href*="permalink"], a[href*="story_fbid"], a[href*="story.php"],'
+            'a[href*="fbid="]'
+        )
+        sep = "&" if "?" in account_url else "?"
+        for target in (account_url, f"{account_url}{sep}sk=reels_tab"):
+            try:
+                page.goto(target, wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(4500)
+                for _ in range(2):
+                    page.mouse.wheel(0, 1200)
+                    page.wait_for_timeout(1200)
+                href = page.evaluate(
+                    """([sels, marker]) => {
+                      const ok = (a) => a && a.href && !a.href.includes('/comments/');
+                      const arts = [...document.querySelectorAll('div[role="article"]')];
+                      for (const art of arts) {
+                        if (marker && !(art.innerText || '').includes(marker)) continue;
+                        for (const a of art.querySelectorAll(sels)) {
+                          if (ok(a)) return a.href;
+                        }
+                      }
+                      if (marker) return '';
+                      for (const a of document.querySelectorAll(sels)) {
+                        if (ok(a)) return a.href;
+                      }
+                      return '';
+                    }""",
+                    [sels, marker],
+                )
+                if isinstance(href, str) and href.startswith("http"):
+                    return href
+            except Exception:
+                continue
         return ""
 
     def _find_composer(self, page):

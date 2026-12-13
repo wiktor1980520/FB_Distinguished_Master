@@ -435,17 +435,26 @@ export function makeCopy(
     return multi ? `📺 ${epLabel}\n\n${body}` : body;
   };
   if (platform === "facebook" || platform === "facebook_profile") {
-    const caption = tracked(promo) ||
+    let caption = tracked(promo) ||
       "She was never supposed to survive the night the Alpha King found her.\n\n" +
       `"${title}" - a werewolf romance about a fated bond that should not exist, ` +
       "and a family that will do anything to break it.\n\n" +
-      `${epText} is out now. Watch free in the app - full link in the first comment.\n\n` +
+      `${epText} is out now. Watch free in the app.\n\n` +
       "#AlphaKing #WerewolfRomance #FatedMates #ShortDrama #StardustTV";
+    // 客户端自动发布只发正文、不发首评，链接必须进正文，否则帖子没有任何可点击入口
+    if (promo && !caption.includes(promo)) caption += `\n\n🔗 Full episodes: ${promo}`;
+    if (appLink && !caption.includes(appLink)) caption += `\n📲 Get the app: ${appLink}`;
+    const comment = [
+      promo ? `Watch "${title}"${multi ? ` ${epLabel}` : ""}: ${promo}` : "",
+      appLink ? `📲 Get the app: ${appLink}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
     return {
       caption,
-      first_comment: `Watch "${title}"${multi ? ` ${epLabel}` : ""}: ${promo}`,
+      first_comment: comment,
       link: promo,
-      cta: "full link in the first comment",
+      cta: "link in post",
     };
   }
   if (platform === "instagram") {
@@ -470,6 +479,92 @@ export function makeCopy(
   const caption = tracked(promo) ||
     `"${title}" - ${epText} is live. Werewolf romance, new episodes daily.\n\n${promo}`;
   return { caption, first_comment: "", link: promo, cta: "link in post" };
+}
+
+/** 给短链追加帖子追踪参数；点击时据此归因到具体帖子。 */
+export function trackLink(link: string, postId: number): string {
+  if (!link || postId <= 0) return link;
+  return `${link}${link.includes("?") ? "&" : "?"}p=${postId}`;
+}
+
+interface PostTrackingInput {
+  postId: number;
+  userId: number;
+  platform: string;
+  episode: Episode;
+  account: Account;
+  promo: string;
+  appLink: string;
+  part: number;
+  total: number;
+}
+
+/** 建帖拿到 ID 后重写文案：把正文/首评里的短链换成带 ?p=<post_id> 的地址。 */
+async function applyPostTracking(db: D1Database, input: PostTrackingInput): Promise<void> {
+  if (input.postId <= 0) return;
+  const copy = makeCopy(
+    input.platform,
+    input.episode,
+    input.account,
+    trackLink(input.promo, input.postId),
+    trackLink(input.appLink, input.postId),
+    input.part,
+    input.total,
+  );
+  await db
+    .prepare("UPDATE posts SET caption=?,first_comment=?,link_url=? WHERE user_id=? AND id=?")
+    .bind(copy.caption, copy.first_comment, copy.link, input.userId, input.postId)
+    .run();
+}
+
+interface DraftFixRow {
+  id: number;
+  caption: string;
+  first_comment: string | null;
+  link_code: string;
+  app_code: string | null;
+}
+
+/**
+ * 历史草稿补齐：正文/首评短链补 ?p=<post_id>，并把 APP 下载入口加进正文。
+ * 只处理未发布的帖子，幂等；用于升级前已排期、但文案还是旧格式的草稿。
+ */
+export async function backfillDraftCopy(
+  db: D1Database,
+  userId: number,
+  origin: string,
+): Promise<number> {
+  const rows = await db
+    .prepare(
+      "SELECT p.id,p.caption,p.first_comment,l.code AS link_code,la.code AS app_code" +
+        " FROM posts p" +
+        " JOIN links l ON l.account_id=p.account_id AND l.episode_id=p.episode_id AND l.kind='episode'" +
+        " LEFT JOIN links la ON la.account_id=p.account_id AND la.episode_id=p.episode_id AND la.kind='app'" +
+        " WHERE p.user_id=? AND p.status='draft' AND instr(p.link_url,'?p=')=0",
+    )
+    .bind(userId)
+    .all<DraftFixRow>();
+  let fixed = 0;
+  for (const row of rows.results) {
+    const promo = `${origin}/l/${row.link_code}`;
+    const app = row.app_code ? `${origin}/l/${row.app_code}` : "";
+    const trackedPromo = trackLink(promo, row.id);
+    const trackedApp = trackLink(app, row.id);
+    let caption = row.caption.includes(promo)
+      ? row.caption.split(promo).join(trackedPromo)
+      : `${row.caption}\n\n🔗 Full episodes: ${trackedPromo}`;
+    if (app && !caption.includes(app)) caption += `\n📲 Get the app: ${trackedApp}`;
+    let comment = (row.first_comment ?? "").split(promo).join(trackedPromo);
+    if (app && !comment.includes(app)) {
+      comment = [comment, `📲 Get the app: ${trackedApp}`].filter(Boolean).join("\n");
+    }
+    await db
+      .prepare("UPDATE posts SET caption=?,first_comment=?,link_url=? WHERE user_id=? AND id=?")
+      .bind(caption, comment, trackedPromo, userId, row.id)
+      .run();
+    fixed += 1;
+  }
+  return fixed;
 }
 
 /** R2 里该剧的分集视频（ep01.mp4 / ep02.mp4 / ep03.mp4）；没有分集时退回登记的单个视频。 */
@@ -546,10 +641,10 @@ export async function generatePost(
     "INSERT INTO posts(user_id,plan_id,part,platform,account_id,episode_id,caption,first_comment,link_url," +
       "video_file,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
   );
-  await db.batch(
-    parts.map((file, i) => {
-      const copy = makeCopy(plan.platform, episode, account, promo, appLink, i + 1, total);
-      return insert.bind(
+  for (let i = 0; i < parts.length; i++) {
+    const copy = makeCopy(plan.platform, episode, account, promo, appLink, i + 1, total);
+    const res = await insert
+      .bind(
         plan.user_id,
         plan.id,
         i + 1,
@@ -559,12 +654,23 @@ export async function generatePost(
         copy.caption,
         copy.first_comment,
         copy.link,
-        file,
+        parts[i],
         "draft",
         nowTs(),
-      );
-    }),
-  );
+      )
+      .run();
+    await applyPostTracking(db, {
+      postId: Number(res.meta.last_row_id ?? 0),
+      userId: plan.user_id,
+      platform: plan.platform,
+      episode,
+      account,
+      promo,
+      appLink,
+      part: i + 1,
+      total,
+    });
+  }
   await db.prepare("UPDATE plans SET status='generated' WHERE user_id=? AND id=?").bind(plan.user_id, plan.id).run();
   return total;
 }
@@ -1024,6 +1130,12 @@ export async function generatePlanPosts(
 ): Promise<number> {
   await ensureAccountPlans(db, userId);
   const policy = await getPublishPolicy(db, userId);
+  // 升级前已排期的草稿不会经过新逻辑，这里统一补齐追踪参数与 APP 入口
+  try {
+    await backfillDraftCopy(db, userId, origin);
+  } catch (err) {
+    console.error("backfill draft copy failed", err);
+  }
 
   const plans = await db
     .prepare(
@@ -1161,7 +1273,7 @@ export async function generatePlanPosts(
         const promo = await ensureLink(db, account, item.episode, "episode", origin);
         const appLink = await ensureLink(db, account, item.episode, "app", origin);
         const copy = makeCopy(account.platform, item.episode, account, promo, appLink, item.epNo, item.total);
-        await db
+        const postRes = await db
           .prepare(
             "INSERT INTO posts(user_id,plan_id,part,platform,account_id,episode_id,caption,first_comment," +
               "link_url,video_file,status,source,created_at) VALUES(?,?,1,?,?,?,?,?,?,?,'draft','account_plan',?)",
@@ -1179,6 +1291,17 @@ export async function generatePlanPosts(
             nowTs(),
           )
           .run();
+        await applyPostTracking(db, {
+          postId: Number(postRes.meta.last_row_id ?? 0),
+          userId,
+          platform: account.platform,
+          episode: item.episode,
+          account,
+          promo,
+          appLink,
+          part: item.epNo,
+          total: item.total,
+        });
         created += 1;
         need -= 1;
       }

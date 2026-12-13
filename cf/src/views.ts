@@ -1385,6 +1385,8 @@ export interface PackagePost extends Post {
   ep_external_id: string | null;
   scheduled_at: string;
   parts: number;
+  /** 按帖归因的短链点击（?p=<post_id>） */
+  clicks: number;
 }
 
 export async function packagePosts(db: D1Database, userId: number): Promise<PackagePost[]> {
@@ -1393,7 +1395,8 @@ export async function packagePosts(db: D1Database, userId: number): Promise<Pack
       "SELECT p.*, a.name AS account_name, a.page_url AS account_page_url," +
         " e.title AS ep_title, e.language AS ep_language, e.external_id AS ep_external_id," +
         " pl.scheduled_at AS scheduled_at," +
-        " (SELECT COUNT(*) FROM posts x WHERE x.plan_id=p.plan_id) AS parts FROM posts p" +
+        " (SELECT COUNT(*) FROM posts x WHERE x.plan_id=p.plan_id) AS parts," +
+        " (SELECT COUNT(*) FROM clicks k WHERE k.post_id=p.id) AS clicks FROM posts p" +
         " JOIN plans pl ON p.plan_id=pl.id JOIN accounts a ON p.account_id=a.id JOIN episodes e ON p.episode_id=e.id" +
         " WHERE p.user_id=? AND pl.scheduled_at LIKE ? ORDER BY pl.scheduled_at, p.part",
     )
@@ -1489,7 +1492,8 @@ export async function viewPackage(env: Env, user: User): Promise<string> {
     <div class="tile" style="margin-bottom:10px"><div class="k">${p.parts > 1 ? "本集视频" : "视频文件"}</div>
       <div class="v mono">${e(p.video_file ?? "-")}</div></div>
     <div class="tile" style="margin-bottom:10px"><div class="k">短链</div>
-      <div class="v mono"><a href="${e(p.link_url)}" target="_blank" rel="noopener">${e(p.link_url)}</a></div></div>
+      <div class="v mono"><a href="${e(p.link_url)}" target="_blank" rel="noopener">${e(p.link_url)}</a></div>
+      <div class="meta">按帖点击 ${p.clicks || 0} 次</div></div>
     <div class="tile" style="margin-bottom:10px"><div class="k">依据</div>
       <div class="v">${p.platform === "facebook" || p.platform === "facebook_profile" ? "评论区置顶推广链接" : "bio 放 APP 链接"}</div></div>
     <div class="actions">
