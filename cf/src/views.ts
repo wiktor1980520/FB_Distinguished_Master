@@ -669,7 +669,11 @@ main.dash-main .mono,main.dash-main .kpi .label,main.dash-main .btn.sm,main.dash
 main.dash-main .sub,main.dash-main .tile .v{font-size:16px}
 main.dash-main h1{font-size:28px}
 main.dash-main h2{font-size:18px}
-main.dash-main .kpi .val{font-size:33px}
+main.dash-main .kpi .val{font-size:26px}
+main.dash-main .kpis{grid-template-columns:repeat(11,1fr);gap:8px}
+main.dash-main .kpi{padding:10px 12px}
+main.dash-main .kpi.plan{background:var(--panel2)}
+main.dash-main .kpi.plan .val{color:var(--gold);font-size:24px}
 main.dash-main [style*="font-size:11px"]{font-size:14px!important}
 main.dash-main [style*="font-size:12px"]{font-size:15px!important}
 .dash-top{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
@@ -714,20 +718,14 @@ main.dash-main [style*="font-size:12px"]{font-size:15px!important}
   <div class="kpi"><div class="label">已发布内容</div><div class="val">${s.published_total}</div>
     <div class="hint">今日 ${s.published_today} 条</div></div>
   <div class="kpi gold"><div class="label">在线客户端</div><div class="val">${onlineMachines}</div>
-    <div class="hint">共 ${machines.results.length} 台 · 10 分钟内有上报</div></div>
-</div>
-<div class="card">
-  <h2>发布计划概览</h2>
-  <div class="tiles" style="grid-template-columns:repeat(7,1fr)">
-    <div class="tile"><div class="k">今日计划</div><div class="v">${planStat.total}</div></div>
-    <div class="tile"><div class="k">待生成文案</div><div class="v">${planStat.waiting}</div></div>
-    <div class="tile"><div class="k">已生成</div><div class="v">${planStat.generated}</div></div>
-    <div class="tile"><div class="k">待发布</div><div class="v">${planStat.draft}</div></div>
-    <div class="tile"><div class="k">已发布</div><div class="v">${planStat.published}</div></div>
-    <div class="tile"><div class="k">失败</div><div class="v">${planStat.failed}</div></div>
-    <div class="tile"><div class="k">素材缺口</div><div class="v"${gapAlerts.length ? ' style="color:var(--red)"' : ""}>${gapAlerts.length}</div></div>
-  </div>
-  <div class="actions"><a class="btn sm" href="/queue">去发布队列</a><a class="btn sm" href="/account-plans">查看运营计划</a></div>
+    <div class="hint">共 ${machines.results.length} 台</div></div>
+  <div class="kpi plan"><div class="label">今日计划</div><div class="val">${planStat.total}</div></div>
+  <div class="kpi plan"><div class="label">待生成文案</div><div class="val">${planStat.waiting}</div></div>
+  <div class="kpi plan"><div class="label">已生成</div><div class="val">${planStat.generated}</div></div>
+  <div class="kpi plan"><div class="label">待发布</div><div class="val">${planStat.draft}</div></div>
+  <div class="kpi plan"><div class="label">今日已发</div><div class="val">${planStat.published}</div></div>
+  <div class="kpi plan"><div class="label">失败</div><div class="val"${planStat.failed ? ' style="color:var(--red)"' : ""}>${planStat.failed}</div></div>
+  <div class="kpi plan"><div class="label">素材缺口</div><div class="val"${gapAlerts.length ? ' style="color:var(--red)"' : ""}>${gapAlerts.length}</div></div>
 </div>
 <div class="card">
   <h2>转化漏斗（按帖归因）</h2>
@@ -740,7 +738,7 @@ main.dash-main [style*="font-size:12px"]{font-size:15px!important}
     <div class="tile"><div class="k">未归因点击</div><div class="v">${unattributedClicks}</div>
       <div class="meta muted">历史帖与合集链接</div></div>
   </div>
-  <div class="muted" style="font-size:12px">每帖短链带 ?p=&lt;post_id&gt; 后，点击可归因到具体帖子；APP 点击衡量下载意图。</div>
+  <div class="actions" style="margin-top:8px"><a class="btn sm" href="/queue">去发布队列</a><a class="btn sm" href="/account-plans">查看运营计划</a></div>
 </div>
 <div class="card" id="machines">
   <h2>客户端机器</h2>
