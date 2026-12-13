@@ -669,11 +669,15 @@ main.dash-main .mono,main.dash-main .kpi .label,main.dash-main .btn.sm,main.dash
 main.dash-main .sub,main.dash-main .tile .v{font-size:16px}
 main.dash-main h1{font-size:28px}
 main.dash-main h2{font-size:18px}
-main.dash-main .kpi .val{font-size:26px}
+main.dash-main .kpi .val{font-size:26px;color:var(--txt)}
 main.dash-main .kpis{grid-template-columns:repeat(11,1fr);gap:8px}
 main.dash-main .kpi{padding:10px 12px}
 main.dash-main .kpi.plan{background:var(--panel2)}
-main.dash-main .kpi.plan .val{color:var(--gold);font-size:24px}
+main.dash-main .kpi.plan .val{font-size:24px}
+main.dash-main .kpi .val.warn{color:var(--gold)}
+main.dash-main .kpi .val.ok{color:var(--green)}
+main.dash-main .kpi .val.bad{color:var(--red)}
+main.dash-main .kpi .val.zero{color:var(--muted)}
 main.dash-main [style*="font-size:11px"]{font-size:14px!important}
 main.dash-main [style*="font-size:12px"]{font-size:15px!important}
 .dash-top{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
@@ -695,7 +699,7 @@ main.dash-main [style*="font-size:12px"]{font-size:15px!important}
 </style>
 <div class="dash-top">
   <h1>运营看板</h1>
-  <div class="sub">多剧分发 · 短链按「主页 × 剧」归因 · 主页与个人主页均可参与规划</div>
+  <div class="sub">多剧分发 · 短链按「主页 × 剧」归因 · 数值颜色：白=常规 金=待处理 绿=正常 红=异常</div>
   <div class="livebar" data-autorefresh="180">
     <span class="tag" data-af-label>180 秒后自动刷新</span>
     <button class="btn sm" type="button" data-af-toggle>暂停刷新</button>
@@ -717,15 +721,15 @@ main.dash-main [style*="font-size:12px"]{font-size:15px!important}
     <div class="hint">全部主页合计</div></div>
   <div class="kpi"><div class="label">已发布内容</div><div class="val">${s.published_total}</div>
     <div class="hint">今日 ${s.published_today} 条</div></div>
-  <div class="kpi gold"><div class="label">在线客户端</div><div class="val">${onlineMachines}</div>
+  <div class="kpi"><div class="label">在线客户端</div><div class="val ${onlineMachines ? "ok" : "bad"}">${onlineMachines}</div>
     <div class="hint">共 ${machines.results.length} 台</div></div>
   <div class="kpi plan"><div class="label">今日计划</div><div class="val">${planStat.total}</div></div>
-  <div class="kpi plan"><div class="label">待生成文案</div><div class="val">${planStat.waiting}</div></div>
+  <div class="kpi plan"><div class="label">待生成文案</div><div class="val ${planStat.waiting ? "warn" : "zero"}">${planStat.waiting}</div></div>
   <div class="kpi plan"><div class="label">已生成</div><div class="val">${planStat.generated}</div></div>
-  <div class="kpi plan"><div class="label">待发布</div><div class="val">${planStat.draft}</div></div>
-  <div class="kpi plan"><div class="label">今日已发</div><div class="val">${planStat.published}</div></div>
-  <div class="kpi plan"><div class="label">失败</div><div class="val"${planStat.failed ? ' style="color:var(--red)"' : ""}>${planStat.failed}</div></div>
-  <div class="kpi plan"><div class="label">素材缺口</div><div class="val"${gapAlerts.length ? ' style="color:var(--red)"' : ""}>${gapAlerts.length}</div></div>
+  <div class="kpi plan"><div class="label">待发布</div><div class="val ${planStat.draft ? "warn" : "zero"}">${planStat.draft}</div></div>
+  <div class="kpi plan"><div class="label">今日已发</div><div class="val ${planStat.published ? "ok" : "zero"}">${planStat.published}</div></div>
+  <div class="kpi plan"><div class="label">失败</div><div class="val ${planStat.failed ? "bad" : "zero"}">${planStat.failed}</div></div>
+  <div class="kpi plan"><div class="label">素材缺口</div><div class="val ${gapAlerts.length ? "bad" : "zero"}">${gapAlerts.length}</div></div>
 </div>
 <div class="card">
   <h2>转化漏斗（按帖归因）</h2>
