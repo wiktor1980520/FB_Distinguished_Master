@@ -98,14 +98,31 @@ export interface EpisodeStat {
   published: number;
 }
 
+/** 按帖归因的点击（短链带 ?p=<post_id>）。 */
+export interface PostStat {
+  id: number;
+  title: string;
+  part: number;
+  account_name: string;
+  published_at: string | null;
+  scheduled_at: string | null;
+  post_url: string | null;
+  clicks: number;
+}
+
 export interface Stats {
   total_clicks: number;
   today_clicks: number;
   published_total: number;
   published_today: number;
+  /** 能归属到具体帖子的点击 */
+  post_clicks: number;
+  /** APP 短链点击（下载意图） */
+  app_clicks: number;
   by_platform: Record<string, number>;
   by_account: AccountStat[];
   by_episode: EpisodeStat[];
+  by_post: PostStat[];
 }
 
 /** Cloudflare 上统一用上海时区的秒级时间字符串，和原 Python 版保持一致。 */
@@ -957,14 +974,55 @@ export async function computeStats(db: D1Database, userId: number): Promise<Stat
     .bind(userId)
     .all<{ id: number; title: string; clicks: number; published: number }>();
 
+  const postClicks = await one(
+    "SELECT COUNT(*) AS c FROM clicks WHERE user_id=? AND post_id>0",
+    userId,
+  );
+  const appClicks = await one(
+    "SELECT COUNT(*) AS c FROM clicks k JOIN links l ON k.link_id=l.id WHERE k.user_id=? AND l.kind='app'",
+    userId,
+  );
+  const postRows = await db
+    .prepare(
+      "SELECT p.id, e.title, p.part, a.name AS account_name, p.published_at, pl.scheduled_at, p.post_url," +
+        " (SELECT COUNT(*) FROM clicks k WHERE k.post_id=p.id) AS clicks FROM posts p" +
+        " JOIN episodes e ON e.id=p.episode_id JOIN accounts a ON a.id=p.account_id" +
+        " LEFT JOIN plans pl ON pl.id=p.plan_id" +
+        " WHERE p.user_id=? AND (SELECT COUNT(*) FROM clicks k WHERE k.post_id=p.id)>0" +
+        " ORDER BY clicks DESC, p.id DESC LIMIT 12",
+    )
+    .bind(userId)
+    .all<{
+      id: number;
+      title: string;
+      part: number;
+      account_name: string;
+      published_at: string | null;
+      scheduled_at: string | null;
+      post_url: string | null;
+      clicks: number;
+    }>();
+
   return {
     total_clicks: totalClicks,
     today_clicks: todayClicks,
     published_total: publishedTotal,
     published_today: publishedToday,
+    post_clicks: postClicks,
+    app_clicks: appClicks,
     by_platform: Object.fromEntries(byPlatform.results.map((r) => [r.platform ?? "unknown", r.c])),
     by_account: accountRows.results,
     by_episode: episodeRows.results,
+    by_post: postRows.results.map((r) => ({
+      id: r.id,
+      title: r.title,
+      part: r.part,
+      account_name: r.account_name,
+      published_at: r.published_at,
+      scheduled_at: r.scheduled_at,
+      post_url: r.post_url,
+      clicks: r.clicks,
+    })),
   };
 }
 

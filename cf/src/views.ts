@@ -562,6 +562,24 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
       )
       .join("") || '<tr><td colspan="3" class="muted">还没有登记剧集。</td></tr>';
 
+  const postRows =
+    s.by_post
+      .map(
+        (p) =>
+          `<tr><td>${e(p.title)}<div class="muted mono">EP${String(p.part).padStart(2, "0")}</div></td>` +
+          `<td>${e(p.account_name)}</td>` +
+          `<td class="mono">${e(fmtOrDash(p.published_at || p.scheduled_at || ""))}</td>` +
+          `<td><strong>${p.clicks}</strong></td>` +
+          `<td>${
+            p.post_url
+              ? `<a class="btn sm" href="${e(p.post_url)}" target="_blank" rel="noopener">帖子</a>`
+              : '<span class="muted">-</span>'
+          }</td></tr>`,
+      )
+      .join("") ||
+    '<tr><td colspan="5" class="muted">还没有按帖归因的点击；新发布的帖子短链会自动带 ?p= 参数。</td></tr>';
+  const unattributedClicks = Math.max(0, s.total_clicks - s.post_clicks);
+
   const machineRows =
     shownMachines
       .map((r) => {
@@ -707,6 +725,19 @@ main.dash-main [style*="font-size:12px"]{font-size:15px!important}
   </div>
   <div class="actions"><a class="btn sm" href="/queue">去发布队列</a><a class="btn sm" href="/account-plans">查看运营计划</a></div>
 </div>
+<div class="card">
+  <h2>转化漏斗（按帖归因）</h2>
+  <div class="tiles" style="grid-template-columns:repeat(4,1fr)">
+    <div class="tile"><div class="k">已发布内容</div><div class="v">${s.published_total}</div></div>
+    <div class="tile"><div class="k">帖子点击</div><div class="v">${s.post_clicks}</div>
+      <div class="meta muted">带 ?p= 的短链点击</div></div>
+    <div class="tile"><div class="k">APP 点击</div><div class="v">${s.app_clicks}</div>
+      <div class="meta muted">正文里的下载短链</div></div>
+    <div class="tile"><div class="k">未归因点击</div><div class="v">${unattributedClicks}</div>
+      <div class="meta muted">历史帖与合集链接</div></div>
+  </div>
+  <div class="muted" style="font-size:12px">每帖短链带 ?p=&lt;post_id&gt; 后，点击可归因到具体帖子；APP 点击衡量下载意图。</div>
+</div>
 <div class="card" id="machines">
   <h2>客户端机器</h2>
   <div class="muted" style="font-size:12px;margin-bottom:8px">账号 / 待发 / 今日已发 / 失败由服务端实时统计；版本、FB 网络、最近错误与在线状态来自客户端上报（5 分钟一次，10 分钟内算在线）。</div>
@@ -770,6 +801,12 @@ main.dash-main [style*="font-size:12px"]{font-size:15px!important}
   <h2>分剧表现</h2>
   <table><thead><tr><th>剧集</th><th>已发布</th><th>点击</th></tr></thead>
   <tbody>${epRows}</tbody></table>
+</div>
+<div class="card">
+  <h2>按帖归因</h2>
+  <div class="muted" style="font-size:12px;margin-bottom:8px">短链带 ?p= 的点击；历史帖与合集点击不计入。</div>
+  <table><thead><tr><th>剧集</th><th>主页</th><th>时间</th><th>点击</th><th></th></tr></thead>
+  <tbody>${postRows}</tbody></table>
 </div>
 <div class="card">
   <h2>平台 API 接入状态</h2>
