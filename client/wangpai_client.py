@@ -45,7 +45,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-13.1"
+CLIENT_VERSION = "2026-12-13.2"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -233,6 +233,32 @@ def permalink_of(url: str) -> str:
     if "story_fbid=" in text or "fbid=" in text:
         return text
     return ""
+
+
+# 帖子页互动数据：从正文文本里按中英文常见写法提取「浏览/点赞/评论/分享」
+METRICS_JS = r"""() => {
+  const body = ((document.body && document.body.innerText) || "").replace(/\u00a0/g, " ");
+  const units = {k: 1e3, "千": 1e3, m: 1e6, "萬": 1e4, "万": 1e4, b: 1e9, "億": 1e8, "亿": 1e8};
+  const num = (raw) => {
+    if (!raw) return 0;
+    const s = String(raw).trim().replace(/[\s,]/g, "");
+    const m = /^([\d.]+)([KkMmBb千萬万億亿]?)$/.exec(s);
+    if (!m) return 0;
+    const base = parseFloat(m[1]);
+    const unit = units[(m[2] || "").toLowerCase()] || 1;
+    return Math.round((isFinite(base) ? base : 0) * unit);
+  };
+  const take = (re) => {
+    const m = re.exec(body);
+    return m ? num(m[1]) : 0;
+  };
+  return {
+    views: take(/([\d.,]+\s*[KkMmBb千萬万億亿]?)\s*(?:次觀看|次观看|次播放|views?|plays?)/i),
+    likes: take(/([\d.,]+\s*[KkMmBb千萬万億亿]?)\s*(?:個讚|个赞|人讚|人赞|likes?)/i),
+    comments: take(/([\d.,]+\s*[KkMmBb千萬万億亿]?)\s*(?:則留言|则留言|則評論|则评论|条评论|comments?)/i),
+    shares: take(/([\d.,]+\s*[KkMmBb千萬万億亿]?)\s*(?:次分享|shares?)/i),
+  };
+}"""
 
 
 def parse_publish_windows(text: str) -> list:
@@ -2961,6 +2987,13 @@ class App:
             return
         if not str(cfg.get("api_token") or "").strip():
             return
+        # 互动数据采集与发布解耦：每 2 小时最多一轮，不受发布时段限制
+        if time.time() >= getattr(self, "_metrics_next_at", 0.0):
+            self._metrics_next_at = time.time() + 2 * 3600
+            try:
+                self._agent_collect_metrics()
+            except Exception as exc:
+                self.log(f"[工作流] 互动数据采集异常：{exc}")
         if time.time() < getattr(self, "_agent_next_at", 0.0):
             return
         policy = self._current_policy()
@@ -3038,6 +3071,78 @@ class App:
             )
         except Exception as exc:
             self.log(f"[工作流] 回传任务结果失败：{exc}")
+
+    def _agent_collect_metrics(self) -> None:
+        """按服务端目标打开已发布帖子页，抓取浏览/点赞/评论/分享并上报。"""
+        from playwright.sync_api import sync_playwright
+
+        try:
+            token = self._client_token()
+        except Exception as exc:
+            self.log(f"[工作流] 机器凭证不可用：{exc}")
+            return
+        try:
+            res = self._api_request("GET", "/api/agent/metrics?limit=2", token=token)
+        except Exception as exc:
+            self.log(f"[工作流] 获取互动采集目标失败：{exc}")
+            return
+        items = res.get("items") or []
+        if not items:
+            return
+        self.busy = True
+        self.ui(lambda: (self.status_var.set("采集互动数据"), self._set_busy(True)))
+        saved = []
+        try:
+            for item in items:
+                page_url = str(item.get("account_page_url") or "")
+                account = self._agent_find_account(page_url)
+                url = str(item.get("post_url") or "")
+                if not account or not url:
+                    continue
+                env_dir = ensure_account_profile(account, create=False)
+                if not Path(env_dir).exists():
+                    continue
+                try:
+                    with sync_playwright() as p:
+                        ctx = p.chromium.launch_persistent_context(
+                            str(env_dir), headless=False, user_agent=UA,
+                            viewport={"width": 1280, "height": 900},
+                        )
+                        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                        try:
+                            page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                            page.wait_for_timeout(6000)
+                            for _ in range(2):
+                                page.mouse.wheel(0, 900)
+                                page.wait_for_timeout(1200)
+                            data = page.evaluate(METRICS_JS)
+                        finally:
+                            try:
+                                ctx.close()
+                            except Exception:
+                                pass
+                except Exception as exc:
+                    self.log(f"[工作流] 采集帖子 {item.get('post_id')} 互动失败：{exc}")
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                row = {"post_id": int(item.get("post_id") or 0)}
+                for key in ("views", "likes", "comments", "shares"):
+                    row[key] = int(data.get(key) or 0)
+                saved.append(row)
+                self.log(
+                    f"[工作流] 互动：{item.get('title') or ''} "
+                    f"EP{int(item.get('part') or 1):02d} → 赞 {row['likes']} · 评 {row['comments']}"
+                    f" · 享 {row['shares']} · 看 {row['views']}"
+                )
+        finally:
+            self.busy = False
+            self.ui(lambda: self._set_busy(False))
+        if saved:
+            try:
+                self._api_request("POST", "/api/agent/metrics", {"items": saved}, token=token)
+            except Exception as exc:
+                self.log(f"[工作流] 上报互动数据失败：{exc}")
 
     def _agent_download_video(self, job: dict) -> Path | None:
         url = str(job.get("video_url") or "").strip()

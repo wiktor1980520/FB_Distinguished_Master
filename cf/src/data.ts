@@ -108,6 +108,11 @@ export interface PostStat {
   scheduled_at: string | null;
   post_url: string | null;
   clicks: number;
+  /** 最近一次互动快照；没有采集过为 null */
+  views: number | null;
+  likes: number | null;
+  comments: number | null;
+  shares: number | null;
 }
 
 export interface Stats {
@@ -985,10 +990,16 @@ export async function computeStats(db: D1Database, userId: number): Promise<Stat
   const postRows = await db
     .prepare(
       "SELECT p.id, e.title, p.part, a.name AS account_name, p.published_at, pl.scheduled_at, p.post_url," +
-        " (SELECT COUNT(*) FROM clicks k WHERE k.post_id=p.id) AS clicks FROM posts p" +
+        " (SELECT COUNT(*) FROM clicks k WHERE k.post_id=p.id) AS clicks," +
+        " (SELECT views FROM post_metrics m WHERE m.post_id=p.id ORDER BY m.id DESC LIMIT 1) AS views," +
+        " (SELECT likes FROM post_metrics m WHERE m.post_id=p.id ORDER BY m.id DESC LIMIT 1) AS likes," +
+        " (SELECT comments FROM post_metrics m WHERE m.post_id=p.id ORDER BY m.id DESC LIMIT 1) AS comments," +
+        " (SELECT shares FROM post_metrics m WHERE m.post_id=p.id ORDER BY m.id DESC LIMIT 1) AS shares" +
+        " FROM posts p" +
         " JOIN episodes e ON e.id=p.episode_id JOIN accounts a ON a.id=p.account_id" +
         " LEFT JOIN plans pl ON pl.id=p.plan_id" +
-        " WHERE p.user_id=? AND (SELECT COUNT(*) FROM clicks k WHERE k.post_id=p.id)>0" +
+        " WHERE p.user_id=? AND ((SELECT COUNT(*) FROM clicks k WHERE k.post_id=p.id)>0" +
+        "   OR EXISTS (SELECT 1 FROM post_metrics m WHERE m.post_id=p.id))" +
         " ORDER BY clicks DESC, p.id DESC LIMIT 12",
     )
     .bind(userId)
@@ -1001,6 +1012,10 @@ export async function computeStats(db: D1Database, userId: number): Promise<Stat
       scheduled_at: string | null;
       post_url: string | null;
       clicks: number;
+      views: number | null;
+      likes: number | null;
+      comments: number | null;
+      shares: number | null;
     }>();
 
   return {
@@ -1022,6 +1037,10 @@ export async function computeStats(db: D1Database, userId: number): Promise<Stat
       scheduled_at: r.scheduled_at,
       post_url: r.post_url,
       clicks: r.clicks,
+      views: r.views,
+      likes: r.likes,
+      comments: r.comments,
+      shares: r.shares,
     })),
   };
 }

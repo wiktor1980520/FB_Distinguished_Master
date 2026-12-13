@@ -562,6 +562,8 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
       )
       .join("") || '<tr><td colspan="3" class="muted">还没有登记剧集。</td></tr>';
 
+  const metricText = (v: number | null) =>
+    v == null ? '<span class="muted">-</span>' : String(v);
   const postRows =
     s.by_post
       .map(
@@ -570,6 +572,8 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
           `<td>${e(p.account_name)}</td>` +
           `<td class="mono">${e(fmtOrDash(p.published_at || p.scheduled_at || ""))}</td>` +
           `<td><strong>${p.clicks}</strong></td>` +
+          `<td>${metricText(p.likes)}</td><td>${metricText(p.comments)}</td>` +
+          `<td>${metricText(p.shares)}</td><td>${metricText(p.views)}</td>` +
           `<td>${
             p.post_url
               ? `<a class="btn sm" href="${e(p.post_url)}" target="_blank" rel="noopener">帖子</a>`
@@ -577,7 +581,7 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
           }</td></tr>`,
       )
       .join("") ||
-    '<tr><td colspan="5" class="muted">还没有按帖归因的点击；新发布的帖子短链会自动带 ?p= 参数。</td></tr>';
+    '<tr><td colspan="9" class="muted">还没有按帖归因的点击或互动数据；新发布的帖子会自动采集。</td></tr>';
   const unattributedClicks = Math.max(0, s.total_clicks - s.post_clicks);
 
   const machineRows =
@@ -804,8 +808,8 @@ main.dash-main [style*="font-size:12px"]{font-size:15px!important}
 </div>
 <div class="card">
   <h2>按帖归因</h2>
-  <div class="muted" style="font-size:12px;margin-bottom:8px">短链带 ?p= 的点击；历史帖与合集点击不计入。</div>
-  <table><thead><tr><th>剧集</th><th>主页</th><th>时间</th><th>点击</th><th></th></tr></thead>
+  <div class="muted" style="font-size:12px;margin-bottom:8px">点击数来自带 ?p= 的短链；赞/评/享/看在客户端采集到帖子链接后抓取（每 6 小时最多一次）。</div>
+  <table><thead><tr><th>剧集</th><th>主页</th><th>时间</th><th>点击</th><th>赞</th><th>评</th><th>享</th><th>看</th><th></th></tr></thead>
   <tbody>${postRows}</tbody></table>
 </div>
 <div class="card">

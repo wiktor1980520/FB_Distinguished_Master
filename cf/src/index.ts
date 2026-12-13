@@ -970,6 +970,72 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
 });
 
 /**
+ * 互动数据采集目标：已发布且有帖子链接、发布 14 天内、最近 6 小时没采过的帖子。
+ * 客户端按返回的 account_page_url 找到本机登录环境，打开帖子页抓取数据。
+ */
+app.get("/api/agent/metrics", async (c) => {
+  const user = c.get("user");
+  const limit = Math.max(
+    1,
+    Math.min(Number(c.req.query("limit") ?? 2) || 2, 10),
+  );
+  const rows = await c.env.DB.prepare(
+    "SELECT p.id AS post_id, p.post_url, p.part, e.title, a.name AS account_name," +
+      " a.page_url AS account_page_url FROM posts p" +
+      " JOIN accounts a ON a.id=p.account_id JOIN episodes e ON e.id=p.episode_id" +
+      " WHERE p.user_id=? AND p.status='published' AND p.post_url<>''" +
+      " AND datetime(p.published_at)>=datetime(?)" +
+      " AND NOT EXISTS (SELECT 1 FROM post_metrics m WHERE m.post_id=p.id AND datetime(m.captured_at)>datetime(?))" +
+      " ORDER BY datetime(p.published_at) DESC LIMIT ?",
+  )
+    .bind(user.id, tsPlusMinutes(-14 * 24 * 60), tsPlusMinutes(-6 * 60), limit)
+    .all<{
+      post_id: number;
+      post_url: string;
+      part: number;
+      title: string;
+      account_name: string;
+      account_page_url: string | null;
+    }>();
+  return c.json({ ok: true, items: rows.results });
+});
+
+/** 客户端回传帖子互动快照（浏览量/点赞/评论/分享）。 */
+app.post("/api/agent/metrics", async (c) => {
+  const user = c.get("user");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    items?: Array<Record<string, unknown>>;
+  };
+  const items = Array.isArray(body.items) ? body.items.slice(0, 20) : [];
+  let saved = 0;
+  for (const item of items) {
+    const postId = Number(item?.post_id);
+    if (!Number.isInteger(postId) || postId <= 0) continue;
+    const owned = await c.env.DB.prepare("SELECT 1 AS x FROM posts WHERE user_id=? AND id=?")
+      .bind(user.id, postId)
+      .first();
+    if (!owned) continue;
+    await c.env.DB.prepare(
+      "INSERT INTO post_metrics(user_id,post_id,captured_at,views,likes,comments,shares,source)" +
+        " VALUES(?,?,?,?,?,?,?,?)",
+    )
+      .bind(
+        user.id,
+        postId,
+        nowTs(),
+        clampInt(item.views),
+        clampInt(item.likes),
+        clampInt(item.comments),
+        clampInt(item.shares),
+        "fb-scrape",
+      )
+      .run();
+    saved += 1;
+  }
+  return c.json({ ok: true, saved });
+});
+
+/**
  * 机器凭证注册：用用户主 Token 调用，每台机器换一个独立 Token。
  * 同名机器但 instance_id 不同视为冲突（409），防止两台客户端共用机器名串任务。
  */
