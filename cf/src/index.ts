@@ -306,6 +306,25 @@ function mimeOf(key: string): string {
 const isImage = (name: string) => /\.(jpe?g|png|webp)$/i.test(name);
 const isVideo = (name: string) => /\.(mp4|mov|webm|m4v)$/i.test(name);
 
+/** 帖子链接归一化：去掉 __cft__/__tn__ 等分享追踪参数，保留 /reel/<id> 这类稳定路径。 */
+function normalizePostUrl(raw: string): string {
+  const text = (raw || "").trim();
+  if (!text) return "";
+  try {
+    const u = new URL(text);
+    for (const key of [...u.searchParams.keys()]) {
+      if (key.startsWith("__") || key.startsWith("utm_")) u.searchParams.delete(key);
+    }
+    for (const key of ["mibextid", "rdid", "share_url", "_rdr", "sfnsn", "eav", "paipv", "ref", "refid"]) {
+      u.searchParams.delete(key);
+    }
+    u.hash = "";
+    return u.toString();
+  } catch {
+    return text;
+  }
+}
+
 /** 个人主页 URL 归一化，用于客户端登录后幂等登记。 */
 function normalizeProfileUrl(raw: string): string {
   const text = (raw || "").trim();
@@ -899,7 +918,7 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
       .bind(user.id, id)
       .first<{ scheduled_at: string }>();
     const published = await markPostPublished(db, id, user.id, "playwright-agent");
-    const url = clipText(body.post_url, 500);
+    const url = normalizePostUrl(clipText(body.post_url, 500));
     await db
       .prepare("UPDATE posts SET post_url=?, lease_until='' WHERE user_id=? AND id=?")
       .bind(url, user.id, id)
@@ -970,7 +989,8 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
 });
 
 /**
- * 互动数据采集目标：已发布且有帖子链接、发布 14 天内、最近 6 小时没采过的帖子。
+ * 互动数据采集目标：已发布且有帖子链接、发布 14 天内、最近 6 小时没采到有效数据的帖子。
+ * 全 0 的快照不阻塞重采，便于客户端 2 小时后自动重试。
  * 客户端按返回的 account_page_url 找到本机登录环境，打开帖子页抓取数据。
  */
 app.get("/api/agent/metrics", async (c) => {
@@ -985,7 +1005,9 @@ app.get("/api/agent/metrics", async (c) => {
       " JOIN accounts a ON a.id=p.account_id JOIN episodes e ON e.id=p.episode_id" +
       " WHERE p.user_id=? AND p.status='published' AND p.post_url<>''" +
       " AND datetime(p.published_at)>=datetime(?)" +
-      " AND NOT EXISTS (SELECT 1 FROM post_metrics m WHERE m.post_id=p.id AND datetime(m.captured_at)>datetime(?))" +
+      " AND NOT EXISTS (SELECT 1 FROM post_metrics m WHERE m.post_id=p.id" +
+      " AND datetime(m.captured_at)>datetime(?)" +
+      " AND (m.views+m.likes+m.comments+m.shares)>0)" +
       " ORDER BY datetime(p.published_at) DESC LIMIT ?",
   )
     .bind(user.id, tsPlusMinutes(-14 * 24 * 60), tsPlusMinutes(-6 * 60), limit)
@@ -1016,8 +1038,8 @@ app.post("/api/agent/metrics", async (c) => {
       .first();
     if (!owned) continue;
     await c.env.DB.prepare(
-      "INSERT INTO post_metrics(user_id,post_id,captured_at,views,likes,comments,shares,source)" +
-        " VALUES(?,?,?,?,?,?,?,?)",
+      "INSERT INTO post_metrics(user_id,post_id,captured_at,views,likes,comments,shares,source,raw_text)" +
+        " VALUES(?,?,?,?,?,?,?,?,?)",
     )
       .bind(
         user.id,
@@ -1028,6 +1050,7 @@ app.post("/api/agent/metrics", async (c) => {
         clampInt(item.comments),
         clampInt(item.shares),
         "fb-scrape",
+        clipText(item.raw_text, 1200),
       )
       .run();
     saved += 1;

@@ -45,7 +45,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-13.2"
+CLIENT_VERSION = "2026-12-15.1"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -235,9 +235,16 @@ def permalink_of(url: str) -> str:
     return ""
 
 
-# 帖子页互动数据：从正文文本里按中英文常见写法提取「浏览/点赞/评论/分享」
+# 帖子页互动数据：正文 + aria-label + 图片 alt 三处文本一起匹配，
+# 同时覆盖「1.2K views」与「All reactions: 34」两种数字位置
 METRICS_JS = r"""() => {
-  const body = ((document.body && document.body.innerText) || "").replace(/\u00a0/g, " ");
+  const clean = (s) => String(s || "").replace(/\u00a0/g, " ").replace(/\s+/g, " ");
+  const body = clean((document.body && document.body.innerText) || "");
+  const labelText = clean(Array.from(document.querySelectorAll("[aria-label]"))
+    .map((el) => el.getAttribute("aria-label") || "").join(" "));
+  const altText = clean(Array.from(document.querySelectorAll("img[alt]"))
+    .map((el) => el.getAttribute("alt") || "").join(" "));
+  const text = `${body} ${labelText} ${altText}`;
   const units = {k: 1e3, "千": 1e3, m: 1e6, "萬": 1e4, "万": 1e4, b: 1e9, "億": 1e8, "亿": 1e8};
   const num = (raw) => {
     if (!raw) return 0;
@@ -248,15 +255,30 @@ METRICS_JS = r"""() => {
     const unit = units[(m[2] || "").toLowerCase()] || 1;
     return Math.round((isFinite(base) ? base : 0) * unit);
   };
-  const take = (re) => {
-    const m = re.exec(body);
-    return m ? num(m[1]) : 0;
+  const NUM = "([\\d.,]+\\s*[KkMmBb千萬万億亿]?)";
+  const pick = (keywords) => {
+    for (const kw of keywords) {
+      const m = new RegExp(NUM + "\\s*(?:" + kw + ")", "i").exec(text);
+      if (m) {
+        const v = num(m[1]);
+        if (v) return v;
+      }
+    }
+    for (const kw of keywords) {
+      const m = new RegExp("(?:" + kw + ")\\s*[:：]?\\s*" + NUM, "i").exec(text);
+      if (m) {
+        const v = num(m[1]);
+        if (v) return v;
+      }
+    }
+    return 0;
   };
   return {
-    views: take(/([\d.,]+\s*[KkMmBb千萬万億亿]?)\s*(?:次觀看|次观看|次播放|views?|plays?)/i),
-    likes: take(/([\d.,]+\s*[KkMmBb千萬万億亿]?)\s*(?:個讚|个赞|人讚|人赞|likes?)/i),
-    comments: take(/([\d.,]+\s*[KkMmBb千萬万億亿]?)\s*(?:則留言|则留言|則評論|则评论|条评论|comments?)/i),
-    shares: take(/([\d.,]+\s*[KkMmBb千萬万億亿]?)\s*(?:次分享|shares?)/i),
+    views: pick(["次觀看", "次观看", "觀看次數", "观看次数", "播放次數", "播放次数", "views?", "plays?"]),
+    likes: pick(["個讚", "个赞", "人讚", "人赞", "reactions?", "likes?", "讚", "赞"]),
+    comments: pick(["則留言", "则留言", "則評論", "则评论", "留言", "評論", "评论", "comments?"]),
+    shares: pick(["次分享", "分享", "shares?"]),
+    raw: text.slice(0, 1200),
   };
 }"""
 
@@ -3129,6 +3151,12 @@ class App:
                 row = {"post_id": int(item.get("post_id") or 0)}
                 for key in ("views", "likes", "comments", "shares"):
                     row[key] = int(data.get(key) or 0)
+                if not any(row.get(k) for k in ("views", "likes", "comments", "shares")):
+                    row["raw_text"] = str(data.get("raw") or "")[:1200]
+                    self.log(
+                        f"[工作流] 帖子 {row['post_id']} 互动解析为空，页面文本样本："
+                        f"{row['raw_text'][:160]}"
+                    )
                 saved.append(row)
                 self.log(
                     f"[工作流] 互动：{item.get('title') or ''} "
