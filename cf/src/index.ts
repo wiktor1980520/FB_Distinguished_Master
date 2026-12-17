@@ -1463,6 +1463,20 @@ app.get("/download/wangpai_client.py", async (c) => {
   });
 });
 
+// 运行环境一键安装脚本（Python + playwright + Chromium + 客户端源码）
+app.get("/download/install_env.bat", async (c) => {
+  const obj = await c.env.ASSETS.get("downloads/install_env.bat");
+  if (!obj) return c.text("安装脚本尚未上传", 404);
+  return new Response(obj.body, {
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "Content-Disposition": 'attachment; filename="install_env.bat"',
+      "Content-Length": String(obj.size),
+      "Cache-Control": "no-store",
+    },
+  });
+});
+
 // 独立 exe（自动更新下载用）；旧客户端地址指向发布版
 const exeResponse = async (
   c: Ctx,

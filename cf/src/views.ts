@@ -1674,6 +1674,19 @@ export function viewDownload(): string {
     <div class="sub">选剧与发布已拆成两个独立程序：选剧程序装在中心机器，发布程序装在云电脑。</div>
   </div>
 </div>
+<div class="card" style="border-color:var(--gold)">
+  <div class="eyebrow" style="color:var(--gold)">推荐 · 一次安装环境，以后只升级小文件</div>
+  <h2>一键安装运行环境</h2>
+  <p class="muted">下载 <span class="mono">install_env.bat</span> 后双击运行：自动检测并安装 Python 3.12、创建独立虚拟环境、安装 playwright 与 Chromium 浏览器、下载最新客户端程序，并生成启动脚本和桌面快捷方式。</p>
+  <ul class="bullets">
+    <li>以后升级只需在客户端点「检查更新」，自动替换约 250KB 的 wangpai_client.py，不再下载替换 56MB 的 exe，也不会出现升级后 DLL 加载报错。</li>
+    <li>安装完成后桌面会出现「王牌发布程序」「王牌选剧程序」两个快捷方式，双击即可启动。</li>
+    <li>默认安装到 <span class="mono">%LOCALAPPDATA%\\WangpaiClient</span>；想换目录可以在命令行执行 <span class="mono">install_env.bat "D:\\wangpai"</span>。</li>
+    <li>要从旧 exe 版本迁移：把旧 exe 目录里的 <span class="mono">.state</span> 文件夹和 <span class="mono">config.json</span> 复制到安装目录后再启动，即可沿用 FB 登录态与机器配置。</li>
+    <li>需要 64 位 Windows 10/11，首次安装约 5-10 分钟（主要是 Python 与 Chromium 下载）。</li>
+  </ul>
+  <div class="actions"><a class="btn primary" href="/download/install_env.bat">下载 install_env.bat</a></div>
+</div>
 <div class="grid2">
   <div class="card">
     <h2>选剧程序</h2>
@@ -1691,7 +1704,7 @@ export function viewDownload(): string {
 <div class="card">
   <h3>安装说明</h3>
   <ul class="bullets">
-    <li>两个 exe 放在各自机器上运行即可；首次启动会自动准备 Playwright 浏览器。</li>
+    <li>推荐使用上方的一键安装脚本；下方两个 exe 是单文件版，放在各自机器上运行即可，首次启动会自动准备 Playwright 浏览器。</li>
     <li>选剧程序填写服务器地址与 API Token，拉取完成后在「上传状态」确认全部成功。</li>
     <li>发布程序填写服务器地址、API Token 与机器名，登录 FB 主页后点「同步账号并绑定本机」。</li>
     <li>每台机器首次启动会用主 Token 自动注册一个独立机器 Token，并在设置页记录最近 IP；机器名重复会被拒绝，请按 PC-01、PC-02 区分。</li>

@@ -45,7 +45,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-17.3"
+CLIENT_VERSION = "2026-12-17.5"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -2546,39 +2546,44 @@ class App:
         new = target.with_name(f"{stem}.new.exe")
         new.write_bytes(data)
         bat = target.with_name(f"update-{stem}.bat")
-        # 旧进程必须先完全退出再覆盖 exe，否则新进程解压到临时目录时可能读到损坏的 DLL
+        # 不再无限轮询 PID（PID 会被系统复用导致卡死）：改为直接重试覆盖 exe，
+        # 覆盖不成功时先确认该 PID 仍是本程序再强制结束，并设置最大尝试次数。
         pid = os.getpid()
         bat.write_text(
             "@echo off\r\n"
-            "setlocal enabledelayedexpansion\r\n"
+            "setlocal\r\n"
             'cd /d "%~dp0"\r\n'
             f'set "LOG=%~dp0update-{stem}.log"\r\n'
-            f'echo [%date% %time%] 等待旧进程 {pid} 退出 >> "%LOG%"\r\n'
-            ":wait\r\n"
-            f'tasklist /fi "PID eq {pid}" /nh 2>nul | find "{pid}" >nul\r\n'
-            "if not errorlevel 1 (\r\n"
-            "  timeout /t 1 /nobreak >nul\r\n"
-            "  goto wait\r\n"
-            ")\r\n"
-            f'echo [%date% %time%] 旧进程已退出，开始替换 >> "%LOG%"\r\n'
+            f'echo [%date% %time%] 开始升级，旧进程 {pid} >> "%LOG%"\r\n'
+            "timeout /t 3 /nobreak >nul\r\n"
             "set /a n=0\r\n"
             ":move\r\n"
             "set /a n+=1\r\n"
             f'move /y "{new.name}" "{target.name}" >nul 2>&1\r\n'
-            f'if not exist "{new.name}" goto done\r\n'
-            "if %n% GEQ 15 goto done\r\n"
+            f'if not exist "{new.name}" goto moved\r\n'
+            "if %n% GEQ 10 (\r\n"
+            f'  tasklist /fi "PID eq {pid}" /nh 2>nul | find /i "{target.name}" >nul\r\n'
+            f'  if not errorlevel 1 taskkill /f /pid {pid} >nul 2>&1\r\n'
+            "  timeout /t 2 /nobreak >nul\r\n"
+            ")\r\n"
+            "if %n% GEQ 25 goto failed\r\n"
             "timeout /t 2 /nobreak >nul\r\n"
             "goto move\r\n"
-            ":done\r\n"
-            f'echo [%date% %time%] 替换结束（尝试 %n% 次），启动新版本 >> "%LOG%"\r\n'
+            ":moved\r\n"
+            f'echo [%date% %time%] 已替换（第 %n% 次尝试），启动新版本 >> "%LOG%"\r\n'
             f'start "" /d "%~dp0" "{target.name}"\r\n'
             "timeout /t 12 /nobreak >nul\r\n"
-            f'tasklist /fi "IMAGENAME eq {target.name}" /nh 2>nul | find "{target.name}" >nul\r\n'
+            f'tasklist /fi "IMAGENAME eq {target.name}" /nh 2>nul | find /i "{target.name}" >nul\r\n'
             "if errorlevel 1 (\r\n"
             f'  echo [%date% %time%] 首次启动失败，8 秒后重试 >> "%LOG%"\r\n'
             "  timeout /t 8 /nobreak >nul\r\n"
             f'  start "" /d "%~dp0" "{target.name}"\r\n'
             ")\r\n"
+            'del "%~f0"\r\n'
+            "exit\r\n"
+            ":failed\r\n"
+            f'echo [%date% %time%] 覆盖失败，保留旧版本并重新启动 >> "%LOG%"\r\n'
+            f'start "" /d "%~dp0" "{target.name}"\r\n'
             'del "%~f0"\r\n',
             encoding="mbcs",
             errors="ignore",
@@ -2593,7 +2598,10 @@ class App:
 
     def _finish_update(self, remote: str) -> None:
         if messagebox.askyesno("更新完成", f"已更新到 {remote}。\n现在重启客户端？"):
-            subprocess.Popen([sys.executable, str(Path(__file__).resolve())])
+            # 源码模式：重启时继承角色，避免选剧程序重启后变成发布程序
+            env = os.environ.copy()
+            env["WANGPAI_ROLE"] = self.role
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve())], env=env)
             self.root.destroy()
 
     # ---------- 网络测速
@@ -3081,9 +3089,8 @@ class App:
             policy = self._current_policy()
         if not policy:
             return
-        windows = parse_publish_windows(str(policy.get("windows") or ""))
-        if not in_publish_window(windows):
-            return
+        # 发布时段由服务端按账号计划时区判断，客户端不再用本机时间拦截，
+        # 否则跨时区或错过计划时点后会一直不领取任务
         self.busy = True
         self.ui(lambda: (self.status_var.set("工作流检查任务"), self._set_busy(True)))
         status = "none"
@@ -3103,6 +3110,8 @@ class App:
         elif status == "fail":
             self._agent_next_at = time.time() + 10 * 60
             self.log("[工作流] 本次任务失败，10 分钟后再试")
+        elif status == "outside":
+            self._agent_next_at = time.time() + 10 * 60
         else:
             self._agent_next_at = time.time() + 5 * 60
 
@@ -3117,7 +3126,7 @@ class App:
         res = self._api_request("GET", "/api/agent/jobs?limit=1", token=token)
         jobs = res.get("jobs") or []
         if not jobs:
-            return "none"
+            return "outside" if res.get("reason") == "outside_window" else "none"
         job = jobs[0]
         job_id = job.get("id")
         ep_no = int(job.get("part") or 1)
