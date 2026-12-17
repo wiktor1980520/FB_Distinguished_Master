@@ -2150,15 +2150,16 @@ app.post("/accounts/:id/update", async (c) => {
     .first<Account>();
   if (!current) return c.redirect("/accounts", 303);
   const token = f("access_token").trim();
+  // 表单留空的字段保留原值，避免改名时把 handle / page_url / 授权信息清空
   await db
     .prepare(
       "UPDATE accounts SET name=?, handle=?, page_url=?, external_id=?, access_token=? WHERE user_id=? AND id=?",
     )
     .bind(
       f("name").trim() || current.name,
-      f("handle").trim(),
-      f("page_url").trim(),
-      f("external_id").trim(),
+      f("handle").trim() || current.handle || "",
+      f("page_url").trim() || current.page_url || "",
+      f("external_id").trim() || current.external_id || "",
       token || current.access_token || "",
       user.id,
       id,
