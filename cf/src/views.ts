@@ -48,6 +48,7 @@ const NAV: Array<[string, string]> = [
   ["/", "看板"],
   ["/accounts", "主页账号"],
   ["/account-plans", "运营计划"],
+  ["/page-jobs", "主页创建"],
   ["/episodes", "剧集素材"],
   ["/queue", "发布队列"],
   ["/package", "今日发布包"],
@@ -2373,6 +2374,149 @@ export function viewManual(user: User): string {
 }
 
 // ---------------------------------------------------------------- 账号运营计划
+// ---------------------------------------------------------------- 主页创建
+export async function viewPageJobs(env: Env, user: User, msg = ""): Promise<string> {
+  const db = env.DB;
+  const jobs = await db
+    .prepare(
+      "SELECT j.*, a.name AS account_name FROM page_jobs j JOIN accounts a ON a.id=j.account_id" +
+        " WHERE j.user_id=? ORDER BY j.id DESC LIMIT 100",
+    )
+    .bind(user.id)
+    .all<{
+      id: number;
+      account_id: number;
+      name: string;
+      status: string;
+      attempts: number;
+      error: string;
+      verify_note: string;
+      page_url: string;
+      created_at: string;
+      account_name: string;
+    }>();
+  const profiles = await db
+    .prepare(
+      "SELECT a.id,a.name,a.page_url,a.page_auto,a.page_status," +
+        " (SELECT COUNT(*) FROM page_jobs j WHERE j.account_id=a.id AND j.status IN ('queued','creating','verify_required')) AS active_jobs," +
+        " (SELECT COUNT(*) FROM accounts p WHERE p.user_id=a.user_id AND p.source_account_id=a.id) AS pages" +
+        " FROM accounts a WHERE a.user_id=? AND a.platform='facebook_profile' AND a.status='active' ORDER BY a.id",
+    )
+    .bind(user.id)
+    .all<{
+      id: number;
+      name: string;
+      page_url: string | null;
+      page_auto: number;
+      page_status: string;
+      active_jobs: number;
+      pages: number;
+    }>();
+
+  const statusText = (status: string): string => {
+    const map: Record<string, string> = {
+      queued: "排队中",
+      creating: "建页中",
+      verify_required: "待人工验证",
+      created: "已创建",
+      failed: "失败",
+      cancelled: "已取消",
+    };
+    const color =
+      status === "created"
+        ? "var(--green)"
+        : status === "queued" || status === "creating"
+          ? "var(--gold)"
+          : status === "cancelled"
+            ? "var(--muted)"
+            : "var(--red)";
+    return `<span style="color:${color}">${e(map[status] ?? status)}</span>`;
+  };
+
+  const profileRows =
+    profiles.results
+      .map((p) => {
+        const action =
+          Number(p.active_jobs) > 0
+            ? '<span class="muted">进行中</span>'
+            : '<form method="post" action="/page-jobs" style="display:inline">' +
+              '<input type="hidden" name="action" value="create">' +
+              `<input type="hidden" name="account_id" value="${p.id}">` +
+              '<button class="btn sm" type="submit">创建公共主页</button></form>';
+        return (
+          `<tr><td>#${p.id} ${e(p.name)}<div class="muted mono" style="font-size:11px">${e(p.page_url || "-")}</div></td>` +
+          `<td>${p.page_auto ? "自动排队" : "手动"}</td>` +
+          `<td>${e(p.page_status || "-")}</td><td>${Number(p.pages)}</td>` +
+          `<td>${action}</td></tr>`
+        );
+      })
+      .join("") ||
+    '<tr><td colspan="5" class="muted">还没有个人主页账号：请先在客户端完成 FB 登录并同步账号。</td></tr>';
+
+  const jobRows =
+    jobs.results
+      .map((j) => {
+        const canRetry = ["failed", "verify_required", "cancelled"].includes(j.status);
+        const canCancel = ["queued", "creating", "verify_required", "failed"].includes(j.status);
+        const retry = canRetry
+          ? '<form method="post" action="/page-jobs" style="display:inline">' +
+            '<input type="hidden" name="action" value="retry">' +
+            `<input type="hidden" name="id" value="${j.id}">` +
+            '<button class="btn sm" type="submit">重试</button></form>'
+          : "";
+        const cancel = canCancel
+          ? '<form method="post" action="/page-jobs" style="display:inline">' +
+            '<input type="hidden" name="action" value="cancel">' +
+            `<input type="hidden" name="id" value="${j.id}">` +
+            '<button class="btn sm" type="submit">取消</button></form>'
+          : "";
+        return (
+          `<tr><td>#${j.id}</td><td>${e(j.account_name)}</td><td>${e(j.name)}</td>` +
+          `<td>${statusText(j.status)}</td><td>${j.attempts}</td>` +
+          `<td class="mono">${e(fmtOrDash(j.created_at))}</td>` +
+          `<td class="muted" style="max-width:260px">${e(
+            j.error || j.verify_note || j.page_url || "-",
+          )}</td>` +
+          `<td><div class="actions" style="margin:0">${retry}${cancel}</div></td></tr>`
+        );
+      })
+      .join("") ||
+    '<tr><td colspan="8" class="muted">还没有建页任务。</td></tr>';
+
+  const pending = jobs.results.filter((j) =>
+    ["queued", "creating", "verify_required"].includes(j.status),
+  ).length;
+  const createdCount = jobs.results.filter((j) => j.status === "created").length;
+  const failedCount = jobs.results.filter((j) => j.status === "failed").length;
+
+  const body =
+    `<div class="card">
+  <h1>主页创建</h1>
+  <div class="sub">个人号 → 自动创建公共主页 → 自动挂「新主页养号计划」→ 冷却 24 小时后开始发布。</div>
+  ${msg ? `<div class="tag" style="margin-top:8px">${e(msg)}</div>` : ""}
+  <div class="kpis" style="margin-top:12px">
+    <div class="kpi"><div class="label">进行中</div><div class="val${pending ? " warn" : " zero"}">${pending}</div></div>
+    <div class="kpi"><div class="label">已创建</div><div class="val">${createdCount}</div></div>
+    <div class="kpi"><div class="label">失败</div><div class="val${failedCount ? " bad" : " zero"}">${failedCount}</div></div>
+  </div>
+  <div class="muted" style="font-size:12px;margin-top:8px">
+    自动建页在账号当地 10:00-20:00 执行，单号每天最多 1 个、全局每天 3 个；需要发布客户端在线（2026-12-17.1 及以上）。
+  </div>
+</div>
+<div class="card">
+  <h2>个人号</h2>
+  <div class="muted" style="font-size:12px;margin-bottom:8px">点「创建公共主页」立即排队，不必等自动窗口。已有公共主页的个人号会显示已建数量。</div>
+  <table><thead><tr><th>账号</th><th>建页方式</th><th>主页状态</th><th>已建主页</th><th>操作</th></tr></thead>
+  <tbody>${profileRows}</tbody></table>
+</div>
+<div class="card">
+  <h2>建页任务</h2>
+  <table><thead><tr><th>#</th><th>个人号</th><th>目标主页</th><th>状态</th><th>尝试</th><th>创建时间</th><th>说明</th><th>操作</th></tr></thead>
+  <tbody>${jobRows}</tbody></table>
+</div>`;
+  return page("主页创建", "/page-jobs", body, user);
+}
+
 export async function viewAccountPlans(env: Env, user: User, note = ""): Promise<string> {
   const db = env.DB;
   const today = todayStr();

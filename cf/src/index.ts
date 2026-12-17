@@ -43,8 +43,11 @@ import {
 import { generateAiPlans } from "./planner";
 import {
   PageJob,
+  cancelPageJob,
+  createPageJob,
   ensurePageJobs,
   generatePageIdentity,
+  requeuePageJob,
   retryPageJob,
   settlePageCreated,
   takePageJobs,
@@ -66,6 +69,7 @@ import {
   viewLogs,
   viewManual,
   viewPackage,
+  viewPageJobs,
   viewQueue,
   viewRegister,
   viewSettings,
@@ -1118,22 +1122,46 @@ app.post("/api/agent/page-jobs", async (c) => {
     .bind(accountId)
     .first();
   if (active) return c.json({ ok: true, deduped: true });
-  const identity = await generatePageIdentity(db, user.id);
-  const now = nowTs();
-  const res = await db
-    .prepare(
-      "INSERT OR IGNORE INTO page_jobs(user_id,account_id,name,category,bio,status," +
-        "attempts,error,page_url,verify_note,created_at,updated_at)" +
-        " VALUES(?,?,?,?,?,'queued',0,'','','',?,?)",
-    )
-    .bind(user.id, accountId, identity.name, identity.category, identity.bio, now, now)
-    .run();
-  await db
-    .prepare("UPDATE accounts SET page_status='queued', page_theme=? WHERE user_id=? AND id=?")
-    .bind(identity.name, user.id, accountId)
-    .run();
-  await audit(c, "page_job_create", `account:${accountId}`, identity.name);
-  return c.json({ ok: true, id: Number(res.meta.last_row_id ?? 0) });
+  const created = await createPageJob(db, user.id, accountId);
+  if (!created.ok) return c.json({ error: created.error ?? "提交失败" }, 400);
+  await audit(c, "page_job_create", `account:${accountId}`, "");
+  return c.json({ ok: true, id: created.id ?? 0 });
+});
+
+/** 主页创建页：个人号建页入口与任务列表。 */
+app.get("/page-jobs", async (c) => {
+  const user = c.get("user");
+  try {
+    await ensurePageJobs(c.env.DB, user.id);
+  } catch (err) {
+    console.error("ensure page jobs failed", err);
+  }
+  return c.html(await viewPageJobs(c.env, user, c.req.query("msg") ?? ""));
+});
+
+app.post("/page-jobs", async (c) => {
+  const user = c.get("user");
+  const f = await formReader(c);
+  const action = f("action") || "create";
+  const db = c.env.DB;
+  let message = "";
+  if (action === "create") {
+    const accountId = Number(f("account_id"));
+    const res = await createPageJob(db, user.id, accountId);
+    if (!res.ok) message = res.error ?? "提交失败";
+    else if (res.deduped) message = "该账号已有进行中的建页任务";
+    else {
+      message = `已排队：${res.id ? `任务 #${res.id}` : "任务已创建"}`;
+      await audit(c, "page_job_create", `account:${accountId}`, "");
+    }
+  } else if (action === "retry") {
+    message = (await requeuePageJob(db, user.id, Number(f("id")))) ? "已重新排队" : "任务不存在";
+  } else if (action === "cancel") {
+    message = (await cancelPageJob(db, user.id, Number(f("id")))) ? "已取消任务" : "任务不存在";
+  } else {
+    message = "未知操作";
+  }
+  return c.redirect(`/page-jobs?msg=${encodeURIComponent(message)}`, 303);
 });
 
 /** 建页结果回报：created 登记账号并挂养号计划；verify_required 停在人工；failed 换名重试。 */

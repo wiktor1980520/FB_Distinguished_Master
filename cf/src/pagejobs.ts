@@ -196,6 +196,93 @@ export async function takePageJobs(
   return rows.results;
 }
 
+/** 手动提交一条建页任务（接口与页面共用）。 */
+export async function createPageJob(
+  db: D1Database,
+  userId: number,
+  accountId: number,
+): Promise<{ ok: boolean; id?: number; deduped?: boolean; error?: string }> {
+  const account = await db
+    .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
+    .bind(userId, accountId)
+    .first<Account>();
+  if (!account) return { ok: false, error: "账号不存在" };
+  if (account.platform !== "facebook_profile") {
+    return { ok: false, error: "只有个人主页账号可以创建公共主页" };
+  }
+  const active = await db
+    .prepare(
+      "SELECT 1 AS x FROM page_jobs WHERE account_id=? AND status IN ('queued','creating','verify_required')",
+    )
+    .bind(accountId)
+    .first();
+  if (active) return { ok: true, deduped: true };
+  const identity = await generatePageIdentity(db, userId);
+  const now = nowTs();
+  const res = await db
+    .prepare(
+      "INSERT OR IGNORE INTO page_jobs(user_id,account_id,name,category,bio,status," +
+        "attempts,error,page_url,verify_note,created_at,updated_at)" +
+        " VALUES(?,?,?,?,?,'queued',0,'','','',?,?)",
+    )
+    .bind(userId, accountId, identity.name, identity.category, identity.bio, now, now)
+    .run();
+  await db
+    .prepare("UPDATE accounts SET page_status='queued', page_theme=? WHERE user_id=? AND id=?")
+    .bind(identity.name, userId, accountId)
+    .run();
+  return { ok: true, id: Number(res.meta.last_row_id ?? 0) };
+}
+
+/** 手动重试：把失败/待验证任务放回队列并清零尝试次数。 */
+export async function requeuePageJob(
+  db: D1Database,
+  userId: number,
+  jobId: number,
+): Promise<boolean> {
+  const job = await db
+    .prepare("SELECT * FROM page_jobs WHERE user_id=? AND id=?")
+    .bind(userId, jobId)
+    .first<PageJob>();
+  if (!job) return false;
+  if (["queued", "creating"].includes(job.status)) return true;
+  const now = nowTs();
+  await db
+    .prepare(
+      "UPDATE page_jobs SET status='queued', attempts=0, error='', verify_note='', updated_at=?" +
+        " WHERE user_id=? AND id=?",
+    )
+    .bind(now, userId, jobId)
+    .run();
+  await db
+    .prepare("UPDATE accounts SET page_status='queued', page_block_until='' WHERE user_id=? AND id=?")
+    .bind(userId, job.account_id)
+    .run();
+  return true;
+}
+
+/** 取消任务：不再执行，账号回到未建页状态。 */
+export async function cancelPageJob(
+  db: D1Database,
+  userId: number,
+  jobId: number,
+): Promise<boolean> {
+  const job = await db
+    .prepare("SELECT * FROM page_jobs WHERE user_id=? AND id=?")
+    .bind(userId, jobId)
+    .first<PageJob>();
+  if (!job) return false;
+  await db
+    .prepare("UPDATE page_jobs SET status='cancelled', updated_at=? WHERE user_id=? AND id=?")
+    .bind(nowTs(), userId, jobId)
+    .run();
+  await db
+    .prepare("UPDATE accounts SET page_status='' WHERE user_id=? AND id=?")
+    .bind(userId, job.account_id)
+    .run();
+  return true;
+}
+
 /** 建页成功后：登记公共主页账号、按模板挂养号计划、补齐短链。 */
 export async function settlePageCreated(
   db: D1Database,

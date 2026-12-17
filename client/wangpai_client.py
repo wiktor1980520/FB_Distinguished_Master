@@ -45,7 +45,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-17.2"
+CLIENT_VERSION = "2026-12-17.3"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -1401,6 +1401,21 @@ def _page_id_from_url(url: str) -> str:
     return m.group(1) if m else ""
 
 
+# 这些是 Facebook 界面文案（菜单、页签标题），被当成账号名说明抓取到了错误的页面
+BOGUS_FB_NAMES = (
+    "管理專頁", "管理主页", "管理粉絲專頁", "管理粉丝专页",
+    "manage pages", "manage page", "pages", "facebook", "home",
+    "首頁", "首页", "通知", "notifications", "messenger", "log in", "login",
+)
+
+
+def _is_bogus_fb_name(name: str) -> bool:
+    text = (name or "").strip().lower()
+    if not text:
+        return True
+    return text in BOGUS_FB_NAMES or text.startswith("管理") or text.endswith("專頁")
+
+
 def _managed_page_links(page) -> list:
     """返回当前账号管理的主页列表 [{name, url, id}]。"""
     page.goto(
@@ -1565,6 +1580,14 @@ def read_fb_profile(profile_dir: Path | None = None, log=print) -> dict:
                 name = _profile_name_from_page(page)
             if name.lower() in ("facebook", "log in", "login"):
                 name = ""
+            if name and _is_bogus_fb_name(name):
+                log(f"[FB] 忽略疑似界面文案的名称：{name}")
+                name = ""
+            if not name:
+                parsed_tmp = urllib.parse.urlparse(url)
+                pid = urllib.parse.parse_qs(parsed_tmp.query).get("id", [""])[0]
+                name = f"FB 个人号 {pid}" if pid else "FB 个人号"
+                log(f"[FB] 未能读取个人主页名称，临时使用：{name}，可在服务端「主页账号」改名")
             handle = ""
             parsed = urllib.parse.urlparse(url)
             path = parsed.path.strip("/")
@@ -4378,9 +4401,12 @@ class App:
             if page_entries:
                 ids = []
                 for entry in page_entries:
+                    entry_name = entry["name"]
+                    if _is_bogus_fb_name(entry_name):
+                        entry_name = ""
                     res = upsert_account_local(
                         "facebook_page",
-                        account_display_name(entry["name"], entry["url"]),
+                        account_display_name(entry_name, entry["url"]),
                         entry["url"],
                         "",
                     )
