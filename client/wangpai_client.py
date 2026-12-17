@@ -45,7 +45,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-17.1"
+CLIENT_VERSION = "2026-12-17.2"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -2523,12 +2523,39 @@ class App:
         new = target.with_name(f"{stem}.new.exe")
         new.write_bytes(data)
         bat = target.with_name(f"update-{stem}.bat")
+        # 旧进程必须先完全退出再覆盖 exe，否则新进程解压到临时目录时可能读到损坏的 DLL
+        pid = os.getpid()
         bat.write_text(
             "@echo off\r\n"
+            "setlocal enabledelayedexpansion\r\n"
             'cd /d "%~dp0"\r\n'
+            f'set "LOG=%~dp0update-{stem}.log"\r\n'
+            f'echo [%date% %time%] 等待旧进程 {pid} 退出 >> "%LOG%"\r\n'
+            ":wait\r\n"
+            f'tasklist /fi "PID eq {pid}" /nh 2>nul | find "{pid}" >nul\r\n'
+            "if not errorlevel 1 (\r\n"
+            "  timeout /t 1 /nobreak >nul\r\n"
+            "  goto wait\r\n"
+            ")\r\n"
+            f'echo [%date% %time%] 旧进程已退出，开始替换 >> "%LOG%"\r\n'
+            "set /a n=0\r\n"
+            ":move\r\n"
+            "set /a n+=1\r\n"
+            f'move /y "{new.name}" "{target.name}" >nul 2>&1\r\n'
+            f'if not exist "{new.name}" goto done\r\n'
+            "if %n% GEQ 15 goto done\r\n"
             "timeout /t 2 /nobreak >nul\r\n"
-            f'move /y "{new.name}" "{target.name}"\r\n'
-            f'start "" "{target.name}"\r\n'
+            "goto move\r\n"
+            ":done\r\n"
+            f'echo [%date% %time%] 替换结束（尝试 %n% 次），启动新版本 >> "%LOG%"\r\n'
+            f'start "" /d "%~dp0" "{target.name}"\r\n'
+            "timeout /t 12 /nobreak >nul\r\n"
+            f'tasklist /fi "IMAGENAME eq {target.name}" /nh 2>nul | find "{target.name}" >nul\r\n'
+            "if errorlevel 1 (\r\n"
+            f'  echo [%date% %time%] 首次启动失败，8 秒后重试 >> "%LOG%"\r\n'
+            "  timeout /t 8 /nobreak >nul\r\n"
+            f'  start "" /d "%~dp0" "{target.name}"\r\n'
+            ")\r\n"
             'del "%~f0"\r\n',
             encoding="mbcs",
             errors="ignore",
