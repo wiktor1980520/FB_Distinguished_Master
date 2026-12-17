@@ -514,6 +514,61 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
   const gaps = await computeMaterialGaps(db, env.ASSETS, userId);
   const gapAlerts = gaps.filter((g) => g.remaining < g.need);
 
+  const pageJobList = await db
+    .prepare(
+      "SELECT j.id,j.name,j.status,j.attempts,j.error,j.verify_note,j.created_at,j.page_url," +
+        " a.name AS account_name FROM page_jobs j JOIN accounts a ON a.id=j.account_id" +
+        " WHERE j.user_id=? ORDER BY j.id DESC LIMIT 8",
+    )
+    .bind(userId)
+    .all<{
+      id: number;
+      name: string;
+      status: string;
+      attempts: number;
+      error: string;
+      verify_note: string;
+      created_at: string;
+      page_url: string;
+      account_name: string;
+    }>();
+  const pagePendingRow = await db
+    .prepare(
+      "SELECT COUNT(*) AS c FROM page_jobs WHERE user_id=? AND status IN ('queued','creating','verify_required')",
+    )
+    .bind(userId)
+    .first<{ c: number }>();
+  const pagePending = Number(pagePendingRow?.c ?? 0);
+  const pageStatusText = (status: string): string => {
+    const map: Record<string, string> = {
+      queued: "排队中",
+      creating: "建页中",
+      verify_required: "待人工验证",
+      created: "已创建",
+      failed: "失败",
+    };
+    const color =
+      status === "created"
+        ? "var(--green)"
+        : status === "queued" || status === "creating"
+          ? "var(--gold)"
+          : "var(--red)";
+    return `<span style="color:${color}">${e(map[status] ?? status)}</span>`;
+  };
+  const pageJobRows =
+    pageJobList.results
+      .map(
+        (r) =>
+          `<tr><td>${e(r.account_name)}</td><td>${e(r.name)}</td>` +
+          `<td>${pageStatusText(r.status)}</td><td>${r.attempts}</td>` +
+          `<td class="mono">${e(fmtOrDash(r.created_at))}</td>` +
+          `<td class="muted" style="max-width:240px">${e(
+            r.error || r.verify_note || (r.page_url ? r.page_url : "-"),
+          )}</td></tr>`,
+      )
+      .join("") ||
+    '<tr><td colspan="6" class="muted">还没有建页任务。个人号绑定本机后，服务端在当地 10:00-20:00 自动排队。</td></tr>';
+
   const rows =
     recent.results
       .map(
@@ -670,7 +725,7 @@ main.dash-main .sub,main.dash-main .tile .v{font-size:16px}
 main.dash-main h1{font-size:28px}
 main.dash-main h2{font-size:18px}
 main.dash-main .kpi .val{font-size:26px;color:var(--txt)}
-main.dash-main .kpis{grid-template-columns:repeat(11,1fr);gap:8px}
+main.dash-main .kpis{grid-template-columns:repeat(12,1fr);gap:8px}
 main.dash-main .kpi{padding:10px 12px}
 main.dash-main .kpi.plan{background:var(--panel2)}
 main.dash-main .kpi.plan .val{font-size:24px}
@@ -730,6 +785,7 @@ main.dash-main [style*="font-size:12px"]{font-size:15px!important}
   <div class="kpi plan"><div class="label">今日已发</div><div class="val ${planStat.published ? "ok" : "zero"}">${planStat.published}</div></div>
   <div class="kpi plan"><div class="label">失败</div><div class="val ${planStat.failed ? "bad" : "zero"}">${planStat.failed}</div></div>
   <div class="kpi plan"><div class="label">素材缺口</div><div class="val ${gapAlerts.length ? "bad" : "zero"}">${gapAlerts.length}</div></div>
+  <div class="kpi plan"><div class="label">待建主页</div><div class="val ${pagePending ? "warn" : "zero"}">${pagePending}</div></div>
 </div>
 <div class="card">
   <h2>转化漏斗（按帖归因）</h2>
@@ -813,6 +869,12 @@ main.dash-main [style*="font-size:12px"]{font-size:15px!important}
   <div class="muted" style="font-size:12px;margin-bottom:8px">点击数来自带 ?p= 的短链；赞/评/享/看在客户端采集到帖子链接后抓取（每 6 小时最多一次）。</div>
   <table><thead><tr><th>剧集</th><th>主页</th><th>时间</th><th>点击</th><th>赞</th><th>评</th><th>享</th><th>看</th><th></th></tr></thead>
   <tbody>${postRows}</tbody></table>
+</div>
+<div class="card">
+  <h2>主页创建</h2>
+  <div class="muted" style="font-size:12px;margin-bottom:8px">个人号绑定本机后自动排队建公共主页；触发验证码会停下等人工，建页成功后自动挂「新主页养号计划」并冷却 24 小时。</div>
+  <table><thead><tr><th>个人号</th><th>目标主页</th><th>状态</th><th>尝试</th><th>时间</th><th>说明</th></tr></thead>
+  <tbody>${pageJobRows}</tbody></table>
 </div>
 <div class="card">
   <h2>平台 API 接入状态</h2>

@@ -1,0 +1,373 @@
+/** 公共主页自动创建：命名生成、任务排队、建页成功后登记与养号计划。 */
+import {
+  APP_URL,
+  Account,
+  Episode,
+  ensureLink,
+  inPolicyWindowAt,
+  nowTs,
+  todayStr,
+} from "./data";
+
+/** 新建主页使用的分类、时区与建页窗口。 */
+export const PAGE_CATEGORY = "Entertainment";
+export const PAGE_TZ = "America/New_York";
+const PAGE_WINDOW = "10:00-20:00";
+const PAGE_STAGES = "3:1,7:2,14:3,0:2";
+const PAGE_SLOTS = "11:00,19:00";
+const PAGE_TEMPLATE_NAME = "新主页养号计划";
+const WARMUP_HOURS = 24;
+const MAX_ATTEMPTS = 3;
+const GLOBAL_DAILY_PAGES = 3;
+const DAILY_PER_ACCOUNT = 1;
+
+export interface PageJob {
+  id: number;
+  user_id: number;
+  account_id: number;
+  name: string;
+  category: string;
+  bio: string;
+  status: string;
+  attempts: number;
+  error: string;
+  page_url: string;
+  verify_note: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PageJobRow extends PageJob {
+  account_name: string;
+  account_page_url: string | null;
+}
+
+const PAGE_ADJ = [
+  "Midnight",
+  "Golden",
+  "Velvet",
+  "Neon",
+  "Secret",
+  "Whisper",
+  "Crimson",
+  "Lunar",
+  "Urban",
+  "Wild",
+  "Silent",
+  "Amber",
+];
+const PAGE_NOUN = [
+  "Drama Hub",
+  "Reel Stories",
+  "Short Drama",
+  "Story Room",
+  "Episode Box",
+  "Binge Corner",
+  "Series Club",
+  "Drama Daily",
+];
+const PAGE_SUFFIX = ["", "", "", "TV", "Official", "HQ"];
+const PAGE_BIO = [
+  "Daily short drama clips and full episodes. New drops every day.",
+  "Binge-worthy short dramas, updated daily. Full episodes inside.",
+  "Romance, secrets and twists — new short drama episodes every day.",
+];
+
+const pick = <T,>(list: T[]): T => list[Math.floor(Math.random() * list.length)];
+
+/** 生成全局唯一的主页名称、分类与简介（名称与历史任务、现有账号都不冲突）。 */
+export async function generatePageIdentity(
+  db: D1Database,
+  userId: number,
+): Promise<{ name: string; category: string; bio: string }> {
+  const bio = `${pick(PAGE_BIO)} Watch full series: ${APP_URL}`;
+  for (let i = 0; i < 20; i++) {
+    const suffix = pick(PAGE_SUFFIX);
+    const name = `${pick(PAGE_ADJ)} ${pick(PAGE_NOUN)}${suffix ? ` ${suffix}` : ""}`;
+    const dupJob = await db.prepare("SELECT 1 AS x FROM page_jobs WHERE name=?")
+      .bind(name)
+      .first();
+    if (dupJob) continue;
+    const dupAccount = await db
+      .prepare("SELECT 1 AS x FROM accounts WHERE user_id=? AND lower(name)=lower(?)")
+      .bind(userId, name)
+      .first();
+    if (dupAccount) continue;
+    return { name, category: PAGE_CATEGORY, bio };
+  }
+  const fallback = `Drama Hub ${Date.now().toString(36).slice(-4).toUpperCase()}`;
+  return { name: fallback, category: PAGE_CATEGORY, bio };
+}
+
+/**
+ * 给「已登录个人号、但还没有公共主页」的账号排队建页任务。
+ * 约束：账号当地 10:00-20:00、单账号每天 1 个、全局每天 3 个、暂停期内不建。
+ */
+export async function ensurePageJobs(db: D1Database, userId: number): Promise<number> {
+  if (!inPolicyWindowAt(PAGE_WINDOW, PAGE_TZ)) return 0;
+  const now = nowTs();
+  const today = todayStr();
+  const global = await db
+    .prepare("SELECT COUNT(*) AS c FROM page_jobs WHERE user_id=? AND date(created_at)=?")
+    .bind(userId, today)
+    .first<{ c: number }>();
+  let room = GLOBAL_DAILY_PAGES - Number(global?.c ?? 0);
+  if (room <= 0) return 0;
+
+  const rows = await db
+    .prepare(
+      "SELECT a.id, a.name FROM accounts a" +
+        " WHERE a.user_id=? AND a.platform='facebook_profile' AND a.status='active'" +
+        " AND a.page_auto=1" +
+        " AND (a.page_block_until='' OR datetime(a.page_block_until)<=datetime(?))" +
+        " AND NOT EXISTS (SELECT 1 FROM page_jobs j WHERE j.account_id=a.id" +
+        " AND j.status IN ('queued','creating','verify_required'))" +
+        " AND NOT EXISTS (SELECT 1 FROM accounts p WHERE p.user_id=a.user_id" +
+        " AND p.platform IN ('facebook','facebook_page') AND p.source_account_id=a.id)" +
+        " ORDER BY a.id",
+    )
+    .bind(userId, now)
+    .all<{ id: number; name: string }>();
+
+  let created = 0;
+  for (const account of rows.results) {
+    if (room <= 0) break;
+    const mine = await db
+      .prepare("SELECT COUNT(*) AS c FROM page_jobs WHERE account_id=? AND date(created_at)=?")
+      .bind(account.id, today)
+      .first<{ c: number }>();
+    if (Number(mine?.c ?? 0) >= DAILY_PER_ACCOUNT) continue;
+    const identity = await generatePageIdentity(db, userId);
+    const res = await db
+      .prepare(
+        "INSERT OR IGNORE INTO page_jobs(user_id,account_id,name,category,bio,status," +
+          "attempts,error,page_url,verify_note,created_at,updated_at)" +
+          " VALUES(?,?,?,?,?,'queued',0,'','','',?,?)",
+      )
+      .bind(
+        userId,
+        account.id,
+        identity.name,
+        identity.category,
+        identity.bio,
+        now,
+        now,
+      )
+      .run();
+    if (!res.meta.changes) continue;
+    await db
+      .prepare("UPDATE accounts SET page_status='queued', page_theme=? WHERE user_id=? AND id=?")
+      .bind(identity.name, userId, account.id)
+      .run();
+    created += 1;
+    room -= 1;
+  }
+  return created;
+}
+
+/** 下发待执行的建页任务：只取本机绑定的账号，取到即置为 creating（30 分钟后可被重新领取）。 */
+export async function takePageJobs(
+  db: D1Database,
+  userId: number,
+  machine: string,
+  limit: number,
+): Promise<PageJobRow[]> {
+  const now = nowTs();
+  const stale = new Date(Date.now() + 8 * 3600_000 - 30 * 60_000)
+    .toISOString()
+    .slice(0, 19)
+    .replace("T", " ");
+  const rows = await db
+    .prepare(
+      "SELECT j.*, a.name AS account_name, a.page_url AS account_page_url" +
+        " FROM page_jobs j JOIN accounts a ON a.id=j.account_id" +
+        " WHERE j.user_id=? AND (a.machine=? OR a.machine IS NULL OR a.machine='')" +
+        " AND (j.status='queued' OR (j.status='creating' AND datetime(j.updated_at)<datetime(?)))" +
+        " ORDER BY j.id LIMIT ?",
+    )
+    .bind(userId, machine, stale, limit)
+    .all<PageJobRow>();
+  for (const row of rows.results) {
+    await db
+      .prepare("UPDATE page_jobs SET status='creating', updated_at=? WHERE id=? AND user_id=?")
+      .bind(now, row.id, userId)
+      .run();
+  }
+  return rows.results;
+}
+
+/** 建页成功后：登记公共主页账号、按模板挂养号计划、补齐短链。 */
+export async function settlePageCreated(
+  db: D1Database,
+  userId: number,
+  job: PageJob,
+  rawUrl: string,
+  origin: string,
+): Promise<Account | null> {
+  const url = normalizePageUrl(rawUrl);
+  if (!url) return null;
+  const now = nowTs();
+  const warmupUntil = new Date(Date.now() + 8 * 3600_000 + WARMUP_HOURS * 3600_000)
+    .toISOString()
+    .slice(0, 19)
+    .replace("T", " ");
+  const existing = await db
+    .prepare("SELECT * FROM accounts WHERE user_id=? AND lower(page_url)=lower(?)")
+    .bind(userId, url)
+    .first<Account>();
+  let accountId = existing?.id ?? 0;
+  if (existing) {
+    await db
+      .prepare(
+        "UPDATE accounts SET status='active', page_status='warming', page_theme=?," +
+          " warmup_until=?, source_account_id=? WHERE user_id=? AND id=?",
+      )
+      .bind(job.name, warmupUntil, job.account_id, userId, existing.id)
+      .run();
+  } else {
+    const res = await db
+      .prepare(
+        "INSERT INTO accounts(user_id,platform,name,handle,page_url,external_id,access_token," +
+          "status,note,created_at,page_status,page_theme,warmup_until,source_account_id)" +
+          " VALUES(?,'facebook',?,'',?,'','','active',?,?,'warming',?,?,?)",
+      )
+      .bind(
+        userId,
+        job.name,
+        url,
+        `自动创建于个人号 #${job.account_id}`,
+        now,
+        job.name,
+        warmupUntil,
+        job.account_id,
+      )
+      .run();
+    accountId = Number(res.meta.last_row_id);
+  }
+  const account = await db
+    .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
+    .bind(userId, accountId)
+    .first<Account>();
+  if (!account) return null;
+
+  const template = await ensureNewPageTemplate(db, userId);
+  await db
+    .prepare(
+      "INSERT OR IGNORE INTO account_plans(user_id,account_id,status,start_date,stages," +
+        "daily_slots,timezone,template_id,cursor_index,last_generated,note,created_at,updated_at)" +
+        " VALUES(?,?,'active',?,?,?,?,?,0,'','',?,?)",
+    )
+    .bind(
+      userId,
+      account.id,
+      todayStr(),
+      template.stages,
+      template.slots,
+      template.timezone,
+      template.id,
+      now,
+      now,
+    )
+    .run();
+
+  const episodes = await db
+    .prepare("SELECT * FROM episodes WHERE user_id=? ORDER BY id")
+    .bind(userId)
+    .all<Episode>();
+  for (const episode of episodes.results) {
+    await ensureLink(db, account, episode, "episode", origin);
+    await ensureLink(db, account, episode, "app", origin);
+  }
+  return account;
+}
+
+/** 「新主页养号计划」模板：前 3 天 1 条、4-7 天 2 条、8-14 天 3 条，之后 2 条。 */
+async function ensureNewPageTemplate(
+  db: D1Database,
+  userId: number,
+): Promise<{ id: number; stages: string; slots: string; timezone: string }> {
+  const row = await db
+    .prepare("SELECT id,stages,daily_slots,timezone FROM plan_templates WHERE user_id=? AND name=?")
+    .bind(userId, PAGE_TEMPLATE_NAME)
+    .first<{ id: number; stages: string; daily_slots: string; timezone: string }>();
+  if (row) {
+    return { id: row.id, stages: row.stages, slots: row.daily_slots, timezone: row.timezone };
+  }
+  const now = nowTs();
+  const res = await db
+    .prepare(
+      "INSERT INTO plan_templates(user_id,name,stages,daily_slots,drama_scope,drama_ids," +
+        "timezone,created_at,updated_at) VALUES(?,?,?,?,'all','[]',?,?,?)",
+    )
+    .bind(userId, PAGE_TEMPLATE_NAME, PAGE_STAGES, PAGE_SLOTS, PAGE_TZ, now, now)
+    .run();
+  return {
+    id: Number(res.meta.last_row_id),
+    stages: PAGE_STAGES,
+    slots: PAGE_SLOTS,
+    timezone: PAGE_TZ,
+  };
+}
+
+/** 主页 URL 归一化：profile.php 只保留 id，其余去掉查询串。 */
+export function normalizePageUrl(raw: string): string {
+  const text = (raw || "").trim();
+  if (!text) return "";
+  try {
+    const u = new URL(text);
+    u.hash = "";
+    if (u.pathname === "/profile.php") {
+      const id = u.searchParams.get("id");
+      u.search = id ? `?id=${id}` : "";
+    } else {
+      u.search = "";
+    }
+    return u.toString().replace(/\/+$/, "");
+  } catch {
+    return text.replace(/\/+$/, "");
+  }
+}
+
+/** 建页失败/验证后的处理：可重试则换名重排，超限则暂停该账号建页。 */
+export async function retryPageJob(
+  db: D1Database,
+  userId: number,
+  job: PageJob,
+  reason: string,
+  blockHours: number,
+): Promise<{ retried: boolean; blocked: boolean }> {
+  const now = nowTs();
+  const attempts = Number(job.attempts ?? 0) + 1;
+  if (attempts >= MAX_ATTEMPTS) {
+    await db
+      .prepare("UPDATE page_jobs SET status='failed', attempts=?, error=?, updated_at=? WHERE id=?")
+      .bind(attempts, reason.slice(0, 300), now, job.id)
+      .run();
+    await db
+      .prepare("UPDATE accounts SET page_status='paused', page_block_until=? WHERE user_id=? AND id=?")
+      .bind(plusHours(blockHours), userId, job.account_id)
+      .run();
+    return { retried: false, blocked: true };
+  }
+  const identity = await generatePageIdentity(db, userId);
+  await db
+    .prepare(
+      "UPDATE page_jobs SET status='queued', attempts=?, error=?, name=?, bio=?," +
+        " verify_note='', updated_at=? WHERE id=? AND user_id=?",
+    )
+    .bind(attempts, reason.slice(0, 300), identity.name, identity.bio, now, job.id, userId)
+    .run();
+  await db
+    .prepare("UPDATE accounts SET page_status='queued', page_theme=? WHERE user_id=? AND id=?")
+    .bind(identity.name, userId, job.account_id)
+    .run();
+  return { retried: true, blocked: false };
+}
+
+/** 北京时间字符串偏移若干小时。 */
+function plusHours(hours: number): string {
+  return new Date(Date.now() + 8 * 3600_000 + hours * 3600_000)
+    .toISOString()
+    .slice(0, 19)
+    .replace("T", " ");
+}

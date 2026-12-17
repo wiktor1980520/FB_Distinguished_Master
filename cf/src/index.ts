@@ -42,6 +42,14 @@ import {
 } from "./auth";
 import { generateAiPlans } from "./planner";
 import {
+  PageJob,
+  ensurePageJobs,
+  generatePageIdentity,
+  retryPageJob,
+  settlePageCreated,
+  takePageJobs,
+} from "./pagejobs";
+import {
   Env,
   e,
   packageText,
@@ -714,8 +722,8 @@ app.post("/api/accounts/upsert", async (c) => {
   } else {
     const res = await db
       .prepare(
-        "INSERT INTO accounts(user_id,platform,name,handle,page_url,external_id,access_token,status,note,created_at)" +
-          " VALUES(?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO accounts(user_id,platform,name,handle,page_url,external_id,access_token,status,note,created_at,page_auto)" +
+          " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
       )
       .bind(
         user.id,
@@ -728,6 +736,7 @@ app.post("/api/accounts/upsert", async (c) => {
         "active",
         platform === "facebook_profile" ? "客户端同步的 FB 个人主页" : "客户端同步的 Facebook 主页",
         nowTs(),
+        platform === "facebook_profile" ? 1 : 0,
       )
       .run();
     account = await db
@@ -1056,6 +1065,149 @@ app.post("/api/agent/metrics", async (c) => {
     saved += 1;
   }
   return c.json({ ok: true, saved });
+});
+
+// ---------------------------------------------------------------- 公共主页自动创建
+/** 客户端拉取待建页任务：先自动排队，再领取并置为 creating。 */
+app.get("/api/agent/page-jobs", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 1) || 1, 5));
+  try {
+    await ensurePageJobs(c.env.DB, user.id);
+  } catch (err) {
+    console.error("ensure page jobs failed", err);
+  }
+  const rows = await takePageJobs(c.env.DB, user.id, client?.machine ?? "", limit);
+  return c.json({
+    ok: true,
+    items: rows.map((r) => ({
+      id: r.id,
+      account_id: r.account_id,
+      account_page_url: r.account_page_url,
+      account_name: r.account_name,
+      name: r.name,
+      category: r.category,
+      bio: r.bio,
+      attempts: r.attempts,
+    })),
+  });
+});
+
+/** 手动提交建页任务：指定某个已登录的个人号。 */
+app.post("/api/agent/page-jobs", async (c) => {
+  const user = c.get("user");
+  const body = (await c.req.json().catch(() => ({}))) as { account_id?: unknown };
+  const accountId = Number(body.account_id);
+  if (!Number.isInteger(accountId) || accountId <= 0) {
+    return c.json({ error: "缺少 account_id" }, 400);
+  }
+  const db = c.env.DB;
+  const account = await db
+    .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
+    .bind(user.id, accountId)
+    .first<Account>();
+  if (!account) return c.json({ error: "账号不存在" }, 404);
+  if (account.platform !== "facebook_profile") {
+    return c.json({ error: "只有个人主页账号可以创建公共主页" }, 400);
+  }
+  const active = await db
+    .prepare(
+      "SELECT 1 AS x FROM page_jobs WHERE account_id=? AND status IN ('queued','creating','verify_required')",
+    )
+    .bind(accountId)
+    .first();
+  if (active) return c.json({ ok: true, deduped: true });
+  const identity = await generatePageIdentity(db, user.id);
+  const now = nowTs();
+  const res = await db
+    .prepare(
+      "INSERT OR IGNORE INTO page_jobs(user_id,account_id,name,category,bio,status," +
+        "attempts,error,page_url,verify_note,created_at,updated_at)" +
+        " VALUES(?,?,?,?,?,'queued',0,'','','',?,?)",
+    )
+    .bind(user.id, accountId, identity.name, identity.category, identity.bio, now, now)
+    .run();
+  await db
+    .prepare("UPDATE accounts SET page_status='queued', page_theme=? WHERE user_id=? AND id=?")
+    .bind(identity.name, user.id, accountId)
+    .run();
+  await audit(c, "page_job_create", `account:${accountId}`, identity.name);
+  return c.json({ ok: true, id: Number(res.meta.last_row_id ?? 0) });
+});
+
+/** 建页结果回报：created 登记账号并挂养号计划；verify_required 停在人工；failed 换名重试。 */
+app.post("/api/agent/page-jobs/:id/result", async (c) => {
+  const user = c.get("user");
+  const id = Number(c.req.param("id"));
+  if (!Number.isFinite(id)) return c.json({ error: "任务 ID 无效" }, 400);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    status?: string;
+    page_url?: string;
+    note?: string;
+  };
+  const db = c.env.DB;
+  const job = await db
+    .prepare("SELECT * FROM page_jobs WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<PageJob>();
+  if (!job) return c.json({ error: "任务不存在" }, 404);
+  const status = (body.status ?? "").trim();
+  const note = clipText(body.note, 300);
+
+  if (status === "created") {
+    const account = await settlePageCreated(
+      db,
+      user.id,
+      job,
+      body.page_url ?? "",
+      originOf(c),
+    );
+    if (!account) return c.json({ error: "主页链接无效" }, 400);
+    await db
+      .prepare("UPDATE page_jobs SET status='created', page_url=?, error='', updated_at=? WHERE id=?")
+      .bind(account.page_url ?? "", nowTs(), id)
+      .run();
+    await audit(c, "page_job_created", `account:${account.id}`, `${job.name} ${account.page_url ?? ""}`);
+    return c.json({ ok: true, account_id: account.id, warmup_until: account.warmup_until ?? "" });
+  }
+
+  if (status === "verify_required") {
+    const attempts = Number(job.attempts ?? 0) + 1;
+    await db
+      .prepare("UPDATE page_jobs SET status='verify_required', attempts=?, verify_note=?, updated_at=? WHERE id=?")
+      .bind(attempts, note || "触发验证码或身份确认", nowTs(), id)
+      .run();
+    await db
+      .prepare("UPDATE accounts SET page_status='verify_required' WHERE user_id=? AND id=?")
+      .bind(user.id, job.account_id)
+      .run();
+    await sendAlert(
+      c.env,
+      user.id,
+      "fail",
+      `【主页创建需人工】账号 #${job.account_id} 创建主页「${job.name}」时触发验证，请在客户端浏览器完成验证后继续。${note}`,
+    );
+    if (attempts >= 2) {
+      await db
+        .prepare("UPDATE accounts SET page_block_until=? WHERE user_id=? AND id=?")
+        .bind(tsPlusMinutes(72 * 60), user.id, job.account_id)
+        .run();
+    }
+    return c.json({ ok: true, attempts });
+  }
+
+  const result = await retryPageJob(db, user.id, job, note || "建页失败", 72);
+  if (result.blocked) {
+    await sendAlert(
+      c.env,
+      user.id,
+      "fail",
+      `【主页创建失败】账号 #${job.account_id} 连续失败 ${Number(job.attempts ?? 0) + 1} 次已暂停 72 小时：${note}`,
+    );
+  }
+  await audit(c, "page_job_failed", `account:${job.account_id}`, note);
+  return c.json({ ok: true, ...result });
 });
 
 /**

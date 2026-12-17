@@ -45,7 +45,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-15.1"
+CLIENT_VERSION = "2026-12-17.1"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -3016,6 +3016,13 @@ class App:
                 self._agent_collect_metrics()
             except Exception as exc:
                 self.log(f"[工作流] 互动数据采集异常：{exc}")
+        # 公共主页创建：每 20 分钟检查一次，不受发布时段限制
+        if time.time() >= getattr(self, "_page_jobs_next_at", 0.0):
+            self._page_jobs_next_at = time.time() + 20 * 60
+            try:
+                self._agent_process_page_jobs()
+            except Exception as exc:
+                self.log(f"[建页] 处理建页任务异常：{exc}")
         if time.time() < getattr(self, "_agent_next_at", 0.0):
             return
         policy = self._current_policy()
@@ -3171,6 +3178,209 @@ class App:
                 self._api_request("POST", "/api/agent/metrics", {"items": saved}, token=token)
             except Exception as exc:
                 self.log(f"[工作流] 上报互动数据失败：{exc}")
+
+    def _agent_process_page_jobs(self) -> None:
+        """按服务端下发的建页任务创建公共主页。"""
+        try:
+            token = self._client_token()
+        except Exception as exc:
+            self.log(f"[建页] 机器凭证不可用：{exc}")
+            return
+        try:
+            res = self._api_request("GET", "/api/agent/page-jobs?limit=1", token=token)
+        except Exception as exc:
+            self.log(f"[建页] 获取建页任务失败：{exc}")
+            return
+        items = res.get("items") or []
+        if not items:
+            return
+        job = items[0]
+        self.busy = True
+        self.ui(lambda: (self.status_var.set("创建公共主页"), self._set_busy(True)))
+        try:
+            self._agent_create_page(job, token)
+        except Exception as exc:
+            self.log(f"[建页] 执行异常：{exc}")
+            self._report_page_job(int(job.get("id") or 0), "failed", token,
+                                  note=f"客户端异常：{exc}")
+        finally:
+            self.busy = False
+            self.ui(lambda: self._set_busy(False))
+
+    def _report_page_job(self, job_id: int, status: str, token: str,
+                         page_url: str = "", note: str = "") -> None:
+        if not job_id:
+            return
+        try:
+            self._api_request(
+                "POST", f"/api/agent/page-jobs/{job_id}/result",
+                {"status": status, "page_url": page_url, "note": note}, token=token,
+            )
+        except Exception as exc:
+            self.log(f"[建页] 回报任务 {job_id} 失败：{exc}")
+
+    def _agent_create_page(self, job: dict, token: str) -> None:
+        """为指定个人号创建公共主页；触发验证时先上报，再留 15 分钟等人工完成。"""
+        from playwright.sync_api import sync_playwright
+
+        job_id = int(job.get("id") or 0)
+        name = str(job.get("name") or "").strip()
+        category = str(job.get("category") or "Entertainment").strip()
+        bio = str(job.get("bio") or "").strip()
+        account = self._agent_find_account(str(job.get("account_page_url") or ""))
+        if not name:
+            self._report_page_job(job_id, "failed", token, note="任务缺少主页名称")
+            return
+        if not account:
+            self._report_page_job(job_id, "failed", token, note="本机没有该账号的登录环境")
+            return
+        env_dir = ensure_account_profile(account, create=False)
+        if not Path(env_dir).exists():
+            self._report_page_job(job_id, "failed", token, note="本机缺少该账号的浏览器环境")
+            return
+        if not ensure_chromium(self.log):
+            self._report_page_job(job_id, "failed", token, note="Chromium 未就绪")
+            return
+
+        label = account_display_name(account.get("name") or "", account.get("page_url") or "")
+        self.log(f"[建页] 任务 #{job_id}：为「{label}」创建主页「{name}」（分类 {category}）")
+        result: dict | None = None
+        error = ""
+        verified = False
+        with sync_playwright() as p:
+            ctx = p.chromium.launch_persistent_context(
+                str(env_dir), headless=False, user_agent=UA,
+                viewport={"width": 1280, "height": 900},
+            )
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            try:
+                try:
+                    before = _managed_page_links(page)
+                except Exception:
+                    before = []
+                for row in before:
+                    same = (row.get("name") or "").strip().lower() == name.lower()
+                    if same and row.get("url"):
+                        self.log(f"[建页] 已存在同名主页，直接登记：{row.get('url')}")
+                        result = {"name": row.get("name") or name, "url": row.get("url"),
+                                  "id": row.get("id") or ""}
+                        break
+
+                if not result:
+                    page.goto("https://www.facebook.com/pages/create",
+                              wait_until="domcontentloaded", timeout=60000)
+                    page.wait_for_timeout(3500)
+                    if "login" in page.url.lower():
+                        error = "FB 登录态已失效，请重新登录"
+                    else:
+                        self.set_status("填写主页信息")
+                        self._fill_page_name(page, name)
+                        self._pick_page_category(page, category)
+                        if bio:
+                            self._fill_page_bio(page, bio)
+                        page.wait_for_timeout(800)
+                        self._click_create_page(page)
+                        self.log("[建页] 已提交创建，等待结果…")
+                        deadline = time.time() + 15 * 60
+                        old_urls = {str(r.get("url") or "").rstrip("/") for r in before}
+                        while time.time() < deadline:
+                            if page.is_closed():
+                                error = "浏览器已关闭，创建未完成"
+                                break
+                            url = page.url or ""
+                            low_url = url.lower()
+                            try:
+                                body = (page.inner_text("body") or "")[:4000]
+                            except Exception:
+                                body = ""
+                            low_body = body.lower()
+                            if ("checkpoint" in low_url or "/login" in low_url
+                                    or "captcha" in low_body or "security check" in low_body
+                                    or "确认身份" in body or "確認身分" in body):
+                                if not verified:
+                                    verified = True
+                                    self._report_page_job(
+                                        job_id, "verify_required", token,
+                                        note="触发验证码/身份确认",
+                                    )
+                                    self.log("[建页] 触发人工验证，已上报；请在浏览器完成，最长等待 15 分钟")
+                                page.wait_for_timeout(3000)
+                                continue
+                            page_id = _page_id_from_url(url)
+                            if page_id and "/pages/create" not in low_url and "/pages/creation" not in low_url:
+                                result = {"name": name, "url": url, "id": page_id}
+                                break
+                            if any(w in low_body for w in (
+                                "your page is ready", "page created", "主頁已建立",
+                                "主页已创建", "專頁已建立", "已建立專頁", "主页创建成功",
+                            )):
+                                page.wait_for_timeout(1500)
+                                fresh = _page_id_from_url(page.url)
+                                if fresh:
+                                    result = {"name": name, "url": page.url, "id": fresh}
+                                    break
+                                try:
+                                    after = _managed_page_links(page)
+                                except Exception:
+                                    after = []
+                                for row in after:
+                                    if str(row.get("url") or "").rstrip("/") not in old_urls:
+                                        result = {"name": row.get("name") or name,
+                                                  "url": row.get("url"),
+                                                  "id": row.get("id") or ""}
+                                        break
+                                if not result:
+                                    for row in after:
+                                        if (row.get("name") or "").strip().lower() == name.lower():
+                                            result = {"name": row.get("name"), "url": row.get("url"),
+                                                      "id": row.get("id") or ""}
+                                            break
+                                if result:
+                                    break
+                            page.wait_for_timeout(2000)
+                        if not result and not error:
+                            error = "15 分钟内未完成创建"
+            except Exception as exc:
+                error = str(exc)[:300]
+                try:
+                    shot_dir = BASE_DIR / ".state" / "screenshots"
+                    shot_dir.mkdir(parents=True, exist_ok=True)
+                    page.screenshot(path=str(shot_dir / f"page_job_{job_id}_{int(time.time())}.png"))
+                except Exception:
+                    pass
+            finally:
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+
+        if result and result.get("url"):
+            page_url = str(result["url"])
+            try:
+                res = upsert_account_local(
+                    "facebook_page", result.get("name") or name, page_url, "",
+                    str(result.get("id") or ""),
+                )
+                if res.get("id"):
+                    set_account_profile_dir(int(res["id"]), env_dir)
+                PAGE_CREATE_STATE.parent.mkdir(parents=True, exist_ok=True)
+                PAGE_CREATE_STATE.write_text(
+                    json.dumps({
+                        "last_created": time.time(),
+                        "account_id": int(account.get("id") or 0),
+                        "name": result.get("name") or name,
+                        "url": page_url,
+                    }, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                self.ui(self.refresh_all)
+            except Exception as exc:
+                self.log(f"[建页] 本地登记失败：{exc}")
+            self._report_page_job(job_id, "created", token, page_url=page_url)
+            self.log(f"[建页] 完成：{result.get('name') or name} → {page_url}")
+        else:
+            self._report_page_job(job_id, "failed", token, note=error or "建页未完成")
+            self.log(f"[建页] 未完成：{error or '未知原因'}")
 
     def _agent_download_video(self, job: dict) -> Path | None:
         url = str(job.get("video_url") or "").strip()

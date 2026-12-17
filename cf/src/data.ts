@@ -17,6 +17,11 @@ export interface Account {
   note: string | null;
   created_at: string;
   machine?: string | null;
+  page_status?: string | null;
+  page_theme?: string | null;
+  warmup_until?: string | null;
+  page_block_until?: string | null;
+  source_account_id?: number | null;
 }
 
 export interface Episode {
@@ -1217,7 +1222,7 @@ export async function generatePlanPosts(
   const plans = await db
     .prepare(
       "SELECT ap.*, a.name AS account_name, a.platform AS account_platform, a.page_url AS account_page_url," +
-        " a.created_at AS account_created_at," +
+        " a.created_at AS account_created_at, a.warmup_until AS account_warmup_until," +
         " t.name AS template_name, t.stages AS t_stages, t.daily_slots AS t_slots," +
         " t.drama_scope AS t_scope, t.drama_ids AS t_drama_ids, t.timezone AS t_timezone" +
         " FROM account_plans ap" +
@@ -1233,6 +1238,7 @@ export async function generatePlanPosts(
         account_platform: string;
         account_page_url: string | null;
         account_created_at: string;
+        account_warmup_until: string | null;
         template_name: string | null;
         t_stages: string | null;
         t_slots: string | null;
@@ -1249,6 +1255,9 @@ export async function generatePlanPosts(
   let created = 0;
 
   for (const plan of plans.results) {
+    // 新建主页的冷却期（默认 24 小时）内不排任何帖子
+    const warmup = (plan.account_warmup_until || "").replace(" ", "T").slice(0, 19);
+    if (warmup && Date.parse(`${warmup}+08:00`) > Date.now()) continue;
     const tz = plan.template_id ? plan.t_timezone || "Asia/Shanghai" : "Asia/Shanghai";
     const target = tzDateStr(tz, 1);
     if ((plan.last_generated || "") === target) continue;
