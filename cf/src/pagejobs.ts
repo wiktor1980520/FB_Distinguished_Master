@@ -4,6 +4,7 @@ import {
   Account,
   Episode,
   ensureLink,
+  ensurePlanTemplates,
   inPolicyWindowAt,
   nowTs,
   todayStr,
@@ -13,9 +14,6 @@ import {
 export const PAGE_CATEGORY = "Entertainment";
 export const PAGE_TZ = "America/New_York";
 const PAGE_WINDOW = "10:00-20:00";
-const PAGE_STAGES = "3:1,7:2,14:3,0:2";
-const PAGE_SLOTS = "11:00,19:00";
-const PAGE_TEMPLATE_NAME = "新主页养号计划";
 const WARMUP_HOURS = 24;
 const MAX_ATTEMPTS = 3;
 const GLOBAL_DAILY_PAGES = 3;
@@ -337,7 +335,7 @@ export async function settlePageCreated(
     .first<Account>();
   if (!account) return null;
 
-  const template = await ensureNewPageTemplate(db, userId);
+  const template = await defaultPlanTemplate(db, userId);
   await db
     .prepare(
       "INSERT OR IGNORE INTO account_plans(user_id,account_id,status,start_date,stages," +
@@ -368,31 +366,25 @@ export async function settlePageCreated(
   return account;
 }
 
-/** 「新主页养号计划」模板：前 3 天 1 条、4-7 天 2 条、8-14 天 3 条，之后 2 条。 */
-async function ensureNewPageTemplate(
+/** 新主页沿用账号默认运营计划模板（「默认计划（全部剧集）」），没有模板时自动补建。 */
+async function defaultPlanTemplate(
   db: D1Database,
   userId: number,
 ): Promise<{ id: number; stages: string; slots: string; timezone: string }> {
-  const row = await db
-    .prepare("SELECT id,stages,daily_slots,timezone FROM plan_templates WHERE user_id=? AND name=?")
-    .bind(userId, PAGE_TEMPLATE_NAME)
-    .first<{ id: number; stages: string; daily_slots: string; timezone: string }>();
-  if (row) {
-    return { id: row.id, stages: row.stages, slots: row.daily_slots, timezone: row.timezone };
+  const templates = await ensurePlanTemplates(db, userId);
+  const first = templates[0];
+  if (!first) {
+    return { id: 0, stages: "3:1,7:2,14:3,0:3", slots: "10:00,20:00", timezone: PAGE_TZ };
   }
-  const now = nowTs();
-  const res = await db
-    .prepare(
-      "INSERT INTO plan_templates(user_id,name,stages,daily_slots,drama_scope,drama_ids," +
-        "timezone,created_at,updated_at) VALUES(?,?,?,?,'all','[]',?,?,?)",
-    )
-    .bind(userId, PAGE_TEMPLATE_NAME, PAGE_STAGES, PAGE_SLOTS, PAGE_TZ, now, now)
-    .run();
+  const row = await db
+    .prepare("SELECT id,stages,daily_slots,timezone FROM plan_templates WHERE user_id=? AND id=?")
+    .bind(userId, first.id)
+    .first<{ id: number; stages: string; daily_slots: string; timezone: string }>();
   return {
-    id: Number(res.meta.last_row_id),
-    stages: PAGE_STAGES,
-    slots: PAGE_SLOTS,
-    timezone: PAGE_TZ,
+    id: row?.id ?? first.id,
+    stages: row?.stages ?? first.stages,
+    slots: row?.daily_slots ?? first.daily_slots,
+    timezone: row?.timezone || PAGE_TZ,
   };
 }
 
