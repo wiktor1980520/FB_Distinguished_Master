@@ -948,6 +948,13 @@ app.get("/api/agent/jobs", async (c) => {
   const lease = tsPlusMinutes(30);
   const db = c.env.DB;
 
+  const skipIds = (c.req.query("skip_accounts") ?? "")
+    .split(",")
+    .map((x) => Number(x.trim()))
+    .filter((n) => Number.isInteger(n) && n > 0);
+  const skipClause = skipIds.length
+    ? ` AND a.id NOT IN (${skipIds.map(() => "?").join(",")})`
+    : "";
   const rows = await db
     .prepare(
       "SELECT p.id, p.plan_id, p.platform, p.part, p.caption, p.first_comment, p.link_url, p.video_file," +
@@ -967,9 +974,12 @@ app.get("/api/agent/jobs", async (c) => {
         " AND (p.status='draft' OR (p.status IN ('failed','processing') AND datetime(p.lease_until)<datetime(?)))" +
         " AND datetime(pl.scheduled_at)<=datetime(?)" +
         " AND (a.paused_until='' OR datetime(a.paused_until)<=datetime(?))" +
+        " AND NOT EXISTS (SELECT 1 FROM posts lk WHERE lk.user_id=p.user_id AND lk.account_id=p.account_id" +
+        "   AND lk.status='processing' AND lk.id<>p.id AND datetime(lk.lease_until)>datetime(?))" +
+        skipClause +
         " ORDER BY pl.scheduled_at, p.part LIMIT 20",
     )
-    .bind(todayStr(), user.id, machine, now, now, now)
+    .bind(todayStr(), user.id, machine, now, now, now, now, ...skipIds)
     .all<{
       id: number;
       plan_id: number;
@@ -1007,9 +1017,11 @@ app.get("/api/agent/jobs", async (c) => {
     const claimed = await db
       .prepare(
         "UPDATE posts SET status='processing', lease_until=? WHERE user_id=? AND id=?" +
-          " AND (status='draft' OR (status IN ('failed','processing') AND datetime(lease_until)<datetime(?)))",
+          " AND (status='draft' OR (status IN ('failed','processing') AND datetime(lease_until)<datetime(?)))" +
+          " AND NOT EXISTS (SELECT 1 FROM posts q WHERE q.user_id=? AND q.account_id=? AND q.id<>?" +
+          "   AND q.status='processing' AND datetime(q.lease_until)>datetime(?))",
       )
-      .bind(lease, user.id, row.id, now)
+      .bind(lease, user.id, row.id, now, user.id, row.account_id, row.id, now)
       .run();
     if (!claimed.meta.changes) continue;
     jobs.push({
@@ -1130,20 +1142,21 @@ app.get("/api/agent/metrics", async (c) => {
   const user = c.get("user");
   const limit = Math.max(
     1,
-    Math.min(Number(c.req.query("limit") ?? 2) || 2, 10),
+    Math.min(Number(c.req.query("limit") ?? 10) || 10, 20),
   );
   const rows = await c.env.DB.prepare(
     "SELECT p.id AS post_id, p.post_url, p.part, e.title, a.name AS account_name," +
       " a.page_url AS account_page_url FROM posts p" +
       " JOIN accounts a ON a.id=p.account_id JOIN episodes e ON e.id=p.episode_id" +
       " WHERE p.user_id=? AND p.status='published' AND p.post_url<>''" +
+      " AND datetime(p.published_at)<=datetime(?)" +
       " AND datetime(p.published_at)>=datetime(?)" +
       " AND NOT EXISTS (SELECT 1 FROM post_metrics m WHERE m.post_id=p.id" +
-      " AND datetime(m.captured_at)>datetime(?)" +
-      " AND (m.views+m.likes+m.comments+m.shares)>0)" +
-      " ORDER BY datetime(p.published_at) DESC LIMIT ?",
+      " AND (m.views+m.likes+m.comments+m.shares)>0" +
+      " AND datetime(m.captured_at)>datetime(?))" +
+      " ORDER BY datetime(p.published_at) ASC LIMIT ?",
   )
-    .bind(user.id, tsPlusMinutes(-14 * 24 * 60), tsPlusMinutes(-6 * 60), limit)
+    .bind(user.id, tsPlusMinutes(-24 * 60), tsPlusMinutes(-72 * 60), tsPlusMinutes(-36 * 60), limit)
     .all<{
       post_id: number;
       post_url: string;

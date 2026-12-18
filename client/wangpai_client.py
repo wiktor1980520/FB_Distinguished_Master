@@ -46,7 +46,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-18.10"
+CLIENT_VERSION = "2026-12-18.11"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -793,6 +793,8 @@ def load_config() -> dict:
         "auto_select_cps_min": 50,
         "auto_select_exclude": "DramaBox,GoodShort",
         "auto_select_interval_min": 30,
+        "agent_slots": 3,
+        "agent_headless": True,
     }
     try:
         if CONFIG_PATH.exists():
@@ -1019,7 +1021,7 @@ def launch_fb_context(p, env_dir, key, headless: bool = False):
 
 
 def local_db() -> sqlite3.Connection:
-    conn = sqlite3.connect(LOCAL_DB)
+    conn = sqlite3.connect(LOCAL_DB, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -1964,6 +1966,17 @@ class App:
         self._last_speed_text = ""
         self._agent_enabled = bool(self.cfg.get("workflow_enabled", False))
         self._agent_next_at = 0.0
+        self._agent_slots_active = 0
+        self._agent_slot_lock = threading.Lock()
+        self._agent_account_next: dict[int, float] = {}
+        self._agent_state_lock = threading.Lock()
+        self._metrics_next_at = 0.0
+        self._metrics_running = False
+        self._page_jobs_next_at = 0.0
+        self._page_jobs_running = False
+        self._video_download_lock = threading.Lock()
+        self._local_db_lock = threading.Lock()
+        self._profile_clone_lock = threading.Lock()
         self.policy: dict | None = None
         self._log_lock = threading.Lock()
         self._log_upload_lock = threading.Lock()
@@ -2328,6 +2341,15 @@ class App:
             bar, text="自动执行服务端任务", variable=self.agent_var,
             command=self._on_agent_toggle,
         ).pack(side="left", padx=12)
+        ttk.Label(bar, text="并发槽位").pack(side="left", padx=(10, 0))
+        self.agent_slots_var = tk.StringVar(value=str(self.cfg.get("agent_slots", 3)))
+        ttk.Spinbox(bar, from_=1, to=5, width=4, textvariable=self.agent_slots_var).pack(
+            side="left", padx=4
+        )
+        self.agent_headless_var = tk.BooleanVar(value=bool(self.cfg.get("agent_headless", True)))
+        ttk.Checkbutton(bar, text="无头浏览器", variable=self.agent_headless_var).pack(
+            side="left", padx=8
+        )
 
         self.agent_status_var = tk.StringVar(value="")
         ttk.Label(tab, textvariable=self.agent_status_var, foreground="#2f6f4f").pack(
@@ -2336,7 +2358,8 @@ class App:
         ttk.Label(
             tab,
             text="说明：本机先同步并绑定自己负责的 FB 主页；开启自动执行后，"
-                 "客户端会在发布时段内定时领取服务端任务并自动发布，结果回传服务端。",
+                 "按设置的并发槽位（默认 3）在发布时段内并行领取任务并自动发布；"
+                 "公共主页各自使用独立浏览器环境，同一主页按策略间隔冷却。",
             foreground="#8b9bb0", wraplength=900, justify="left",
         ).pack(anchor="w", padx=12, pady=(0, 8))
         self._update_agent_status()
@@ -3230,6 +3253,12 @@ class App:
         machine = self._machine_name()
         enabled = bool(getattr(self, "_agent_enabled", False))
         parts = ["自动执行：运行中" if enabled else "自动执行：已关闭", f"机器 {machine}"]
+        if self.role == "publish":
+            try:
+                cfg_slots = max(1, min(5, int(float(str(cfg.get("agent_slots") or 3)))))
+            except Exception:
+                cfg_slots = 3
+            parts.append(f"并发 {self._agent_active_slots()}/{cfg_slots} 槽")
         if not str(cfg.get("api_token") or "").strip():
             parts.append("未填写 API Token")
         elif self._client_conflict:
@@ -3338,71 +3367,211 @@ class App:
 
         self._run("执行服务端任务", task)
 
+    def _clone_profile_dir(self, src: Path, dst: Path) -> None:
+        """复制一份独立浏览器环境（跳过缓存与锁文件），避免多主页并发共用同一 user-data-dir。"""
+        with self._profile_clone_lock:
+            if dst.exists():
+                return
+            if not src.exists():
+                raise RuntimeError(f"源浏览器环境不存在：{src}")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_name(f"{dst.name}.tmp{int(time.time())}")
+            if tmp.exists():
+                shutil.rmtree(tmp, ignore_errors=True)
+            ignore = shutil.ignore_patterns(
+                "Singleton*", "lockfile", "*.log",
+                "Cache", "Code Cache", "GPUCache", "ShaderCache", "GrShaderCache", "Crashpad",
+            )
+            shutil.copytree(src, tmp, ignore=ignore)
+            tmp.rename(dst)
+
+    def _prepare_agent_profiles(self) -> None:
+        """把公共主页从共享个人号环境复制为各自独立环境，支持多槽位并发。"""
+        accounts = [
+            a for a in list_accounts_local()
+            if str(a.get("platform") or "") in ("facebook", "facebook_page")
+        ]
+        by_path: dict = {}
+        for acct in accounts:
+            try:
+                p = str(account_profile_path(acct).resolve())
+            except Exception:
+                continue
+            by_path.setdefault(p, []).append(acct)
+        for path_str, group in by_path.items():
+            if len(group) <= 1:
+                continue
+            source = Path(path_str)
+            for acct in group:
+                target = FB_PROFILES_DIR / f"a{int(acct.get('id') or 0)}"
+                try:
+                    if target.resolve() == source:
+                        continue
+                    if not target.exists():
+                        self._clone_profile_dir(source, target)
+                        self.log(
+                            f"[工作流] 已为主页「{acct.get('name') or acct.get('id')}」"
+                            f"创建独立浏览器环境：{target.name}"
+                        )
+                    set_account_profile_dir(int(acct.get("id") or 0), _profile_dir_value(target))
+                except Exception as exc:
+                    self.log(f"[工作流] 复制主页环境失败 {acct.get('name') or acct.get('id')}：{exc}")
+
     def _agent_loop(self) -> None:
-        time.sleep(15)
+        if self.role == "publish":
+            try:
+                self._prepare_agent_profiles()
+            except Exception as exc:
+                self.log(f"[工作流] 准备独立浏览器环境失败：{exc}")
+        time.sleep(5)
         while True:
             try:
                 self._agent_tick()
             except Exception as exc:
                 self.log(f"[工作流] 后台循环异常：{exc}")
-            time.sleep(20)
+            time.sleep(5)
+
+    def _agent_active_slots(self) -> int:
+        with self._agent_slot_lock:
+            return self._agent_slots_active
+
+    def _spawn_agent_slot(self, kind: str, fn) -> None:
+        with self._agent_slot_lock:
+            self._agent_slots_active += 1
+
+        def runner():
+            try:
+                fn()
+            except Exception as exc:
+                self.log(f"[工作流] {kind} 槽异常：{exc}")
+            finally:
+                with self._agent_slot_lock:
+                    self._agent_slots_active = max(0, self._agent_slots_active - 1)
+                self.ui(self._update_agent_status)
+
+        threading.Thread(target=runner, daemon=True).start()
+
+    def _set_account_cooldown(self, account_id: int, ok: bool) -> None:
+        if not account_id:
+            return
+        if ok:
+            policy = self._current_policy() or {}
+            try:
+                imin = max(1, int(policy.get("interval_min") or 10))
+                imax = max(1, int(policy.get("interval_max") or 30))
+                if imax < imin:
+                    imin, imax = imax, imin
+                wait = random.randint(imin, imax) * 60
+            except Exception:
+                wait = 20 * 60
+        else:
+            wait = 10 * 60
+        with self._agent_state_lock:
+            self._agent_account_next[account_id] = time.time() + wait
 
     def _agent_tick(self) -> None:
+        if self.role != "publish":
+            return
         cfg = load_config()
         if not cfg.get("workflow_enabled") or self.busy:
             return
         if not str(cfg.get("api_token") or "").strip():
             return
-        # 互动数据采集与发布解耦：每 2 小时最多一轮，不受发布时段限制
-        if time.time() >= getattr(self, "_metrics_next_at", 0.0):
-            self._metrics_next_at = time.time() + 2 * 3600
-            try:
-                self._agent_collect_metrics()
-            except Exception as exc:
-                self.log(f"[工作流] 互动数据采集异常：{exc}")
-        # 公共主页创建：每 20 分钟检查一次，不受发布时段限制
-        if time.time() >= getattr(self, "_page_jobs_next_at", 0.0):
-            self._page_jobs_next_at = time.time() + 20 * 60
-            try:
-                self._agent_process_page_jobs()
-            except Exception as exc:
-                self.log(f"[建页] 处理建页任务异常：{exc}")
-        if time.time() < getattr(self, "_agent_next_at", 0.0):
+        try:
+            slots = max(1, min(5, int(float(str(cfg.get("agent_slots") or 3)))))
+        except Exception:
+            slots = 3
+        now = time.time()
+        active = self._agent_active_slots()
+        if active >= slots:
             return
+        # 互动采集占用一个槽位，避免额外浏览器挤占 4C/8G 机器内存
+        if now >= self._metrics_next_at and not self._metrics_running and active < slots:
+            self._metrics_next_at = now + 3600
+            self._metrics_running = True
+            self._spawn_agent_slot("metrics", self._agent_metrics_slot_worker)
+            active += 1
+        if now >= self._page_jobs_next_at and not self._page_jobs_running and active < slots:
+            self._page_jobs_next_at = now + 20 * 60
+            self._page_jobs_running = True
+            self._spawn_agent_slot("pages", self._agent_page_job_slot_worker)
+            active += 1
+        if active >= slots:
+            self.ui(self._update_agent_status)
+            return
+        if now < getattr(self, "_agent_next_at", 0.0):
+            self.ui(self._update_agent_status)
+            return
+        free = slots - active
         policy = self._current_policy()
         if not policy:
             self._refresh_policy()
             policy = self._current_policy()
-        if not policy:
-            return
-        # 发布时段由服务端按账号计划时区判断，客户端不再用本机时间拦截，
-        # 否则跨时区或错过计划时点后会一直不领取任务
-        self.busy = True
-        self.ui(lambda: (self.status_var.set("工作流检查任务"), self._set_busy(True)))
-        status = "none"
         try:
-            status = self._agent_run_once(cfg)
+            token = self._client_token()
+        except Exception as exc:
+            self.log(f"[工作流] 机器凭证不可用：{exc}")
+            self._agent_next_at = now + 30
+            return
+        with self._agent_state_lock:
+            skip_ids = [aid for aid, ts in self._agent_account_next.items() if ts > now]
+        path = f"/api/agent/jobs?limit={min(5, free)}"
+        if skip_ids:
+            path += "&skip_accounts=" + ",".join(str(x) for x in sorted(skip_ids))
+        try:
+            res = self._api_request("GET", path, token=token)
+        except Exception as exc:
+            self.log(f"[工作流] 领取任务失败：{exc}")
+            self._agent_next_at = now + 10
+            return
+        jobs = res.get("jobs") or []
+        if not jobs:
+            self._agent_next_at = now + (300 if res.get("reason") == "outside_window" else 10)
+            self.ui(self._update_agent_status)
+            return
+        self._agent_next_at = 0.0
+        for job in jobs:
+            if active >= slots:
+                break
+            active += 1
+            job_id = job.get("id")
+            ep_no = int(job.get("part") or 1)
+            self.log(
+                f"[工作流] 领取任务 {job_id}：{job.get('account_name') or ''} · "
+                f"{job.get('ep_title') or ''} EP{ep_no:02d}"
+            )
+            self.set_status(f"工作流发布 EP{ep_no:02d}")
+            self._spawn_agent_slot(
+                "publish", lambda j=job: self._agent_publish_slot_worker(cfg, j, token)
+            )
+        self.ui(self._update_agent_status)
+
+    def _agent_publish_slot_worker(self, cfg: dict, job: dict, token: str) -> None:
+        account_id = int(job.get("account_id") or 0)
+        ok = False
+        try:
+            ok = self._agent_execute(job, token, headless=bool(cfg.get("agent_headless", True)))
         finally:
-            self.busy = False
-            self.ui(lambda: self._set_busy(False))
-        if status == "ok":
-            imin = max(1, int(policy.get("interval_min") or 10))
-            imax = max(1, int(policy.get("interval_max") or 30))
-            if imax < imin:
-                imin, imax = imax, imin
-            wait = random.randint(imin, imax) * 60
-            self._agent_next_at = time.time() + wait
-            self.log(f"[工作流] 下一条任务约 {wait // 60} 分钟后领取")
-        elif status == "fail":
-            self._agent_next_at = time.time() + 10 * 60
-            self.log("[工作流] 本次任务失败，10 分钟后再试")
-        elif status == "outside":
-            self._agent_next_at = time.time() + 10 * 60
-        else:
-            self._agent_next_at = time.time() + 5 * 60
+            self._set_account_cooldown(account_id, ok)
+
+    def _agent_metrics_slot_worker(self) -> None:
+        try:
+            self._agent_collect_metrics()
+        except Exception as exc:
+            self.log(f"[工作流] 互动数据采集异常：{exc}")
+        finally:
+            self._metrics_running = False
+
+    def _agent_page_job_slot_worker(self) -> None:
+        try:
+            self._agent_process_page_jobs()
+        except Exception as exc:
+            self.log(f"[建页] 处理建页任务异常：{exc}")
+        finally:
+            self._page_jobs_running = False
 
     def _agent_run_once(self, cfg: dict) -> str:
-        """领取并执行一条服务端任务；返回 none（无任务）/ ok（成功）/ fail（失败）。"""
+        """手动领取并执行一条服务端任务；返回 none（无任务）/ ok（成功）/ fail（失败）。"""
         self.cfg = cfg
         try:
             token = self._client_token()
@@ -3421,7 +3590,8 @@ class App:
             f"{job.get('ep_title') or ''} EP{ep_no:02d}"
         )
         self.set_status(f"工作流发布 EP{ep_no:02d}")
-        ok = self._agent_execute(job, token)
+        ok = self._agent_execute(job, token, headless=bool(cfg.get("agent_headless", True)))
+        self._set_account_cooldown(int(job.get("account_id") or 0), ok)
         if ok:
             self.ui(self._update_agent_status)
         return "ok" if ok else "fail"
@@ -3447,74 +3617,92 @@ class App:
             self.log(f"[工作流] 回传任务结果失败：{exc}")
 
     def _agent_collect_metrics(self) -> None:
-        """按服务端目标打开已发布帖子页，抓取浏览/点赞/评论/分享并上报。"""
+        """批量抓取已发布帖子互动数据：同一主页合并到同一个浏览器会话。"""
         from playwright.sync_api import sync_playwright
 
+        cfg = load_config()
+        headless = bool(cfg.get("agent_headless", True))
         try:
             token = self._client_token()
         except Exception as exc:
             self.log(f"[工作流] 机器凭证不可用：{exc}")
             return
         try:
-            res = self._api_request("GET", "/api/agent/metrics?limit=2", token=token)
+            res = self._api_request("GET", "/api/agent/metrics?limit=10", token=token)
         except Exception as exc:
             self.log(f"[工作流] 获取互动采集目标失败：{exc}")
             return
         items = res.get("items") or []
         if not items:
             return
-        self.busy = True
-        self.ui(lambda: (self.status_var.set("采集互动数据"), self._set_busy(True)))
+        groups: dict = {}
+        for item in items:
+            page_url = str(item.get("account_page_url") or "")
+            if not page_url or not item.get("post_url"):
+                continue
+            groups.setdefault(page_url, []).append(item)
+        if not groups:
+            return
         saved = []
-        try:
-            for item in items:
-                page_url = str(item.get("account_page_url") or "")
+        with sync_playwright() as p:
+            for page_url, group in groups.items():
                 account = self._agent_find_account(page_url)
-                url = str(item.get("post_url") or "")
-                if not account or not url:
+                if not account:
                     continue
                 env_dir = ensure_account_profile(account, create=False)
                 if not Path(env_dir).exists():
                     continue
                 try:
-                    with sync_playwright() as p:
-                        ctx = launch_fb_context(p, env_dir, account, headless=False)
-                        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                    ctx = launch_fb_context(p, env_dir, account, headless=headless)
+                except Exception as exc:
+                    self.log(f"[工作流] 打开主页环境采集互动失败：{exc}")
+                    continue
+                try:
+                    for item in group:
+                        url = str(item.get("post_url") or "")
+                        if not url:
+                            continue
+                        data = None
+                        page = None
                         try:
+                            page = ctx.new_page()
                             page.goto(url, wait_until="domcontentloaded", timeout=60000)
-                            page.wait_for_timeout(6000)
+                            page.wait_for_timeout(5000)
                             for _ in range(2):
                                 page.mouse.wheel(0, 900)
-                                page.wait_for_timeout(1200)
+                                page.wait_for_timeout(1000)
                             data = page.evaluate(METRICS_JS)
+                        except Exception as exc:
+                            self.log(f"[工作流] 采集帖子 {item.get('post_id')} 互动失败：{exc}")
+                            continue
                         finally:
-                            try:
-                                ctx.close()
-                            except Exception:
-                                pass
-                except Exception as exc:
-                    self.log(f"[工作流] 采集帖子 {item.get('post_id')} 互动失败：{exc}")
-                    continue
-                if not isinstance(data, dict):
-                    continue
-                row = {"post_id": int(item.get("post_id") or 0)}
-                for key in ("views", "likes", "comments", "shares"):
-                    row[key] = int(data.get(key) or 0)
-                if not any(row.get(k) for k in ("views", "likes", "comments", "shares")):
-                    row["raw_text"] = str(data.get("raw") or "")[:1200]
-                    self.log(
-                        f"[工作流] 帖子 {row['post_id']} 互动解析为空，页面文本样本："
-                        f"{row['raw_text'][:160]}"
-                    )
-                saved.append(row)
-                self.log(
-                    f"[工作流] 互动：{item.get('title') or ''} "
-                    f"EP{int(item.get('part') or 1):02d} → 赞 {row['likes']} · 评 {row['comments']}"
-                    f" · 享 {row['shares']} · 看 {row['views']}"
-                )
-        finally:
-            self.busy = False
-            self.ui(lambda: self._set_busy(False))
+                            if page is not None:
+                                try:
+                                    page.close()
+                                except Exception:
+                                    pass
+                        if not isinstance(data, dict):
+                            continue
+                        row = {"post_id": int(item.get("post_id") or 0)}
+                        for key in ("views", "likes", "comments", "shares"):
+                            row[key] = int(data.get(key) or 0)
+                        if not any(row.get(k) for k in ("views", "likes", "comments", "shares")):
+                            row["raw_text"] = str(data.get("raw") or "")[:1200]
+                            self.log(
+                                f"[工作流] 帖子 {row['post_id']} 互动解析为空，页面文本样本："
+                                f"{row['raw_text'][:160]}"
+                            )
+                        saved.append(row)
+                        self.log(
+                            f"[工作流] 互动：{item.get('title') or ''} "
+                            f"EP{int(item.get('part') or 1):02d} → 赞 {row['likes']} · 评 {row['comments']}"
+                            f" · 享 {row['shares']} · 看 {row['views']}"
+                        )
+                finally:
+                    try:
+                        ctx.close()
+                    except Exception:
+                        pass
         if saved:
             try:
                 self._api_request("POST", "/api/agent/metrics", {"items": saved}, token=token)
@@ -3537,17 +3725,13 @@ class App:
         if not items:
             return
         job = items[0]
-        self.busy = True
-        self.ui(lambda: (self.status_var.set("创建公共主页"), self._set_busy(True)))
+        self.ui(lambda: self.status_var.set("创建公共主页"))
         try:
             self._agent_create_page(job, token)
         except Exception as exc:
             self.log(f"[建页] 执行异常：{exc}")
             self._report_page_job(int(job.get("id") or 0), "failed", token,
                                   note=f"客户端异常：{exc}")
-        finally:
-            self.busy = False
-            self.ui(lambda: self._set_busy(False))
 
     def _report_page_job(self, job_id: int, status: str, token: str,
                          page_url: str = "", note: str = "") -> None:
@@ -3706,7 +3890,13 @@ class App:
                     str(result.get("id") or ""),
                 )
                 if res.get("id"):
-                    set_account_profile_dir(int(res["id"]), env_dir)
+                    page_env = FB_PROFILES_DIR / f"a{int(res['id'])}"
+                    try:
+                        self._clone_profile_dir(Path(env_dir), page_env)
+                        set_account_profile_dir(int(res["id"]), _profile_dir_value(page_env))
+                    except Exception as exc:
+                        self.log(f"[建页] 创建独立主页环境失败，沿用共享环境：{exc}")
+                        set_account_profile_dir(int(res["id"]), env_dir)
                 PAGE_CREATE_STATE.parent.mkdir(parents=True, exist_ok=True)
                 PAGE_CREATE_STATE.write_text(
                     json.dumps({
@@ -3727,6 +3917,10 @@ class App:
             self.log(f"[建页] 未完成：{error or '未知原因'}")
 
     def _agent_download_video(self, job: dict) -> Path | None:
+        with self._video_download_lock:
+            return self._agent_download_video_locked(job)
+
+    def _agent_download_video_locked(self, job: dict) -> Path | None:
         url = str(job.get("video_url") or "").strip()
         if not url:
             return None
@@ -3753,7 +3947,7 @@ class App:
         self.log(f"[工作流] 视频已下载到本地库：{target}（{human_size(target.stat().st_size)}）")
         return target
 
-    def _agent_execute(self, job: dict, token: str) -> bool:
+    def _agent_execute(self, job: dict, token: str, headless: bool = False) -> bool:
         from playwright.sync_api import sync_playwright
 
         page_url = str(job.get("account_page_url") or "")
@@ -3795,7 +3989,7 @@ class App:
         ep_no = int(post["part"])
         post_url = ""
         with sync_playwright() as p:
-            ctx = launch_fb_context(p, env_dir, account, headless=False)
+            ctx = launch_fb_context(p, env_dir, account, headless=headless)
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             try:
                 marker = self._caption_marker(post["caption"])
@@ -3843,6 +4037,11 @@ class App:
 
     def _record_agent_post(self, job: dict, account: dict, video: Path | None,
                            post_url: str) -> None:
+        with self._local_db_lock:
+            self._record_agent_post_locked(job, account, video, post_url)
+
+    def _record_agent_post_locked(self, job: dict, account: dict, video: Path | None,
+                                  post_url: str) -> None:
         """把服务端任务结果落到本地库，供视频库/发布计划查看。"""
         drama = str(job.get("ep_folder") or "").strip()
         if not drama:
@@ -3934,6 +4133,13 @@ class App:
         if self.role == "publish" and hasattr(self, "agent_var"):
             cfg["workflow_enabled"] = bool(self.agent_var.get())
             self._agent_enabled = cfg["workflow_enabled"]
+            if hasattr(self, "agent_slots_var"):
+                try:
+                    cfg["agent_slots"] = max(1, min(5, int(float(self.agent_slots_var.get() or 3))))
+                except Exception:
+                    cfg["agent_slots"] = 3
+            if hasattr(self, "agent_headless_var"):
+                cfg["agent_headless"] = bool(self.agent_headless_var.get())
         if self.role == "pull" and hasattr(self, "auto_enabled_var"):
             cfg["auto_select_enabled"] = bool(self.auto_enabled_var.get())
             try:
@@ -4515,6 +4721,8 @@ class App:
     def _run(self, label: str, fn, save: bool = True) -> None:
         if self.busy:
             return
+        if self.role == "publish" and self._agent_active_slots() > 0:
+            return
         if save:
             self.save_settings()
         self._set_busy(True)
@@ -4729,6 +4937,10 @@ class App:
                     self.log(f"[FB] 环境目录改名失败，继续使用 {env_dir}：{exc}")
             for acct_id in all_ids:
                 set_account_profile_dir(acct_id, env_dir)
+            try:
+                self._prepare_agent_profiles()
+            except Exception as exc:
+                self.log(f"[FB] 拆分主页独立环境失败：{exc}")
             action = "已创建" if personal_res.get("action") == "created" else "已更新"
             self.log(
                 f"[FB] 个人账号{action}：{name}（本地 ID {personal_id}）"
@@ -4975,7 +5187,13 @@ class App:
                 "facebook_page", created_name, page_url, "", page_id
             )
             if res.get("id"):
-                set_account_profile_dir(int(res["id"]), env)
+                page_env = FB_PROFILES_DIR / f"a{int(res['id'])}"
+                try:
+                    self._clone_profile_dir(Path(env), page_env)
+                    set_account_profile_dir(int(res["id"]), _profile_dir_value(page_env))
+                except Exception as exc:
+                    self.log(f"[FB] 创建独立主页环境失败，沿用共享环境：{exc}")
+                    set_account_profile_dir(int(res["id"]), env)
             action = "已创建" if res.get("action") == "created" else "已更新"
             registered = True
             self.log(f"[FB] 主页账号{action}：{created_name}（本地 ID {res.get('id')}）")
