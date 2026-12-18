@@ -45,7 +45,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-17.5"
+CLIENT_VERSION = "2026-12-18.2"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -3325,7 +3325,13 @@ class App:
                                   "id": row.get("id") or ""}
                         break
 
+                identity_ok = True
                 if not result:
+                    identity_ok = self._ensure_personal_identity(
+                        ctx, page, str(account.get("page_url") or ""), job_id, token)
+                    if not identity_ok:
+                        error = "当前浏览器身份是公共主页，需切回绑定个人账号后才能建页"
+                if not result and identity_ok:
                     page.goto("https://www.facebook.com/pages/create",
                               wait_until="domcontentloaded", timeout=60000)
                     page.wait_for_timeout(3500)
@@ -3404,7 +3410,9 @@ class App:
                 try:
                     shot_dir = BASE_DIR / ".state" / "screenshots"
                     shot_dir.mkdir(parents=True, exist_ok=True)
-                    page.screenshot(path=str(shot_dir / f"page_job_{job_id}_{int(time.time())}.png"))
+                    shot = shot_dir / f"page_job_{job_id}_{int(time.time())}.png"
+                    page.screenshot(path=str(shot))
+                    self.log(f"[建页] 已保存截图：{shot}")
                 except Exception:
                     pass
             finally:
@@ -4624,6 +4632,9 @@ class App:
                 page.wait_for_timeout(3500)
                 if "login" in page.url.lower():
                     raise RuntimeError("FB 登录态已失效，请重新登录")
+                personal_url = str((account or {}).get("page_url") or "")
+                if not self._ensure_personal_identity(ctx, page, personal_url, 0, ""):
+                    raise RuntimeError("当前浏览器身份是公共主页，需切回绑定个人账号后才能建页")
 
                 self.set_status("填写主页信息")
                 self._fill_page_name(page, name)
@@ -4703,24 +4714,292 @@ class App:
                 continue
         return None
 
-    def _fill_page_name(self, page, name: str) -> None:
-        loc = None
+    @staticmethod
+    def _page_probe(page) -> str:
+        """采集页面可见输入框/按钮/正文片段，写进日志上报，便于 FB 改版后快速定位。"""
         try:
-            label = page.get_by_label(re.compile(r"Page name|主页名称|專頁名稱", re.I)).first
-            if label.count():
-                loc = label
+            info = page.evaluate(
+                """() => {
+                  const vis = (el) => {
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                  };
+                  const inputs = Array.from(document.querySelectorAll('input, textarea, [contenteditable="true"]'))
+                    .filter(vis).slice(0, 10)
+                    .map((el) => ({
+                      tag: el.tagName,
+                      type: el.getAttribute('type') || '',
+                      aria: el.getAttribute('aria-label') || '',
+                      ph: el.getAttribute('placeholder') || '',
+                      name: el.getAttribute('name') || '',
+                      role: el.getAttribute('role') || '',
+                    }));
+                  const buttons = Array.from(document.querySelectorAll('div[role="button"], button, [role="link"]'))
+                    .filter(vis).map((el) => (el.innerText || '').trim())
+                    .filter((t) => t && t.length < 40).slice(0, 15);
+                  return {
+                    url: location.href,
+                    title: document.title,
+                    inputs,
+                    buttons,
+                    text: (document.body ? document.body.innerText : '').slice(0, 400),
+                  };
+                }"""
+            )
+            return json.dumps(info, ensure_ascii=False)
+        except Exception as exc:
+            return f"探针失败：{exc}"
+
+    @staticmethod
+    def _fb_pid(url: str) -> str:
+        """从 FB URL 提取主页/个人号标识：profile.php?id=xxx 取 id，其余取第一段路径。"""
+        try:
+            p = urllib.parse.urlparse((url or "").strip())
         except Exception:
-            loc = None
+            return ""
+        if p.path.rstrip("/") == "/profile.php":
+            return (urllib.parse.parse_qs(p.query).get("id") or [""])[0]
+        skip = {
+            "pages", "reel", "reels", "watch", "share", "groups", "photo.php", "photo",
+            "story.php", "permalink.php", "home.php", "messages", "notifications",
+            "friends", "settings", "bookmarks", "events", "marketplace", "p", "search",
+            "hashtag", "video.php", "login", "checkpoint", "ads", "business", "me",
+        }
+        segs = [s for s in p.path.split("/") if s]
+        if segs and segs[0].lower() not in skip:
+            return segs[0].lower()
+        return ""
+
+    def _whoami(self, ctx, page, personal_url: str) -> dict:
+        """判断当前浏览器登录身份是否为绑定的个人号（/me 最终地址 + 个人主页特征）。"""
+        out = {"ok": False, "current_url": "", "login": False}
+        try:
+            page.goto("https://www.facebook.com/me", wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(2500)
+        except Exception as exc:
+            out["current_url"] = f"打开 /me 失败：{exc}"
+            return out
+        url = page.url or ""
+        out["current_url"] = url
+        low = url.lower()
+        if "login" in low or "/checkpoint" in low:
+            out["login"] = True
+            return out
+        personal_pid = self._fb_pid(personal_url)
+        current_pid = self._fb_pid(url)
+        if personal_pid and current_pid and current_pid == personal_pid:
+            out["ok"] = True
+            return out
+        # 用户名路径无法直接与 numeric id 比对时，看页面是否带「个人自己的主页」特征
+        hint = False
+        try:
+            body_head = (page.inner_text("body") or "")[:2500]
+            hint = any(k in body_head for k in (
+                "編輯個人檔案", "编辑个人资料", "Edit profile",
+                "新增至限時動態", "新增到限時動態", "Add to story", "Create story",
+            ))
+        except Exception:
+            pass
+        if current_pid and not current_pid.isdigit() and hint:
+            out["ok"] = True
+            return out
+        if not personal_pid and not current_pid:
+            out["ok"] = hint
+        return out
+
+    def _try_switch_to_personal(self, page, personal_url: str) -> bool:
+        """通过 FB 右上角头像菜单尝试切回个人账号身份（公共主页身份无权建页）。"""
+        try:
+            page.goto("https://www.facebook.com/", wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(3000)
+        except Exception:
+            return False
+        opened = page.evaluate(
+            """() => {
+              const nodes = Array.from(document.querySelectorAll(
+                'div[role="button"], a[role="button"], [role="link"], button'));
+              const list = [];
+              for (const el of nodes) {
+                const r = el.getBoundingClientRect();
+                if (r.width < 16 || r.height < 16) continue;
+                if (r.top > 90 || r.left < window.innerWidth * 0.6) continue;
+                list.push(el);
+              }
+              let target = list.find((el) =>
+                /個人檔案|个人主页|个人档案|你的帳號|Your profile|Account/i.test(el.getAttribute('aria-label') || '')
+              );
+              if (!target) {
+                list.sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left);
+                target = list.find((el) => el.querySelector('img, svg, image')) || list[0];
+              }
+              if (!target) return false;
+              target.click();
+              return true;
+            }"""
+        )
+        if not opened:
+            return False
+        page.wait_for_timeout(2000)
+        target_id = self._fb_pid(personal_url)
+        clicked = page.evaluate(
+            """(targetId) => {
+              const vis = (el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              };
+              const roots = Array.from(document.querySelectorAll(
+                '[role="menu"], [role="dialog"], [role="listbox"], [data-pagelet*="Menu"]'));
+              const scopes = roots.length ? roots : [document];
+              for (const root of scopes) {
+                const links = Array.from(root.querySelectorAll(
+                  'a[href], [role="button"], [role="link"], button, [role="menuitem"]'));
+                for (const el of links) {
+                  if (!vis(el)) continue;
+                  const href = (el.getAttribute('href') || '').toLowerCase();
+                  const text = ((el.innerText || '') + ' ' +
+                    (el.getAttribute('aria-label') || '')).trim();
+                  const id = String(targetId || '').toLowerCase();
+                  const hitHref = id && (
+                    href.includes('profile.php?id=' + id) || href.includes('/' + id)
+                  );
+                  const hitText = /個人檔案|个人主页|个人档案|切換至個人|switch to your profile|switch to personal|your profile/i.test(text);
+                  if (hitHref || hitText) {
+                    el.click();
+                    return true;
+                  }
+                }
+              }
+              for (const root of scopes) {
+                const rows = Array.from(root.querySelectorAll('*')).filter((el) => {
+                  const t = (el.innerText || '').trim();
+                  return vis(el) && t.length > 0 && t.length < 80
+                    && /個人檔案|个人主页|个人档案|your profile/i.test(t);
+                });
+                for (const row of rows) {
+                  const btn = row.querySelector('div[role="button"], button, [role="link"]');
+                  if (btn && vis(btn)) { btn.click(); return true; }
+                }
+              }
+              return false;
+            }""",
+            target_id,
+        )
+        page.wait_for_timeout(3500)
+        # 切换时可能弹出确认框
+        for text in ("切換", "Switch", "切換身分", "切換帳號", "切換個人檔案"):
+            try:
+                btn = page.get_by_role("button", name=re.compile(rf"^{re.escape(text)}$", re.I)).first
+                if btn.count() and btn.is_visible():
+                    btn.click()
+                    page.wait_for_timeout(2500)
+                    break
+            except Exception:
+                continue
+        return bool(clicked)
+
+    def _ensure_personal_identity(self, ctx, page, personal_url: str, job_id: int,
+                                  token: str) -> bool:
+        """确保以绑定个人号身份操作；若当前停在公共主页身份，先尝试自动切回，再等人工切回。"""
+        info = self._whoami(ctx, page, personal_url)
+        if info.get("ok"):
+            return True
+        self.log(f"[建页] 当前身份不是绑定个人号（{info.get('current_url') or '未知'}），尝试切回个人账号…")
+        try:
+            self._try_switch_to_personal(page, personal_url)
+        except Exception as exc:
+            self.log(f"[建页] 自动切换身份异常：{exc}")
+        page.wait_for_timeout(1500)
+        info = self._whoami(ctx, page, personal_url)
+        if info.get("ok"):
+            self.log("[建页] 已切回个人账号身份")
+            return True
+        self.log(f"[建页] 自动切换未成功（当前 {info.get('current_url') or '未知'}），"
+                 "等待在浏览器里切回个人账号（最长 15 分钟）")
+        self._report_page_job(job_id, "verify_required", token,
+                              note="当前浏览器身份为公共主页，请切回绑定个人账号")
+        deadline = time.time() + 15 * 60
+        while time.time() < deadline:
+            if page.is_closed():
+                return False
+            page.wait_for_timeout(5000)
+            info = self._whoami(ctx, page, personal_url)
+            if info.get("ok"):
+                self.log("[建页] 检测到已切回个人账号，继续建页")
+                return True
+        self.log(f"[FB] 页面诊断：{self._page_probe(page)[:900]}")
+        return False
+
+    def _find_page_name_input(self, page, wait_ms: int = 0):
+        """按多套选择器轮询找主页名称输入框（兼容英文/繁简中文与改版后的占位文案）。"""
+        label_re = re.compile(
+            r"Page name|主页名称|主頁名稱|專頁名稱|主页名稱|粉絲專頁名稱|粉丝专页名称", re.I
+        )
+        selectors = [
+            'input[aria-label*="Page name" i]',
+            'input[aria-label*="主页名称"]',
+            'input[aria-label*="主頁名稱"]',
+            'input[aria-label*="專頁名稱"]',
+            'input[aria-label*="名稱"]',
+            'input[placeholder*="Page name" i]',
+            'input[placeholder*="主页名称"]',
+            'input[placeholder*="主頁名稱"]',
+            'input[placeholder*="專頁名稱"]',
+            'input[placeholder*="名稱"]',
+            'input[placeholder*="名称"]',
+            'input[name="name"]',
+        ]
+        deadline = time.time() + (wait_ms / 1000.0 if wait_ms > 0 else 0)
+        while True:
+            try:
+                label = page.get_by_label(label_re).first
+                if label.count() and label.is_visible():
+                    return label
+            except Exception:
+                pass
+            loc = self._first_visible(page, selectors)
+            if loc is not None:
+                return loc
+            if time.time() >= deadline:
+                return None
+            page.wait_for_timeout(800)
+
+    def _fill_page_name(self, page, name: str) -> None:
+        loc = self._find_page_name_input(page, wait_ms=15000)
         if loc is None:
-            loc = self._first_visible(page, [
-                'input[aria-label*="Page name" i]',
-                'input[aria-label*="主页名称"]',
-                'input[aria-label*="專頁名稱"]',
-                'input[name="name"]',
-            ])
+            # 改版后的引导页/入口按钮：尝试点开后再找
+            for pat in (
+                r"開始使用", r"开始使用", r"Get started",
+                r"建立專頁", r"建立粉丝专页", r"建立粉絲專頁", r"建立新的專頁",
+                r"Create Page", r"Create a Page", r"創建主頁", r"创建主页",
+            ):
+                try:
+                    btn = page.get_by_role("button", name=re.compile(pat, re.I)).first
+                    if btn.count() and btn.is_visible() and btn.is_enabled():
+                        btn.click(timeout=3000)
+                        page.wait_for_timeout(2500)
+                        loc = self._find_page_name_input(page, wait_ms=8000)
+                        if loc is not None:
+                            break
+                except Exception:
+                    continue
         if loc is None:
+            # 兜底：创建页里的第一个可见文本输入框
+            low = (page.url or "").lower()
+            try:
+                body_head = (page.inner_text("body") or "")[:1500]
+            except Exception:
+                body_head = ""
+            if ("page" in low or "/pages" in low
+                    or "Create Page" in body_head or "建立專頁" in body_head or "创建主页" in body_head):
+                loc = self._first_visible(page, ['input[type="text"]', 'input:not([type])'])
+        if loc is None:
+            self.log(f"[FB] 页面诊断：{self._page_probe(page)[:900]}")
             raise RuntimeError("未找到主页名称输入框，Facebook 页面可能已改版")
         loc.click()
+        try:
+            loc.fill("")
+        except Exception:
+            pass
         loc.fill(name)
 
     def _pick_page_category(self, page, category: str) -> None:
