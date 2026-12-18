@@ -1080,7 +1080,7 @@ export interface PlanTemplate {
   updated_at: string;
 }
 
-export const DEFAULT_PLAN_STAGES = "3:1,7:2,14:3,0:2";
+export const DEFAULT_PLAN_STAGES = "3:1,6:2,12:3,0:9";
 export const DEFAULT_PLAN_SLOTS = "10:00,20:00";
 
 /** 解析「3:1,7:2,14:3,0:2」：第 1–3 天每天 1 条，4–7 天 2 条……0 表示之后长期。 */
@@ -1190,14 +1190,82 @@ export async function ensureAccountPlans(db: D1Database, userId: number): Promis
   }
 }
 
-/** 策略时段内可用的计划时点。 */
-function planSlots(slotsText: string, windows: string, date: string): string[] {
-  const slots = (slotsText || "")
-    .split(/[,，;；\s]+/)
-    .map((s) => (/^\d{1,2}:\d{2}$/.test(s) ? s.padStart(5, "0") : ""))
-    .filter(Boolean);
-  if (!windows.trim()) return slots;
-  return slots.filter((s) => inPolicyWindow(windows, `${date} ${s}:00`));
+/** 解析发布窗口 → 模板时区下的墙钟分钟区间（跨午夜自动拆成两段）。 */
+function windowSegments(windows: string): Array<{ start: number; end: number }> {
+  const segs: Array<{ start: number; end: number }> = [];
+  for (const part of (windows || "").split(/[,，;；\s]+/).filter(Boolean)) {
+    const m = /^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})$/.exec(part);
+    if (!m) continue;
+    const start = Number(m[1]) * 60 + Number(m[2]);
+    let end = Number(m[3]) * 60 + Number(m[4]);
+    if (end === 0) end = 1440;
+    if (start === end) continue;
+    if (start < end) segs.push({ start, end });
+    else {
+      segs.push({ start, end: 1440 });
+      segs.push({ start: 0, end });
+    }
+  }
+  segs.sort((a, b) => a.start - b.start);
+  return segs;
+}
+
+/**
+ * 按当日条数动态生成发布时段（模板时区的 HH:MM）：
+ * 条数按各发布窗口长度比例分配，窗口内均匀分布并取整到 5 分钟，
+ * 相邻间隔不小于 minGap；窗口容量不足时按容量截断。
+ */
+export function dynamicPlanSlots(windows: string, count: number, minGap = 10): string[] {
+  if (count <= 0) return [];
+  let segs = windowSegments(windows);
+  if (!segs.length) segs = [{ start: 8 * 60, end: 23 * 60 }];
+  const gap = Math.max(5, Math.floor(minGap) || 10);
+  // 取整到 5 分钟后仍要保留间隔余量，窗口容量按 gap+5 估算
+  const caps = segs.map((s) => {
+    const len = s.end - s.start;
+    if (len < 5) return 0;
+    return Math.max(1, Math.floor(len / (gap + 5)));
+  });
+  const total = caps.reduce((a, b) => a + b, 0);
+  if (total <= 0) return [];
+  const target = Math.min(count, total);
+  const ks = segs.map(() => 0);
+  for (let left = target; left > 0; left--) {
+    let best = -1;
+    let bestScore = Infinity;
+    for (let i = 0; i < segs.length; i++) {
+      if (ks[i] >= caps[i]) continue;
+      const score = (ks[i] + 1) / Math.max(1, segs[i].end - segs[i].start);
+      if (score < bestScore) {
+        bestScore = score;
+        best = i;
+      }
+    }
+    if (best < 0) break;
+    ks[best] += 1;
+  }
+  const minutes: number[] = [];
+  segs.forEach((s, i) => {
+    const k = ks[i];
+    if (!k) return;
+    const len = s.end - s.start;
+    for (let j = 0; j < k; j++) {
+      const pos = s.start + (len * (2 * j + 1)) / (2 * k);
+      const snapped = Math.min(1435, Math.max(0, Math.round(pos / 5) * 5));
+      minutes.push(snapped);
+    }
+  });
+  minutes.sort((a, b) => a - b);
+  const picked: number[] = [];
+  for (const m of minutes) {
+    if (picked.length && m - picked[picked.length - 1] < gap) continue;
+    picked.push(m);
+  }
+  return picked.map((m) => {
+    const h = Math.floor(m / 60) % 24;
+    const mm = m % 60;
+    return `${String(h).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+  });
 }
 
 /**
@@ -1250,7 +1318,7 @@ export async function generatePlanPosts(
   if (!plans.results.length) return 0;
 
   let content:
-    | Array<{ episode: Episode; file: string; epNo: number; total: number }>
+    | Array<{ episode: Episode; file: string; epNo: number; total: number; epOrder: number }>
     | null = null;
   let created = 0;
 
@@ -1262,7 +1330,6 @@ export async function generatePlanPosts(
     const target = tzDateStr(tz, 1);
     if ((plan.last_generated || "") === target) continue;
     const stages = plan.template_id ? plan.t_stages || plan.stages : plan.stages;
-    const slotsText = plan.template_id ? plan.t_slots || plan.daily_slots : plan.daily_slots;
     const scope = plan.template_id ? plan.t_scope || "all" : "all";
     let dramaIds: number[] = [];
     if (scope === "selected") {
@@ -1277,7 +1344,9 @@ export async function generatePlanPosts(
       stageDaily(stages, planDayNo(plan.start_date, target)),
       accountDailyLimitOn(policy, plan.account_created_at, target),
     );
-    const slots = planSlots(slotsText, policy.windows, target);
+    // 每日时段由系统按发布策略窗口与当日条数动态排布，不再读取模板里的固定时段
+    const gap = Math.max(1, Number(policy.interval_min) || 10);
+    const slots = dynamicPlanSlots(policy.windows, cap, gap);
     const dayStart = marketSlotToBeijing(target, "00:00", tz);
     const dayEnd = marketSlotToBeijing(addDateStr(target, 1), "00:00", tz);
     const existing = await db
@@ -1296,11 +1365,19 @@ export async function generatePlanPosts(
           .prepare("SELECT * FROM episodes WHERE user_id=? AND status='active' ORDER BY created_at, id")
           .bind(userId)
           .all<Episode>();
+        let epOrder = 0;
         for (const ep of episodes.results) {
           const files = await episodeVideoFiles(bucket, ep, userId);
           files.forEach((file, i) => {
-            content!.push({ episode: ep, file, epNo: Number(/\d+/.exec(file)?.[0] ?? i + 1), total: files.length });
+            content!.push({
+              episode: ep,
+              file,
+              epNo: Number(/\d+/.exec(file)?.[0] ?? i + 1),
+              total: files.length,
+              epOrder,
+            });
           });
+          epOrder += 1;
         }
       }
       const used = new Set(
@@ -1319,13 +1396,13 @@ export async function generatePlanPosts(
         scope === "selected"
           ? content.filter((item) => dramaIds.includes(item.episode.id))
           : content;
-      // 优先续更最近一次发布的剧，再按拉取顺序追其他剧；已发过的集跳过。
+      // 按剧追更：先续更最近一次发布的剧（集号升序），该剧追完后按拉取顺序换下一部剧，不跨剧交叉
       const ordered = lastPosted
-        ? [...pool].sort(
-            (a, b) =>
-              (a.episode.id === lastPosted.episode_id ? 0 : 1) -
-                (b.episode.id === lastPosted.episode_id ? 0 : 1) || a.epNo - b.epNo,
-          )
+        ? [...pool].sort((a, b) => {
+            const aLast = a.episode.id === lastPosted.episode_id ? 0 : 1;
+            const bLast = b.episode.id === lastPosted.episode_id ? 0 : 1;
+            return aLast - bLast || a.epOrder - b.epOrder || a.epNo - b.epNo;
+          })
         : pool;
       const account: Account = {
         id: plan.account_id,
@@ -1362,11 +1439,12 @@ export async function generatePlanPosts(
         const postRes = await db
           .prepare(
             "INSERT INTO posts(user_id,plan_id,part,platform,account_id,episode_id,caption,first_comment," +
-              "link_url,video_file,status,source,created_at) VALUES(?,?,1,?,?,?,?,?,?,?,'draft','account_plan',?)",
+              "link_url,video_file,status,source,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,'draft','account_plan',?)",
           )
           .bind(
             userId,
             planId,
+            item.epNo,
             account.platform,
             plan.account_id,
             item.episode.id,
@@ -1480,11 +1558,8 @@ export async function computeMaterialGaps(
     const remaining = pool.filter((item) => !used.has(`${item.episodeId}|${item.file}`)).length;
 
     const stages = plan.t_stages || plan.plan_stages || DEFAULT_PLAN_STAGES;
-    const slotsText = plan.t_slots || plan.plan_slots || DEFAULT_PLAN_SLOTS;
-    const slotCount =
-      slotsText
-        .split(/[,，;；\s]+/)
-        .filter((s) => /^\d{1,2}:\d{2}$/.test(s)).length || 1;
+    const gap = Math.max(1, Number(policy.interval_min) || 10);
+    const capacity = dynamicPlanSlots(policy.windows, 1000, gap).length || 1;
     let need = 0;
     for (let i = 1; i <= days; i++) {
       const date = addDateStr(today, i);
@@ -1493,7 +1568,7 @@ export async function computeMaterialGaps(
         Math.min(
           stageDaily(stages, planDayNo(plan.start_date, date)),
           accountDailyLimitOn(policy, plan.account_created_at, date),
-          slotCount,
+          capacity,
         ),
       );
     }

@@ -1705,7 +1705,7 @@ app.post("/plan-templates", async (c) => {
     );
   }
   const name = String(body["name"] || "").trim() || "未命名计划";
-  const stages = String(body["stages"] || "").trim() || "3:1,7:2,14:3,0:2";
+  const stages = String(body["stages"] || "").trim() || "3:1,6:2,12:3,0:9";
   const slots = String(body["daily_slots"] || "").trim() || "10:00,20:00";
   const scope = String(body["drama_scope"] || "all") === "selected" ? "selected" : "all";
   const tzRaw = String(body["timezone"] || "").trim();
@@ -1761,7 +1761,7 @@ app.post("/plan-templates", async (c) => {
     c,
     id ? "修改计划模板" : "新建计划模板",
     `template#${id || "new"}`,
-    `${name} · 阶段 ${stages} · 时段 ${slots} · ${tz} · ${scope === "selected" ? "指定剧集" : "全部剧集"}`,
+    `${name} · 阶段 ${stages} · ${tz} · ${scope === "selected" ? "指定剧集" : "全部剧集"}`,
   );
   return c.redirect(`/account-plans?msg=${encodeURIComponent("计划模板已保存")}`, 303);
 });

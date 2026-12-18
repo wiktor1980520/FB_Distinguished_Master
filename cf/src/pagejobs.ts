@@ -2,6 +2,8 @@
 import {
   APP_URL,
   Account,
+  DEFAULT_PLAN_SLOTS,
+  DEFAULT_PLAN_STAGES,
   Episode,
   ensureLink,
   ensurePlanTemplates,
@@ -374,7 +376,7 @@ async function defaultPlanTemplate(
   const templates = await ensurePlanTemplates(db, userId);
   const first = templates[0];
   if (!first) {
-    return { id: 0, stages: "3:1,7:2,14:3,0:3", slots: "10:00,20:00", timezone: PAGE_TZ };
+    return { id: 0, stages: DEFAULT_PLAN_STAGES, slots: DEFAULT_PLAN_SLOTS, timezone: PAGE_TZ };
   }
   const row = await db
     .prepare("SELECT id,stages,daily_slots,timezone FROM plan_templates WHERE user_id=? AND id=?")

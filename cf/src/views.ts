@@ -2118,11 +2118,12 @@ export function viewManual(user: User): string {
       <h3 id="m-policy">3.6 账号运营计划与发布策略</h3>
       <ul>
         <li>模板可选择「发布时区」（美东、美西、英国、UTC、北京）：每日时段与策略时段都按该时区解释，任务页同时显示市场时间与北京时间。</li>
-        <li>支持多套「计划模板」：每套定义名称、阶段、每日时段、发布时区与剧集范围（全部剧集或指定多部），同一模板可被多个账号复用。</li>
+        <li>支持多套「计划模板」：每套定义名称、阶段、发布时区与剧集范围（全部剧集或指定多部），同一模板可被多个账号复用；每日时段由系统按发布策略窗口与当日条数自动排布，无需手工填写。</li>
         <li>时区切换：每套模板可独立选择发布时区（美东、美西、英国、UTC、北京，默认美东）。每日时段、策略发布窗口与「次日」都按该时区解释；任务写入数据库时统一转成北京时间，运营计划页同时显示市场时间与北京时间。</li>
         <li>修改模板（包括开始日期、时段、时区、剧集范围）会清掉使用该模板账号尚未发布的自动任务，并按新设置立即重排；修改账号所选模板同理。已发布内容不受影响。</li>
         <li>账号上线后在「运营计划」页选择模板并设置开始日期（决定当前阶段）；没有手动选择的账号默认使用「默认计划（全部剧集）」。</li>
-        <li>默认阶段 <span class="mono">3:1,7:2,14:3,0:2</span>：前 3 天每天 1 条、4–7 天 2 条、8–14 天 3 条、之后每天 2 条；默认时段 <span class="mono">10:00,20:00</span>。</li>
+        <li>默认阶段 <span class="mono">3:1,6:2,12:3,0:9</span>：前 3 天每天 1 条、4–6 天 2 条、7–12 天 3 条、之后每天 9 条。</li>
+        <li>每日时段不再手工配置：系统把当日条数按比例分配到发布策略的各个窗口内（模板时区墙钟时间），窗口内均匀分布并取整到 5 分钟，相邻间隔不小于策略的「最小间隔」；窗口容量不够时按容量截断。</li>
         <li>系统每天自动生成次日任务：按剧集拉取顺序追更（EP01→EP02→EP03→下一部），已发布过的集自动跳过；素材不足时当日少排。</li>
         <li>每日条数 = min(阶段条数, 策略每日上限, 新号限额)；人工在发布队列建的计划优先占当日名额，自动计划自动扣减。</li>
         <li>发布策略在「设置 → 发布策略」统一维护，客户端每 5 分钟同步一次，本地不可修改。包含：发布时段、每账号每日上限、发布间隔区间、新号前 N 天每天上限、连续失败 N 次暂停与冷却分钟、状态上报间隔。</li>
@@ -2583,7 +2584,7 @@ export async function viewAccountPlans(env: Env, user: User, note = ""): Promise
           `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">` +
           `<div><label>模板名称</label><input name="name" value="${e(t.name)}" style="width:200px" required></div>` +
           `<div><label>阶段</label><input name="stages" value="${e(t.stages)}" style="width:170px"></div>` +
-          `<div><label>每日时段</label><input name="daily_slots" value="${e(t.daily_slots)}" style="width:130px"></div>` +
+          `<div><label>每日时段</label><span class="muted" style="font-size:12px;display:inline-block;padding:6px 0">系统按发布窗口自动排布</span></div>` +
           `<div><label>发布时区</label><select name="timezone">` +
           PUBLISH_TIMEZONES.map(
             ([v, label]) =>
@@ -2606,7 +2607,7 @@ export async function viewAccountPlans(env: Env, user: User, note = ""): Promise
     `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">` +
     `<div><label>模板名称</label><input name="name" placeholder="如 新号养号计划" style="width:200px" required></div>` +
     `<div><label>阶段</label><input name="stages" value="${e(DEFAULT_PLAN_STAGES)}" style="width:170px"></div>` +
-    `<div><label>每日时段</label><input name="daily_slots" value="${e(DEFAULT_PLAN_SLOTS)}" style="width:130px"></div>` +
+    `<div><label>每日时段</label><span class="muted" style="font-size:12px;display:inline-block;padding:6px 0">系统按发布窗口自动排布</span></div>` +
     `<div><label>发布时区</label><select name="timezone">` +
     PUBLISH_TIMEZONES.map(
       ([v, label]) => `<option value="${v}"${v === "America/New_York" ? " selected" : ""}>${label}</option>`,
@@ -2708,8 +2709,8 @@ ${note ? `<div class="card" style="border-color:var(--gold)">${e(note)}</div>` :
 <div class="card">
   <h2>计划模板</h2>
   <div class="muted" style="font-size:12px;margin-bottom:8px">
-    阶段格式 <span class="mono">3:1,7:2,14:3,0:2</span>（第 1–3 天每天 1 条、4–7 天 2 条、8–14 天 3 条、之后每天 2 条）；
-    时段按服务器时间（Asia/Shanghai），需落在策略发布窗口内。勾选指定剧集后才按所选范围追更。
+    阶段格式 <span class="mono">3:1,6:2,12:3,0:9</span>（第 1–3 天每天 1 条、4–6 天 2 条、7–12 天 3 条、之后每天 9 条）；
+    每日时段由系统按发布策略窗口与当日条数自动排布，无需填写。勾选指定剧集后才按所选范围追更。
   </div>
   ${templateForms}
   ${createForm}
@@ -2724,7 +2725,7 @@ ${note ? `<div class="card" style="border-color:var(--gold)">${e(note)}</div>` :
 <div class="card">
   <h2>规则说明</h2>
   <ul class="muted" style="font-size:13px;line-height:1.8">
-    <li>每日条数 = min(阶段条数, 策略每日上限, 新号限额)；新号天数与上限在「设置 → 发布策略」。</li>
+    <li>每日条数 = min(阶段条数, 策略每日上限, 新号限额)；新号天数与上限在「设置 → 发布策略」。时段由系统按发布策略窗口与当日条数自动生成。</li>
     <li>时段按模板选择的「发布时区」解释，任务列表同时显示市场时间与北京时间；策略时段也按该时区生效。</li>
     <li>内容优先续更该账号最近发布的剧，再按拉取顺序切换；已发过的集自动跳过。</li>
     <li>模板选「指定剧集」时只在勾选的剧内追更；切换模板会清掉尚未发布的自动任务并立即重排。</li>
