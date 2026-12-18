@@ -393,6 +393,78 @@ interface EpisodeMetaInput {
   share: number;
 }
 
+/** 每个注册账号在服务端最多保留的剧集（存量）数量。 */
+const MAX_EPISODES_PER_USER = 100;
+
+/** 删除一部剧的全部关联数据与 R2 素材。 */
+async function deleteEpisodeCascade(env: Env, userId: number, episode: Episode): Promise<void> {
+  const db = env.DB;
+  const id = episode.id;
+  await db
+    .prepare(
+      "DELETE FROM clicks WHERE user_id=? AND link_id IN (SELECT id FROM links WHERE episode_id=? AND user_id=?)",
+    )
+    .bind(userId, id, userId)
+    .run();
+  await db.prepare("DELETE FROM links WHERE user_id=? AND episode_id=?").bind(userId, id).run();
+  await db.prepare("DELETE FROM posts WHERE user_id=? AND episode_id=?").bind(userId, id).run();
+  await db.prepare("DELETE FROM plans WHERE user_id=? AND episode_id=?").bind(userId, id).run();
+  await db.prepare("DELETE FROM episodes WHERE user_id=? AND id=?").bind(userId, id).run();
+
+  const folder = String(episode.external_id || episode.id);
+  const prefixes = [`assets/${assetFolder(episode, userId)}/`];
+  if (userId === 1) prefixes.push(`assets/${folder}/`);
+  for (const prefix of prefixes) {
+    const keys: string[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const listed = await env.ASSETS.list({ prefix, cursor });
+      for (const obj of listed.objects) keys.push(obj.key);
+      if (!listed.truncated) break;
+      cursor = listed.cursor;
+    }
+    for (let i = 0; i < keys.length; i += 1000) {
+      await env.ASSETS.delete(keys.slice(i, i + 1000));
+    }
+  }
+}
+
+/**
+ * 动态留新删旧：存量超过上限时，从最旧的已发布剧开始清理。
+ * 只删除已有已发布帖子、且没有待发布任务/未完成计划的剧，避免打断追更。
+ */
+async function pruneOldEpisodes(
+  env: Env,
+  userId: number,
+  limit = MAX_EPISODES_PER_USER,
+): Promise<number> {
+  const db = env.DB;
+  const countRow = await db
+    .prepare("SELECT COUNT(*) AS c FROM episodes WHERE user_id=?")
+    .bind(userId)
+    .first<{ c: number }>();
+  let total = Number(countRow?.c ?? 0);
+  let removed = 0;
+  while (total > limit) {
+    const victim = await db
+      .prepare(
+        "SELECT e.* FROM episodes e WHERE e.user_id=?" +
+          " AND EXISTS (SELECT 1 FROM posts p WHERE p.user_id=e.user_id AND p.episode_id=e.id AND p.status='published')" +
+          " AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.user_id=e.user_id AND p.episode_id=e.id AND p.status IN ('draft','failed'))" +
+          " AND NOT EXISTS (SELECT 1 FROM plans pl WHERE pl.user_id=e.user_id AND pl.episode_id=e.id AND pl.status<>'published')" +
+          " ORDER BY e.created_at ASC, e.id ASC LIMIT 1",
+      )
+      .bind(userId)
+      .first<Episode>();
+    if (!victim) break;
+    await deleteEpisodeCascade(env, userId, victim);
+    removed++;
+    total--;
+  }
+  if (removed) console.log(`pruned ${removed} old episodes for user ${userId}`);
+  return removed;
+}
+
 /** 按客户端元数据登记或补全剧集；新建时自动生成该用户各主页的推广 / APP 短链。 */
 async function applyEpisodeMeta(
   env: Env,
@@ -492,6 +564,7 @@ async function applyEpisodeMeta(
     }
   }
 
+  if (created) await pruneOldEpisodes(env, userId);
   return { episode: ep, created, changed };
 }
 
@@ -2218,6 +2291,7 @@ app.post("/episodes/add", async (c) => {
       await ensureLink(db, account, episode, "episode", originOf(c));
       await ensureLink(db, account, episode, "app", originOf(c));
     }
+    await pruneOldEpisodes(c.env, user.id);
   }
   return c.redirect(episode ? `/episodes/${episode.id}` : "/episodes", 303);
 });
@@ -2319,35 +2393,7 @@ app.post("/episodes/:id/delete", async (c) => {
     .first<Episode>();
   if (!episode) return c.redirect("/episodes", 303);
 
-  // 先删点击明细和关联数据，再删剧本身
-  await db
-    .prepare(
-      "DELETE FROM clicks WHERE user_id=? AND link_id IN (SELECT id FROM links WHERE episode_id=? AND user_id=?)",
-    )
-    .bind(user.id, id, user.id)
-    .run();
-  await db.prepare("DELETE FROM links WHERE user_id=? AND episode_id=?").bind(user.id, id).run();
-  await db.prepare("DELETE FROM posts WHERE user_id=? AND episode_id=?").bind(user.id, id).run();
-  await db.prepare("DELETE FROM plans WHERE user_id=? AND episode_id=?").bind(user.id, id).run();
-  await db.prepare("DELETE FROM episodes WHERE user_id=? AND id=?").bind(user.id, id).run();
-
-  // 同步清空该用户 R2 里这部剧的素材目录（含旧公共目录）
-  const folder = String(episode.external_id || episode.id);
-  const prefixes = [`assets/${assetFolder(episode, user.id)}/`];
-  if (user.id === 1) prefixes.push(`assets/${folder}/`);
-  for (const prefix of prefixes) {
-    const keys: string[] = [];
-    let cursor: string | undefined;
-    for (;;) {
-      const listed = await c.env.ASSETS.list({ prefix, cursor });
-      for (const obj of listed.objects) keys.push(obj.key);
-      if (!listed.truncated) break;
-      cursor = listed.cursor;
-    }
-    for (let i = 0; i < keys.length; i += 1000) {
-      await c.env.ASSETS.delete(keys.slice(i, i + 1000));
-    }
-  }
+  await deleteEpisodeCascade(c.env, user.id, episode);
   return c.redirect("/episodes", 303);
 });
 

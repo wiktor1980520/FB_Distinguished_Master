@@ -1095,7 +1095,7 @@ export async function viewEpisodes(env: Env, origin: string, user: User): Promis
   const body = `
 ${banner()}
 <h1>选剧与素材</h1>
-<div class="sub">点击剧卡片进入「剧内容」查看封面、推广文案与分发短链。素材由客户端拉取上传后自动登记。</div>
+<div class="sub">点击剧卡片进入「剧内容」查看封面、推广文案与分发短链。素材由客户端拉取上传后自动登记；每个注册账号最多保留 100 部剧，超量后自动删除最旧的已发布旧剧并清理 R2 素材。</div>
 <div class="searchbar">
   <input id="epq" placeholder="搜索剧名 / 剧 ID / 上游" autocomplete="off">
   <span class="tag">共 ${eps.results.length} 部剧</span>

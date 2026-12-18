@@ -46,7 +46,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-18.9"
+CLIENT_VERSION = "2026-12-18.10"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -56,6 +56,7 @@ DOWNLOAD_DIR = BASE_DIR / "downloads"
 CONFIG_PATH = BASE_DIR / "config.json"
 LOCAL_DB = BASE_DIR / ".state" / "wangpai.db"
 POLICY_PATH = BASE_DIR / ".state" / "policy.json"
+AUTO_SELECT_STATE_PATH = BASE_DIR / ".state" / "auto_select.json"
 LOG_DIR = BASE_DIR / ".state" / "logs"
 LOG_PENDING = LOG_DIR / "pending.jsonl"
 LOG_UI_MAX_LINES = 2000
@@ -627,7 +628,67 @@ def normalize_task(item: dict) -> dict:
         "language": (item.get("language") or "").strip(),
         "rate": item.get("cps_subsidy_radio"),
         "cover": (item.get("cover") or "").strip(),
+        "icon": (item.get("icon") or "").strip(),
+        "online_date": str(item.get("online_date") or "").strip(),
+        "new": int(item.get("is_new") or 0),
+        "popular": int(item.get("is_popular") or 0),
+        "top_num": int(item.get("top_num") or 0),
+        "promotion_type": (item.get("promotion_type") or "").strip(),
     }
+
+
+def _norm_theater_key(value: str) -> str:
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", (value or "").lower())
+
+
+def parse_excluded_theaters(text: str) -> set:
+    out = set()
+    for part in re.split(r"[,，;；\s]+", text or ""):
+        key = _norm_theater_key(part)
+        if key:
+            out.add(key)
+    return out
+
+
+def _series_key(title: str) -> str:
+    s = (title or "").strip().lower()
+    s = re.sub(r"\bseason\s*\d+\b", "", s)
+    s = re.sub(r"第\s*\d+\s*[季部]", "", s)
+    s = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", s)
+    s = re.sub(r"\d+$", "", s)
+    return s
+
+
+def _load_auto_select_state() -> dict:
+    today = time.strftime("%Y-%m-%d")
+    state = {"date": today, "daily_ids": [], "attempted": {}}
+    try:
+        if AUTO_SELECT_STATE_PATH.is_file():
+            raw = json.loads(AUTO_SELECT_STATE_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                state["date"] = str(raw.get("date") or today)
+                ids = raw.get("daily_ids")
+                if isinstance(ids, list):
+                    state["daily_ids"] = [str(x) for x in ids if str(x).strip()]
+                att = raw.get("attempted")
+                if isinstance(att, dict):
+                    state["attempted"] = {str(k): float(v) for k, v in att.items()}
+    except Exception:
+        pass
+    if state["date"] != today:
+        state["date"] = today
+        state["daily_ids"] = []
+    cutoff = time.time() - 2 * 86400
+    state["attempted"] = {k: v for k, v in state["attempted"].items() if v >= cutoff}
+    return state
+
+
+def _save_auto_select_state(state: dict) -> None:
+    try:
+        AUTO_SELECT_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        AUTO_SELECT_STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
 
 
 def fetch_task_list(keyword: str = "", page_no: int = 1, headed: bool = False, log=print) -> list:
@@ -727,6 +788,11 @@ def load_config() -> dict:
         "instance_id": "",
         "client_token": "",
         "client_token_machine": "",
+        "auto_select_enabled": True,
+        "auto_select_daily": 10,
+        "auto_select_cps_min": 50,
+        "auto_select_exclude": "DramaBox,GoodShort",
+        "auto_select_interval_min": 30,
     }
     try:
         if CONFIG_PATH.exists():
@@ -1906,6 +1972,7 @@ class App:
         self._ensure_instance_id()
         self._log_ui_lines = 0
         self._log_uploading = False
+        self._auto_login_warned = False
         self._log_clear_block_until = 0.0
         self._upload_rows: dict[str, dict] = {}
         LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -1928,6 +1995,8 @@ class App:
             threading.Thread(target=self._policy_loop, daemon=True).start()
             threading.Thread(target=self._report_loop, daemon=True).start()
             threading.Thread(target=self._agent_loop, daemon=True).start()
+        if self.role == "pull":
+            threading.Thread(target=self._auto_select_loop, daemon=True).start()
         threading.Thread(target=self._log_upload_loop, daemon=True).start()
 
     # ---------- UI
@@ -1990,6 +2059,7 @@ class App:
         if self.role == "pull":
             self._build_pull_tab(pad)
             self._build_upload_tab(pad)
+            self._refresh_auto_select_label()
         else:
             self._build_video_tab(pad)
             self._build_account_tab(pad)
@@ -2033,6 +2103,44 @@ class App:
         self.dramas_text = tk.Text(dramas, height=3, font=("Consolas", 10))
         self.dramas_text.pack(fill="x", padx=8, pady=6)
         self.dramas_text.insert("1.0", self.cfg.get("dramas", "462421"))
+
+        auto = ttk.LabelFrame(tab, text="自动选剧（无需人工确认，自动拉取并上传）")
+        auto.pack(fill="x", padx=8, pady=4)
+        auto_row = ttk.Frame(auto)
+        auto_row.pack(fill="x", padx=8, pady=(6, 2))
+        self.auto_enabled_var = tk.BooleanVar(value=bool(self.cfg.get("auto_select_enabled", True)))
+        ttk.Checkbutton(auto_row, text="启用自动选剧", variable=self.auto_enabled_var).pack(
+            side="left", padx=(0, 10)
+        )
+        ttk.Label(auto_row, text="每天部数").pack(side="left")
+        self.auto_daily_var = tk.StringVar(value=str(self.cfg.get("auto_select_daily", 10)))
+        ttk.Spinbox(auto_row, from_=1, to=100, width=5, textvariable=self.auto_daily_var).pack(
+            side="left", padx=(4, 10)
+        )
+        ttk.Label(auto_row, text="CPS≥%").pack(side="left")
+        self.auto_cps_var = tk.StringVar(value=str(self.cfg.get("auto_select_cps_min", 50)))
+        ttk.Entry(auto_row, width=6, textvariable=self.auto_cps_var).pack(side="left", padx=(4, 10))
+        ttk.Label(auto_row, text="排除剧场").pack(side="left")
+        self.auto_exclude_var = tk.StringVar(
+            value=str(self.cfg.get("auto_select_exclude", "DramaBox,GoodShort"))
+        )
+        ttk.Entry(auto_row, width=22, textvariable=self.auto_exclude_var).pack(side="left", padx=(4, 10))
+        ttk.Label(auto_row, text="间隔(分)").pack(side="left")
+        self.auto_interval_var = tk.StringVar(
+            value=str(self.cfg.get("auto_select_interval_min", 30))
+        )
+        ttk.Spinbox(auto_row, from_=5, to=1440, width=6, textvariable=self.auto_interval_var).pack(
+            side="left", padx=(4, 10)
+        )
+        ttk.Button(auto_row, text="保存自动设置", command=self.save_auto_select_settings).pack(
+            side="left", padx=4
+        )
+        self.btn_auto_run = ttk.Button(auto_row, text="立即选剧", command=self.start_auto_select_manual)
+        self.btn_auto_run.pack(side="left", padx=4)
+        self.auto_progress_var = tk.StringVar(value="")
+        ttk.Label(auto, textvariable=self.auto_progress_var, foreground="#2f6f4f").pack(
+            anchor="w", padx=10, pady=(0, 6)
+        )
 
         promo = ttk.LabelFrame(tab, text="推广列表（双击行加入剧 ID；视频库在所有账号间共享）")
         promo.pack(fill="both", expand=True, padx=8, pady=4)
@@ -3826,6 +3934,21 @@ class App:
         if self.role == "publish" and hasattr(self, "agent_var"):
             cfg["workflow_enabled"] = bool(self.agent_var.get())
             self._agent_enabled = cfg["workflow_enabled"]
+        if self.role == "pull" and hasattr(self, "auto_enabled_var"):
+            cfg["auto_select_enabled"] = bool(self.auto_enabled_var.get())
+            try:
+                cfg["auto_select_daily"] = max(1, min(100, int(float(self.auto_daily_var.get() or 10))))
+            except Exception:
+                cfg["auto_select_daily"] = 10
+            try:
+                cfg["auto_select_cps_min"] = max(0.0, min(100.0, float(self.auto_cps_var.get() or 50)))
+            except Exception:
+                cfg["auto_select_cps_min"] = 50
+            cfg["auto_select_exclude"] = self.auto_exclude_var.get().strip() or "DramaBox,GoodShort"
+            try:
+                cfg["auto_select_interval_min"] = max(5, min(1440, int(float(self.auto_interval_var.get() or 30))))
+            except Exception:
+                cfg["auto_select_interval_min"] = 30
         try:
             save_config(cfg)
             self.cfg = cfg
@@ -4373,7 +4496,7 @@ class App:
                      "btn_video_open", "btn_account_add", "btn_account_del",
                      "btn_account_check", "btn_account_env", "btn_account_refresh",
                      "btn_post_refresh", "btn_post_open", "btn_speedtest",
-                     "btn_fix_browser", "btn_agent_sync", "btn_agent_once"):
+                     "btn_auto_run", "btn_fix_browser", "btn_agent_sync", "btn_agent_once"):
             btn = getattr(self, name, None)
             if btn is None:
                 continue
@@ -4389,10 +4512,11 @@ class App:
         if confirm is not None:
             confirm.configure(state="disabled")
 
-    def _run(self, label: str, fn) -> None:
+    def _run(self, label: str, fn, save: bool = True) -> None:
         if self.busy:
             return
-        self.save_settings()
+        if save:
+            self.save_settings()
         self._set_busy(True)
         self.status_var.set(label)
 
@@ -6065,6 +6189,206 @@ class App:
                 return
             page.wait_for_timeout(1500)
 
+    # ---------- 自动选剧
+    def _refresh_auto_select_label(self) -> None:
+        if not hasattr(self, "auto_progress_var"):
+            return
+        state = _load_auto_select_state()
+        try:
+            quota = int(self.cfg.get("auto_select_daily") or 10)
+        except Exception:
+            quota = 10
+        try:
+            cps = float(self.cfg.get("auto_select_cps_min") or 50)
+        except Exception:
+            cps = 50.0
+        excl = str(self.cfg.get("auto_select_exclude") or "").strip() or "无"
+        self.auto_progress_var.set(
+            f"今日已自动选剧 {len(state['daily_ids'])}/{quota} 部 · CPS≥{cps:g}% · "
+            f"排除剧场：{excl} · 语言不限"
+        )
+
+    def save_auto_select_settings(self) -> None:
+        self.save_settings()
+        self._refresh_auto_select_label()
+
+    def start_auto_select_manual(self) -> None:
+        if self.busy:
+            return
+        self._run("自动选剧", lambda: self._auto_select_worker(manual=True), save=True)
+
+    def _auto_select_trigger(self) -> None:
+        if self.role != "pull" or self.busy:
+            return
+        if not bool(self.cfg.get("auto_select_enabled", True)):
+            return
+        self._run("自动选剧", lambda: self._auto_select_worker(manual=False), save=False)
+
+    def _auto_select_loop(self) -> None:
+        time.sleep(15)
+        while True:
+            try:
+                if bool(self.cfg.get("auto_select_enabled", True)):
+                    self.ui(self._auto_select_trigger)
+            except Exception as exc:
+                self.log(f"[自动选剧] 调度异常：{exc}")
+            try:
+                interval = int(float(self.cfg.get("auto_select_interval_min") or 30))
+            except Exception:
+                interval = 30
+            time.sleep(max(5, interval) * 60)
+
+    def _auto_select_worker(self, manual: bool = False) -> None:
+        cfg = load_config()
+        try:
+            quota = max(1, min(100, int(float(str(cfg.get("auto_select_daily") or 10)))))
+        except Exception:
+            quota = 10
+        try:
+            cps_min = max(0.0, min(100.0, float(str(cfg.get("auto_select_cps_min") or 50))))
+        except Exception:
+            cps_min = 50.0
+        excluded = parse_excluded_theaters(str(cfg.get("auto_select_exclude") or "DramaBox,GoodShort"))
+        state = _load_auto_select_state()
+        done = len(state["daily_ids"])
+        remaining = quota - done
+        self.ui(self._refresh_auto_select_label)
+        if remaining <= 0:
+            if manual:
+                self.log(f"[自动选剧] 今日配额已完成 {done}/{quota} 部，明天再选。")
+            return
+        if not STATE_PATH.exists():
+            if manual or not self._auto_login_warned:
+                self.log(LOGIN_HINT)
+                self._auto_login_warned = True
+            return
+        self._auto_login_warned = False
+        self.log(
+            f"[自动选剧] 开始：今日 {done}/{quota}，本轮最多选 {remaining} 部；"
+            f"排除剧场={sorted(excluded) or '无'}，CPS≥{cps_min:g}%，语言不限"
+        )
+        try:
+            tasks = fetch_task_list("", 1, headed=False, log=self.log)
+        except Exception as exc:
+            self.log(f"[自动选剧] 拉取推广列表失败：{exc}")
+            return
+        if not tasks:
+            self.log("[自动选剧] 推广列表为空，本轮跳过")
+            return
+
+        existing_ids: set = set()
+        existing_keys: set = set()
+        try:
+            conn = local_db()
+            try:
+                for r in conn.execute("SELECT external_id,title FROM episodes"):
+                    tid = str(r["external_id"] or "").strip()
+                    if tid:
+                        existing_ids.add(tid)
+                    key = _series_key(r["title"] or "")
+                    if key:
+                        existing_keys.add(key)
+            finally:
+                conn.close()
+        except Exception:
+            pass
+        try:
+            if DOWNLOAD_DIR.is_dir():
+                for folder in DOWNLOAD_DIR.iterdir():
+                    if folder.is_dir() and (folder / "manifest.json").is_file():
+                        existing_ids.add(folder.name)
+        except Exception:
+            pass
+
+        attempted = set(state.get("attempted", {}).keys())
+        batch_keys: set = set()
+        candidates = []
+        skipped_theater = skipped_dup = skipped_cps = 0
+        for item in tasks:
+            tid = str(item.get("id") or "").strip()
+            if not tid or tid in existing_ids or tid in attempted:
+                continue
+            title = str(item.get("title") or item.get("alias") or "").strip()
+            thread = str(item.get("thread") or "").strip()
+            icon = str(item.get("icon") or "").strip()
+            icon_stem = ""
+            if icon:
+                try:
+                    icon_stem = _norm_theater_key(Path(urllib.parse.urlparse(icon).path).stem)
+                except Exception:
+                    icon_stem = ""
+            hay = _norm_theater_key(thread) + "|" + icon_stem
+            if excluded and any(ex in hay for ex in excluded):
+                skipped_theater += 1
+                continue
+            try:
+                rate = float(item.get("rate") or 0)
+            except Exception:
+                rate = 0.0
+            if rate < cps_min:
+                skipped_cps += 1
+                continue
+            skey = _series_key(title or str(item.get("alias") or ""))
+            if skey and (skey in existing_keys or skey in batch_keys):
+                skipped_dup += 1
+                continue
+            score = (
+                rate * 100
+                + float(item.get("new") or 0) * 10
+                + float(item.get("popular") or 0) * 50
+                + float(item.get("top_num") or 0) * 10
+            )
+            try:
+                score += (int(tid) % 100000) / 1e6
+            except Exception:
+                pass
+            if skey:
+                batch_keys.add(skey)
+            candidates.append((score, item, thread, rate, title))
+
+        self.log(
+            f"[自动选剧] 列表 {len(tasks)} 条，排除剧场 {skipped_theater} 条、"
+            f"低于 CPS {skipped_cps} 条、重复 {skipped_dup} 条，候选 {len(candidates)} 部"
+        )
+        if not candidates:
+            return
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        picked = candidates[:remaining]
+        for idx, (score, item, theater, rate, title) in enumerate(picked, 1):
+            tid = str(item.get("id") or "")
+            self.set_status(f"自动选剧 {idx}/{len(picked)}：{title[:16]}")
+            self.log(
+                f"[自动选剧] {idx}/{len(picked)} 选中 #{tid}《{title}》"
+                f"剧场={theater or '-'} 语言={item.get('language') or '-'} "
+                f"分成={rate:g}% 分数={score:.1f}"
+            )
+            try:
+                self._pull_one(tid, False, theater=theater)
+                self._register_local_episode(tid)
+            except Exception as exc:
+                msg = str(exc)
+                state["attempted"][tid] = time.time()
+                _save_auto_select_state(state)
+                self.log(f"[自动选剧] #{tid} 拉取失败：{msg}")
+                if "登录" in msg or "401" in msg:
+                    self.log("[自动选剧] 上游登录态失效，已停止本轮；请点【登录王牌智媒】重新登录")
+                    break
+                continue
+            if tid not in state["daily_ids"]:
+                state["daily_ids"].append(tid)
+            _save_auto_select_state(state)
+            self.ui(self._refresh_auto_select_label)
+            self.set_status(f"自动上传 {tid}")
+            try:
+                uploaded = self._upload_one_episode(tid)
+                if not uploaded:
+                    self.log(f"[自动选剧] #{tid} 已拉取，但上传未全部成功，请到「上传状态」查看")
+            except Exception as exc:
+                self.log(f"[自动选剧] #{tid} 上传异常：{exc}")
+        self.log(f"[自动选剧] 本轮结束：今日已自动选 {len(state['daily_ids'])}/{quota} 部")
+        self.ui(self.refresh_all)
+        self.ui(self._refresh_auto_select_label)
+
     # ---------- 拉取
     def start_pull(self) -> None:
         ids = self.drama_ids()
@@ -6172,7 +6496,7 @@ class App:
                     pass
         return ""
 
-    def _pull_one(self, drama: str, headed: bool) -> None:
+    def _pull_one(self, drama: str, headed: bool, theater: str = "") -> None:
         from playwright.sync_api import sync_playwright
 
         folder = DOWNLOAD_DIR / drama
@@ -6347,7 +6671,8 @@ class App:
             "drama_id": drama,
             "page_url": url,
             "title": title,
-            "upstream": info.get("thread") or "",
+            "upstream": info.get("thread") or theater or "",
+            "theater": info.get("thread") or theater or "",
             "language": info.get("language") or "",
             "rate": info.get("rate"),
             "promo_links": promos,
