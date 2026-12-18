@@ -356,6 +356,28 @@ function normalizeProfileUrl(raw: string): string {
   }
 }
 
+const FB_BOGUS_NAMES = new Set([
+  "管理專頁", "管理主页", "管理粉絲專頁", "管理粉丝专页",
+  "manage pages", "manage page", "pages", "facebook", "home",
+  "首頁", "首页", "通知", "notifications", "messenger", "log in", "login",
+]);
+const FB_AVATAR_SUFFIX = /\s*(?:的)?(?:大頭貼照|大頭貼|頭像|头像|相片|個人大頭貼|profile picture)\s*$/i;
+
+/** 清理 FB 名称：去掉头像链接后缀；界面文案（如「管理專頁」）返回空，避免覆盖正确名称。 */
+function cleanFbAccountName(raw: string): string {
+  let text = (raw || "").trim();
+  for (let i = 0; i < 2; i++) {
+    const stripped = text.replace(FB_AVATAR_SUFFIX, "").trim();
+    if (stripped === text) break;
+    text = stripped;
+  }
+  const low = text.toLowerCase();
+  if (!text || FB_BOGUS_NAMES.has(low) || text.startsWith("管理") || text.endsWith("專頁")) {
+    return "";
+  }
+  return text;
+}
+
 app.get("/healthz", (c) => c.json({ ok: true }));
 
 interface EpisodeMetaInput {
@@ -679,6 +701,7 @@ app.post("/api/accounts/upsert", async (c) => {
     handle?: string;
     page_url?: string;
     external_id?: string;
+    source_account_url?: string;
   };
   // 服务端管理 Facebook 主页（Graph API）与个人主页（客户端浏览器发布）
   const rawPlatform = (body.platform ?? "").trim();
@@ -690,7 +713,7 @@ app.post("/api/accounts/upsert", async (c) => {
     return c.json({ ok: true, skipped: true, error: "只支持 Facebook 主页或个人主页" });
   }
   const platform = rawPlatform === "facebook_profile" ? "facebook_profile" : "facebook";
-  const name = (body.name ?? "").trim();
+  const name = cleanFbAccountName(body.name ?? "");
   const handle = (body.handle ?? "").trim();
   const externalId = (body.external_id ?? "").trim();
   const pageUrl = normalizeProfileUrl(body.page_url ?? "");
@@ -723,6 +746,10 @@ app.post("/api/accounts/upsert", async (c) => {
         existing.id,
       )
       .run();
+    account = await db
+      .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
+      .bind(user.id, existing.id)
+      .first<Account>();
   } else {
     const res = await db
       .prepare(
@@ -747,6 +774,26 @@ app.post("/api/accounts/upsert", async (c) => {
       .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
       .bind(user.id, Number(res.meta.last_row_id))
       .first<Account>();
+  }
+
+  // 公共主页关联到创建它的个人账号（同浏览器环境），避免个人号重复自动建页
+  if (account && platform === "facebook") {
+    const sourceUrl = normalizeProfileUrl(body.source_account_url ?? "");
+    if (sourceUrl) {
+      const owner = await db
+        .prepare(
+          "SELECT id FROM accounts WHERE user_id=? AND platform='facebook_profile' AND lower(page_url)=lower(?) LIMIT 1",
+        )
+        .bind(user.id, sourceUrl)
+        .first<{ id: number }>();
+      if (owner?.id) {
+        await db
+          .prepare("UPDATE accounts SET source_account_id=? WHERE user_id=? AND id=?")
+          .bind(owner.id, user.id, account.id)
+          .run();
+        account.source_account_id = owner.id;
+      }
+    }
   }
 
   // 补齐该主页在各剧上的短链
@@ -843,7 +890,7 @@ app.get("/api/agent/jobs", async (c) => {
         " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
         " WHERE p.user_id=? AND a.machine=? AND a.status='active'" +
         " AND e.status='active'" +
-        " AND a.platform IN ('facebook','facebook_profile')" +
+        " AND a.platform='facebook'" +
         " AND (p.status='draft' OR (p.status IN ('failed','processing') AND datetime(p.lease_until)<datetime(?)))" +
         " AND datetime(pl.scheduled_at)<=datetime(?)" +
         " AND (a.paused_until='' OR datetime(a.paused_until)<=datetime(?))" +
@@ -1452,18 +1499,8 @@ app.get("/download/version.json", async (c) => {
   });
 });
 
-app.get("/download/wangpai_client.py", async (c) => {
-  const obj = await c.env.ASSETS.get("downloads/wangpai_client.py");
-  if (!obj) return c.text("客户端文件尚未上传", 404);
-  return new Response(obj.body, {
-    headers: {
-      "Content-Type": "text/plain; charset=utf-8",
-      "Cache-Control": "no-store",
-    },
-  });
-});
-
-// 运行环境一键安装脚本（Python + playwright + Chromium + 客户端源码）
+// 客户端只分发 exe，不再提供 py 源码下载
+// 客户端一键安装脚本：下载发布/选剧 exe 并创建桌面快捷方式
 app.get("/download/install_env.bat", async (c) => {
   const obj = await c.env.ASSETS.get("downloads/install_env.bat");
   if (!obj) return c.text("安装脚本尚未上传", 404);
@@ -2107,81 +2144,7 @@ app.post("/admin/users/:id/password", async (c) => {
 });
 
 // ---------------------------------------------------------------- 写操作
-app.post("/accounts/add", async (c) => {
-  const f = await formReader(c);
-  const db = c.env.DB;
-  const user = c.get("user");
-  const name = f("name").trim();
-  if (!name) return c.redirect("/accounts", 303);
-  // 服务端只管理可走 Graph API 的 Facebook 主页
-  const platform = "facebook";
-
-  const res = await db
-    .prepare(
-      "INSERT INTO accounts(user_id,platform,name,handle,page_url,external_id,access_token,status,note,created_at)" +
-        " VALUES(?,?,?,?,?,?,?,?,?,?)",
-    )
-    .bind(
-      user.id,
-      platform,
-      name,
-      f("handle").trim(),
-      f("page_url").trim(),
-      f("external_id").trim(),
-      f("access_token").trim(),
-      "active",
-      "",
-      nowTs(),
-    )
-    .run();
-  const aid = Number(res.meta.last_row_id);
-  const account = await db
-    .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
-    .bind(user.id, aid)
-    .first<Account>();
-  const episodes = await db
-    .prepare("SELECT * FROM episodes WHERE user_id=? ORDER BY id")
-    .bind(user.id)
-    .all<Episode>();
-  if (account) {
-    for (const ep of episodes.results) {
-      await ensureLink(db, account, ep, "episode", originOf(c));
-      await ensureLink(db, account, ep, "app", originOf(c));
-    }
-    await ensureAccountPlans(db, user.id);
-  }
-  return c.redirect("/accounts", 303);
-});
-
-app.post("/accounts/:id/update", async (c) => {
-  const f = await formReader(c);
-  const db = c.env.DB;
-  const user = c.get("user");
-  const id = Number(c.req.param("id"));
-  const current = await db
-    .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
-    .bind(user.id, id)
-    .first<Account>();
-  if (!current) return c.redirect("/accounts", 303);
-  const token = f("access_token").trim();
-  // 表单留空的字段保留原值，避免改名时把 handle / page_url / 授权信息清空
-  await db
-    .prepare(
-      "UPDATE accounts SET name=?, handle=?, page_url=?, external_id=?, access_token=? WHERE user_id=? AND id=?",
-    )
-    .bind(
-      f("name").trim() || current.name,
-      f("handle").trim() || current.handle || "",
-      f("page_url").trim() || current.page_url || "",
-      f("external_id").trim() || current.external_id || "",
-      token || current.access_token || "",
-      user.id,
-      id,
-    )
-    .run();
-  return c.redirect("/accounts", 303);
-});
-
+// 主页账号全部由客户端 /api/accounts/upsert 上报，服务端不提供新增/编辑入口
 app.post("/accounts/:id/toggle", async (c) => {
   const id = Number(c.req.param("id"));
   const user = c.get("user");
@@ -2425,7 +2388,7 @@ app.post("/plans/add", async (c) => {
     .prepare("SELECT id FROM episodes WHERE user_id=? AND id=? AND status='active'")
     .bind(user.id, eid)
     .first<{ id: number }>();
-  const publishable = new Set(["facebook", "facebook_profile"]);
+  const publishable = new Set(["facebook"]);
   if (!account || !episode || !publishable.has(account.platform)) return c.redirect("/queue", 303);
 
   const date = f("date").trim() || todayStr();

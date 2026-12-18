@@ -316,8 +316,8 @@ export function e(value: unknown): string {
 
 export function platformBadge(platform: string): string {
   const labels: Record<string, string> = {
-    facebook: "Facebook",
-    facebook_profile: "Facebook 个人",
+    facebook: "FB 公共主页",
+    facebook_profile: "FB 个人（仅建页）",
     facebook_page: "FB 主页（已建）",
     instagram: "Instagram",
   };
@@ -330,6 +330,7 @@ export function statusBadge(status: string): string {
     generated: "已生成",
     draft: "待发布",
     published: "已发布",
+    duplicate: "重复视频（待删除）",
     failed: "发布失败",
   };
   return `<span class="badge ${e(status)}">${e(labels[status] ?? status)}</span>`;
@@ -380,7 +381,7 @@ ${body}
 function banner(): string {
   return (
     '<div class="banner">' +
-    '<div><strong>发布通道</strong> <span class="muted">AI 规划 → 客户端领取任务 → 自动发布；Facebook 主页也可走 Graph API。</span></div>' +
+    '<div><strong>发布通道</strong> <span class="muted">AI 规划 → 客户端领取任务 → 浏览器自动发布；公共主页全部由客户端发布，个人账号只负责建页。</span></div>' +
     '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
     '<form method="post" action="/plans/ai-generate">' +
     `<input type="hidden" name="date" value="${todayStr()}">` +
@@ -914,13 +915,13 @@ export async function viewAccounts(env: Env, user: User): Promise<string> {
 
   const trs = rows.results
     .map((r) => {
-      const authorized = Boolean(r.external_id && r.access_token);
-      const tokenHint = r.access_token ? `••••${e(r.access_token.slice(-4))}` : "未保存";
       const authCell =
         r.platform === "facebook_profile"
-          ? '<span class="badge">浏览器发布</span><div class="mono muted">客户端自动登录发布</div>'
-          : (authorized ? '<span class="badge published">已授权</span>' : '<span class="badge draft">未配置</span>') +
-            `<div class="mono muted">ID ${e(r.external_id || "-")} · Token ${tokenHint}</div>`;
+          ? '<span class="badge">仅建页</span><div class="mono muted">个人账号只用于创建公共主页，不参与发布</div>'
+          : (r.machine
+              ? '<span class="badge published">客户端发布</span>'
+              : '<span class="badge draft">客户端发布 · 未绑定机器</span>') +
+            `<div class="mono muted">浏览器自动发布 · ${e(r.machine || "待绑定")}</div>`;
       return (
         `<tr><td>${platformBadge(r.platform)}</td><td><strong>${e(r.name)}</strong>` +
         `<div class="muted mono">${e(r.handle ?? "")}</div></td>` +
@@ -940,58 +941,13 @@ export async function viewAccounts(env: Env, user: User): Promise<string> {
     })
     .join("");
 
-  const authForms = rows.results
-    .map(
-      (r) =>
-        `<form method="post" action="/accounts/${r.id}/update"` +
-        ` style="border-top:1px solid var(--line);padding-top:12px;margin-top:12px">` +
-        `<div class="formrow">` +
-        `<div><label>主页名称</label><input name="name" value="${e(r.name)}"></div>` +
-        `<div><label>主页 ID（Page ID）</label><input name="external_id" value="${e(r.external_id ?? "")}" placeholder="1234567890"></div>` +
-        `<div><label>Page Access Token</label><input name="access_token" type="password"` +
-        ` placeholder="${r.access_token ? `已保存 ••••${e(r.access_token.slice(-4))}，留空不改` : "粘贴长期令牌"}"></div>` +
-        `<div><label>主页 URL</label><input name="page_url" value="${e(r.page_url ?? "")}" placeholder="https://facebook.com/..."></div>` +
-        `</div><div class="actions"><button class="btn sm primary" type="submit">保存授权</button>` +
-        `${platformBadge(r.platform)}<span class="tag">${e(r.name)}</span></div></form>`,
-    )
-    .join("");
-
   const body = `
 ${banner()}
 <h1>主页账号</h1>
-<div class="sub">服务端管理 Facebook 主页与个人主页：主页可走 Graph API，个人主页由客户端浏览器自动发布；每个账号 1 条独立短链，点击自动归因。</div>
+<div class="sub">主页账号全部由客户端登录、同步后自动上报，服务端不需要手动新增或编辑。公共主页由绑定机器的客户端浏览器自动发布；个人账号只用于创建公共主页，不参与发布。每个账号 1 条独立短链，点击自动归因。</div>
 <div class="card nopad">
-<table><thead><tr><th>平台</th><th>主页</th><th>机器</th><th>发布授权</th><th>链接</th><th>已发布</th><th>点击</th><th>状态</th><th></th></tr></thead>
-<tbody>${trs}</tbody></table>
-</div>
-<div class="card">
-  <h2>新增主页</h2>
-  <form method="post" action="/accounts/add">
-    <input type="hidden" name="platform" value="facebook">
-    <div class="formrow">
-      <div><label>平台</label><input value="Facebook 主页（Graph API）" disabled></div>
-      <div><label>主页名称</label><input name="name" required placeholder="Alpha King Official"></div>
-      <div><label>Handle</label><input name="handle" placeholder="@alphaking.official"></div>
-      <div><label>主页 URL</label><input name="page_url" placeholder="https://facebook.com/..."></div>
-    </div>
-    <div class="formrow">
-      <div><label>主页 ID（Page ID）</label><input name="external_id" placeholder="可稍后填写"></div>
-      <div><label>Page Access Token</label><input name="access_token" type="password" placeholder="可稍后填写"></div>
-      <div></div><div></div>
-    </div>
-    <div class="actions"><button class="btn primary" type="submit">添加主页并生成短链</button></div>
-  </form>
-</div>
-<div class="card">
-  <h2>Facebook 发布授权</h2>
-  <div class="sub" style="margin-bottom:4px">
-    服务端只管理 <strong>Facebook 主页</strong> 的 API 发布。个人主页没有发帖 API，不在服务端管理，
-    请在桌面客户端本地使用浏览器自动化。<br>
-    在 Meta 开发者后台创建应用并获取<strong>主页 ID</strong>和长期 <strong>Page Access Token</strong>（需要
-    <span class="mono">pages_manage_posts</span>、<span class="mono">pages_read_engagement</span>、<span class="mono">pages_show_list</span> 权限）。
-    令牌只保存在 D1，页面仅显示后 4 位；留空表示不修改。
-  </div>
-  ${authForms || '<div class="muted" style="font-size:12px">还没有主页，请先新增。</div>'}
+<table><thead><tr><th>平台</th><th>主页</th><th>机器</th><th>发布方式</th><th>链接</th><th>已发布</th><th>点击</th><th>状态</th><th></th></tr></thead>
+<tbody>${trs || '<tr><td colspan="9" class="muted">还没有客户端上报的主页。请在发布程序里登录 FB 账号或公共主页，并点「同步账号并绑定本机」。</td></tr>'}</tbody></table>
 </div>
 `;
   return page("主页账号", "/accounts", body, user);
@@ -1376,12 +1332,6 @@ export async function viewQueue(env: Env, user: User, note = ""): Promise<string
     const del = `<form method="post" action="/plans/${p.id}/delete" style="display:inline"` +
       ` onsubmit="return confirm('删除该发布计划及其文案？')">` +
       `<button class="btn sm danger" type="submit">删除</button></form>`;
-    const fb = p.platform === "facebook";
-    const profile = p.platform === "facebook_profile";
-    const publishAll = `<form method="post" action="/plans/${p.id}/publish" style="display:inline">` +
-      `<button class="btn sm primary" type="submit">发布全部 ${p.post_parts} 集${fb ? "到 Facebook" : ""}</button></form>`;
-    const publishOne = `<form method="post" action="/posts/${p.post_id}/publish" style="display:inline">` +
-      `<button class="btn sm primary" type="submit">${fb ? "发布到 Facebook" : "模拟发布"}</button></form>`;
     const markAll = `<form method="post" action="/plans/${p.id}/mark-published" style="display:inline">` +
       `<button class="btn sm primary" type="submit">标记全部 ${p.post_parts} 集已发布</button></form>`;
     const markOne = `<form method="post" action="/posts/${p.post_id}/mark-published" style="display:inline">` +
@@ -1390,7 +1340,7 @@ export async function viewQueue(env: Env, user: User, note = ""): Promise<string
       ? `<a class="btn sm" href="/package">查看文案</a> ` +
         `<form method="post" action="/plans/${p.id}/regenerate" style="display:inline">` +
         `<button class="btn sm" type="submit">重新生成</button></form> ` +
-        (profile ? (p.post_parts > 1 ? markAll : markOne) : p.post_parts > 1 ? publishAll : publishOne)
+        (p.post_parts > 1 ? markAll : markOne)
       : `<form method="post" action="/plans/${p.id}/generate" style="display:inline">` +
         `<button class="btn sm" type="submit">生成文案</button></form>`) + " " + del;
     const epNumbers = [
@@ -1419,7 +1369,7 @@ export async function viewQueue(env: Env, user: User, note = ""): Promise<string
 
   const accounts = await env.DB.prepare(
     "SELECT id, platform, name FROM accounts WHERE user_id=? AND status='active'" +
-      " AND platform IN ('facebook','facebook_profile') ORDER BY id",
+      " AND platform='facebook' ORDER BY id",
   )
     .bind(user.id)
     .all<{ id: number; platform: string; name: string }>();
@@ -1430,9 +1380,7 @@ export async function viewQueue(env: Env, user: User, note = ""): Promise<string
     title: string;
   }>();
   const accOpts = accounts.results
-    .map((a) => `<option value="${a.id}">${e(a.name)} · ${
-      a.platform === "facebook_profile" ? "个人主页（浏览器发布）" : "主页 API"
-    }</option>`)
+    .map((a) => `<option value="${a.id}">${e(a.name)} · 公共主页</option>`)
     .join("");
   const epOpts = episodes.results.map((ep) => `<option value="${ep.id}">${e(ep.title)}</option>`).join("");
 
@@ -1442,7 +1390,7 @@ export async function viewQueue(env: Env, user: User, note = ""): Promise<string
   const body = `
 ${banner()}
 <h1>发布队列</h1>
-<div class="sub">生成文案 → 检查链接 → 有授权走 API 发布，未授权由客户端自动发布。</div>
+<div class="sub">生成文案 → 检查链接 → 由绑定机器的客户端浏览器自动发布。</div>
 ${aiNote}
 <div class="card">
   <h2>AI 智能规划</h2>
@@ -1520,26 +1468,14 @@ export async function viewPackage(env: Env, user: User): Promise<string> {
     const epLabel = `EP${String(p.part).padStart(2, "0")}`;
     const fbPage = p.platform === "facebook";
     const fbProfile = p.platform === "facebook_profile";
-    const publishLabel =
-      p.parts > 1
-        ? `发布全部 ${p.parts} 集${fbPage ? "到 Facebook" : ""}`
-        : fbPage
-          ? "发布到 Facebook"
-          : "模拟发布";
     const pub =
       p.status === "published"
         ? '<span class="badge published">已发布</span>'
-        : fbProfile
-          ? p.parts > 1
-            ? `<form method="post" action="/plans/${p.plan_id}/mark-published">` +
-              `<button class="btn sm primary" type="submit">标记全部 ${p.parts} 集已发布</button></form>`
-            : `<form method="post" action="/posts/${p.id}/mark-published">` +
-              '<button class="btn sm primary" type="submit">标记已发布</button></form>'
-          : p.parts > 1
-            ? `<form method="post" action="/plans/${p.plan_id}/publish">` +
-              `<button class="btn sm primary" type="submit">${publishLabel}</button></form>`
-            : `<form method="post" action="/posts/${p.id}/publish">` +
-              `<button class="btn sm primary" type="submit">${publishLabel}</button></form>`;
+        : p.parts > 1
+          ? `<form method="post" action="/plans/${p.plan_id}/mark-published">` +
+            `<button class="btn sm primary" type="submit">标记全部 ${p.parts} 集已发布</button></form>`
+          : `<form method="post" action="/posts/${p.id}/mark-published">` +
+            '<button class="btn sm primary" type="submit">标记已发布</button></form>';
     const videoUrl =
       p.video_file && p.ep_external_id
         ? `/assets/u${p.user_id}/${encodeURIComponent(p.ep_external_id)}/${encodeURIComponent(p.video_file)}`
@@ -1675,15 +1611,15 @@ export function viewDownload(): string {
   </div>
 </div>
 <div class="card" style="border-color:var(--gold)">
-  <div class="eyebrow" style="color:var(--gold)">推荐 · 一次安装环境，以后只升级小文件</div>
-  <h2>一键安装运行环境</h2>
-  <p class="muted">下载 <span class="mono">install_env.bat</span> 后双击运行：自动检测并安装 Python 3.12、创建独立虚拟环境、安装 playwright 与 Chromium 浏览器、下载最新客户端程序，并生成启动脚本和桌面快捷方式。</p>
+  <div class="eyebrow" style="color:var(--gold)">推荐 · 只下载 exe，不需要安装 Python</div>
+  <h2>一键下载客户端</h2>
+  <p class="muted">下载 <span class="mono">install_env.bat</span> 后双击运行：自动下载最新的发布程序与选剧程序 exe（不下载任何源码），并生成桌面快捷方式。</p>
   <ul class="bullets">
-    <li>以后升级只需在客户端点「检查更新」，自动替换约 250KB 的 wangpai_client.py，不再下载替换 56MB 的 exe，也不会出现升级后 DLL 加载报错。</li>
+    <li>客户端只分发 exe，不再提供 py 源码；首次启动会自动准备 Playwright 浏览器。</li>
     <li>安装完成后桌面会出现「王牌发布程序」「王牌选剧程序」两个快捷方式，双击即可启动。</li>
     <li>默认安装到 <span class="mono">%LOCALAPPDATA%\\WangpaiClient</span>；想换目录可以在命令行执行 <span class="mono">install_env.bat "D:\\wangpai"</span>。</li>
-    <li>要从旧 exe 版本迁移：把旧 exe 目录里的 <span class="mono">.state</span> 文件夹和 <span class="mono">config.json</span> 复制到安装目录后再启动，即可沿用 FB 登录态与机器配置。</li>
-    <li>需要 64 位 Windows 10/11，首次安装约 5-10 分钟（主要是 Python 与 Chromium 下载）。</li>
+    <li>要从旧版本迁移：把旧 exe 目录里的 <span class="mono">.state</span> 文件夹和 <span class="mono">config.json</span> 复制到安装目录后再启动，即可沿用 FB 登录态与机器配置。</li>
+    <li>客户端内点「检查更新」会下载新版 exe 并由新版程序自动替换重启，不再弹出 cmd 窗口。</li>
   </ul>
   <div class="actions"><a class="btn primary" href="/download/install_env.bat">下载 install_env.bat</a></div>
 </div>
@@ -2035,7 +1971,7 @@ export function viewManual(user: User): string {
       <ol>
         <li>选剧程序（1 台中心机器）登录王牌智媒，拉取每部剧第 1–3 集与封面，自动上传服务端并登记剧集。</li>
         <li>系统为「账号 × 剧集」生成推广短链与文案，短链格式为 /l/&lt;code&gt;。</li>
-        <li>发布程序（多台云电脑）用同一账号的不同机器凭证领取任务：主页有 API 授权可走 Graph API，个人主页由浏览器自动化发布。</li>
+        <li>发布程序（多台云电脑）用同一账号的不同机器凭证领取任务，所有公共主页均由客户端浏览器自动发布；个人账号只用于创建公共主页，不参与发布。</li>
         <li>发布时段、每日上限、发布间隔、新号限额与失败暂停全部由服务端策略下发，客户端不可本地修改。</li>
         <li>用户点击短链后 302 跳转并入库，记录地区、User-Agent 与来源，点击按账号与剧集归因。</li>
         <li>看板按账号与剧集展示发布量和点击，用于判断素材与账号效率；不做收入估算。</li>
@@ -2044,8 +1980,8 @@ export function viewManual(user: User): string {
       <table>
         <thead><tr><th>类型</th><th>发布方式</th><th>说明</th></tr></thead>
         <tbody>
-          <tr><td>Facebook 主页</td><td>API 或浏览器</td><td>填写 Page ID + Page Access Token 后由服务端直接发布；未授权时由客户端浏览器发布；令牌仅显示后 4 位</td></tr>
-          <tr><td>Facebook 个人主页</td><td>客户端浏览器</td><td>FB 未开放个人主页发帖 API；可参与服务端计划与 AI 规划，由客户端浏览器自动化发布，页面标注「浏览器发布」</td></tr>
+          <tr><td>Facebook 公共主页</td><td>客户端浏览器</td><td>填写名称与主页 URL 后由绑定机器的客户端浏览器自动发布；当前没有走 API 发布的公共主页</td></tr>
+          <tr><td>Facebook 个人账号</td><td>仅建页</td><td>不参与发布，只用于自动创建公共主页；创建出的公共主页进入发布计划</td></tr>
         </tbody>
       </table>
       <div class="docnote">Facebook 主页与个人主页都会进入服务端账号列表、AI 规划与发布队列；Instagram 不进入。</div>
@@ -2056,7 +1992,7 @@ export function viewManual(user: User): string {
       <p class="lead">从零到发出第一条内容的完整流程。</p>
       <ol class="steps">
         <li>打开 <span class="mono">https://wp.1024byte.net/login</span> 登录。管理员账号为 <span class="mono">admin@wp.local</span>，初始密码由交付方提供，首次登录后请在设置页修改。</li>
-        <li>进入「主页账号」新增账号：填写名称与 URL；需要系统直接发布的 Facebook 主页再补 Page ID 与 Page Access Token；个人主页只填 URL，由发布程序浏览器发布。</li>
+        <li>主页账号不需要在服务端添加或编辑：在发布程序的「FB 主页」用浏览器登录，或点「同步账号并绑定本机」，客户端会自动把个人账号与公共主页上报到服务端。公共主页由客户端浏览器自动发布；个人账号只用于创建公共主页，不参与发布。</li>
         <li>在「设置 → 发布策略」确认发布时段、每日上限、发布间隔与新号限额；默认策略可直接使用，后续按风险调整。</li>
         <li>在「运营计划」页按需创建计划模板（可限定全部或指定剧集），为每个账号选择模板并设置开始日期；不需要自动排期的账号可暂停。</li>
         <li>在中心机器运行选剧程序：填服务器地址与 API Token，登录王牌智媒后拉取剧集、封面与前 3 集，自动上传服务端并登记剧集。</li>
@@ -2071,11 +2007,11 @@ export function viewManual(user: User): string {
 
       <h3 id="m-account">3.1 主页账号</h3>
       <ul>
-        <li>新增账号可选 Facebook 主页或个人主页；客户端同步时按真实类型登记（检测到主页则为「主页」），系统为每个账号生成独立短链。</li>
+        <li>账号类型由客户端同步时按真实情况登记：个人账号为「FB 个人（仅建页）」，公共主页为「FB 公共主页」，系统为每个账号生成独立短链。</li>
         <li>Facebook 主页发布授权需要 <span class="mono">pages_manage_posts</span>、<span class="mono">pages_read_engagement</span>、<span class="mono">pages_show_list</span> 权限；令牌只保存在数据库，页面仅展示后 4 位，留空表示不修改。</li>
         <li>停用账号后该账号不再出现在可选计划中；删除账号会连带删除它的短链、点击记录、计划与文案，操作前请确认。</li>
         <li>客户端同步的账号会自动记录所属机器；同一账号也可由人工在页面补建，重复 URL 会幂等复用。</li>
-        <li>个人主页没有 Page ID / Token，发布列显示「浏览器发布」，只能由绑定机器的客户领取并在浏览器中完成。</li>
+        <li>公共主页全部由绑定机器的客户端领取任务并在浏览器中完成发布；个人账号只用于创建公共主页，不生成发布任务。</li>
       </ul>
 
       <h3 id="m-episode">3.2 剧集素材</h3>
@@ -2093,7 +2029,7 @@ export function viewManual(user: User): string {
       <ul>
         <li>新增计划：选择主页、剧集、日期与时间；多集的剧会为每集生成独立帖子。</li>
         <li>生成文案后可单条或整套重新生成；确认短链、语言与标签无误后再发布。</li>
-        <li>Facebook 主页账号可使用「发布到 Facebook」直接 API 发布；主页未填令牌或个人主页，交给客户端领取任务用浏览器发布并回传结果。</li>
+        <li>公共主页统一由客户端领取任务用浏览器发布并回传结果；个人账号只用于创建公共主页，不参与发布。</li>
         <li>计划到点后是否下发由服务端策略决定：需在发布时段内、到达计划时间、账号未达当日上限、未被暂停。</li>
         <li>计划状态依次为：待生成 → 待发布 → 已发布。发布失败会保留记录，请人工核对主页后再标记。</li>
       </ul>
@@ -2628,7 +2564,7 @@ export async function viewAccountPlans(env: Env, user: User, note = ""): Promise
         "   AND pl.note LIKE '自动计划%' AND datetime(pl.scheduled_at)>datetime(?)) AS next_auto_at" +
         " FROM accounts a LEFT JOIN account_plans ap ON ap.account_id=a.id AND ap.user_id=a.user_id" +
         " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
-        " WHERE a.user_id=? AND a.status='active' AND a.platform IN ('facebook','facebook_profile')" +
+        " WHERE a.user_id=? AND a.status='active' AND a.platform='facebook'" +
         " ORDER BY a.id",
     )
     .bind(nowTs(), user.id)
@@ -2700,7 +2636,7 @@ export async function viewAccountPlans(env: Env, user: User, note = ""): Promise
         );
       })
       .join("") ||
-    '<tr><td colspan="6" class="muted">还没有 Facebook 账号，先在「主页账号」新增或由客户端同步。</td></tr>';
+    '<tr><td colspan="6" class="muted">还没有客户端上报的公共主页，请在发布程序登录 FB 并点「同步账号并绑定本机」。</td></tr>';
 
   const body = `
 <h1>账号运营计划</h1>

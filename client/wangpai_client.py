@@ -11,6 +11,7 @@
 运行：
   python wangpai_client.py
 """
+import hashlib
 import json
 import os
 import queue
@@ -45,7 +46,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-18.2"
+CLIENT_VERSION = "2026-12-18.9"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -77,7 +78,6 @@ POST_STATUS_LABELS = {
 
 DEFAULT_BASE = "https://wp.1024byte.net"
 UPDATE_URL = f"{DEFAULT_BASE}/download/version.json"
-UPDATE_PY_URL = f"{DEFAULT_BASE}/download/wangpai_client.py"
 
 
 def update_exe_url(role: str | None = None) -> str:
@@ -796,6 +796,162 @@ CREATE INDEX IF NOT EXISTS idx_posts_status ON posts(status);
 """
 
 
+# ---------------------------------------------------------------- 浏览器指纹隔离
+# 每个账号（个人号 / 公共主页）使用独立且稳定的浏览器指纹：
+# 同一台机器上的多个账号即使共用登录目录，UA、屏幕分辨率、时区、语言、
+# CPU 核数、内存、WebGL 渲染器与 Canvas 噪声也互不相同。
+_FP_UAS = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+)
+_FP_SCREENS = (
+    (1920, 1080, 1920, 950),
+    (1600, 900, 1600, 800),
+    (1536, 864, 1536, 760),
+    (1440, 900, 1440, 800),
+    (1366, 768, 1366, 680),
+    (1280, 800, 1280, 700),
+)
+_FP_TIMEZONES = (
+    "America/New_York",
+    "America/Chicago",
+    "America/Los_Angeles",
+    "America/Toronto",
+    "America/Denver",
+)
+_FP_WEBGL = (
+    ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 SUPER Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+    ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+    ("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) UHD Graphics 630 Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+    ("Google Inc. (Intel)", "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+    ("Google Inc. (AMD)", "ANGLE (AMD, AMD Radeon RX 580 Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+)
+_FP_JS_TEMPLATE = r"""(function(){
+  const FP = __FP__;
+  const def = (obj, prop, val) => {
+    try { Object.defineProperty(obj, prop, { get: () => val, configurable: true }); } catch (e) {}
+  };
+  def(navigator, 'webdriver', false);
+  def(navigator, 'platform', 'Win32');
+  def(navigator, 'hardwareConcurrency', FP.cores);
+  def(navigator, 'deviceMemory', FP.memory);
+  def(navigator, 'languages', FP.languages);
+  def(navigator, 'language', FP.locale);
+  if (!window.chrome) { window.chrome = { runtime: {} }; }
+  let calls = 0;
+  const bump = (data, s) => {
+    calls++;
+    if (!data || data.length < 8) return;
+    data[0] = (data[0] + ((s + calls) % 3) - 1 + 256) % 256;
+    data[1] = (data[1] + ((s * 3 + calls) % 3) - 1 + 256) % 256;
+    data[2] = (data[2] + ((s * 5 + calls) % 3) - 1 + 256) % 256;
+  };
+  try {
+    const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
+    HTMLCanvasElement.prototype.toDataURL = function () {
+      try {
+        const c = this;
+        if (c.width > 0 && c.height > 0 && c.width * c.height <= 4000000) {
+          const copy = document.createElement('canvas');
+          copy.width = c.width; copy.height = c.height;
+          const cx = copy.getContext('2d');
+          cx.drawImage(c, 0, 0);
+          const img = cx.getImageData(0, 0, 1, 1);
+          bump(img.data, FP.canvas);
+          cx.putImageData(img, 0, 0);
+          return origToDataURL.apply(copy, arguments);
+        }
+      } catch (e) {}
+      return origToDataURL.apply(this, arguments);
+    };
+  } catch (e) {}
+  try {
+    const origGet = CanvasRenderingContext2D.prototype.getImageData;
+    CanvasRenderingContext2D.prototype.getImageData = function () {
+      const res = origGet.apply(this, arguments);
+      try { if (res && res.data) bump(res.data, FP.canvas); } catch (e) {}
+      return res;
+    };
+  } catch (e) {}
+  const patchGL = (proto) => {
+    if (!proto || !proto.getParameter) return;
+    const orig = proto.getParameter;
+    proto.getParameter = function (p) {
+      try {
+        if (p === 0x1F00 || p === 0x9245) return FP.glVendor;
+        if (p === 0x1F01 || p === 0x9246) return FP.glRenderer;
+      } catch (e) {}
+      return orig.apply(this, [p]);
+    };
+  };
+  patchGL(window.WebGLRenderingContext && WebGLRenderingContext.prototype);
+  patchGL(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype);
+})();"""
+
+
+def fb_fingerprint(key) -> dict:
+    """根据账号 key（优先主页 URL / 账号 ID）生成稳定的独立指纹。"""
+    if isinstance(key, dict):
+        raw = str(key.get("page_url") or "").strip().lower()
+        if not raw:
+            raw = f"id:{key.get('id') or key.get('name') or ''}"
+    else:
+        raw = str(key or "").strip().lower()
+    seed = int(hashlib.sha256(("wangpai-fp-v1:" + raw).encode("utf-8")).hexdigest()[:12], 16)
+    rng = random.Random(seed)
+    sw, sh, vw, vh = rng.choice(_FP_SCREENS)
+    vendor, renderer = rng.choice(_FP_WEBGL)
+    tz = rng.choice(_FP_TIMEZONES)
+    locale = "en-US"
+    return {
+        "ua": rng.choice(_FP_UAS),
+        "sw": sw, "sh": sh, "vw": vw, "vh": vh,
+        "tz": tz,
+        "locale": locale,
+        "languages": [locale, "en"],
+        "cores": rng.choice((4, 8, 8, 12, 16)),
+        "memory": rng.choice((8, 8, 16)),
+        "glVendor": vendor,
+        "glRenderer": renderer,
+        "canvas": seed % 100000,
+        "color_scheme": rng.choice(("light", "light", "dark")),
+    }
+
+
+def fb_launch_options(key, headless: bool = False) -> tuple:
+    """返回 Playwright launch_persistent_context 的指纹参数和 init script。"""
+    fp = fb_fingerprint(key)
+    opts = {
+        "headless": headless,
+        "user_agent": fp["ua"],
+        "viewport": {"width": fp["vw"], "height": fp["vh"]},
+        "screen": {"width": fp["sw"], "height": fp["sh"]},
+        "locale": fp["locale"],
+        "timezone_id": fp["tz"],
+        "device_scale_factor": 1,
+        "color_scheme": fp["color_scheme"],
+        "extra_http_headers": {"Accept-Language": "en-US,en;q=0.9"},
+        "args": ["--disable-blink-features=AutomationControlled"],
+    }
+    script = _FP_JS_TEMPLATE.replace("__FP__", json.dumps(fp, ensure_ascii=False))
+    return opts, script
+
+
+def launch_fb_context(p, env_dir, key, headless: bool = False):
+    """以账号专属指纹启动 FB 持久化浏览器环境（同一环境内不同账号也相互隔离）。"""
+    opts, script = fb_launch_options(key, headless=headless)
+    ctx = p.chromium.launch_persistent_context(str(env_dir), **opts)
+    try:
+        ctx.add_init_script(script)
+    except Exception:
+        pass
+    return ctx
+
+
 def local_db() -> sqlite3.Connection:
     conn = sqlite3.connect(LOCAL_DB)
     conn.row_factory = sqlite3.Row
@@ -872,6 +1028,19 @@ def update_account_login(account_id: int, name: str, page_url: str, handle: str)
             " last_checked=?, check_note='' WHERE id=?",
             (name, handle, page_url, now_text(), account_id),
         )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def update_account_name_local(account_id: int, name: str) -> None:
+    """同步服务端返回的正确名称到本地账号（如客户端误记成「管理專頁」时自动修正）。"""
+    name = (name or "").strip()
+    if not account_id or not name:
+        return
+    conn = local_db()
+    try:
+        conn.execute("UPDATE accounts SET name=? WHERE id=?", (name, account_id))
         conn.commit()
     finally:
         conn.close()
@@ -1314,16 +1483,32 @@ def _click_visible_text(page, label: str, limit: int = 8) -> bool:
     return False
 
 
-def _detect_managed_pages(page) -> dict:
-    """检测账号名下的主页列表；失败（如无主页被重定向）不影响登录登记。"""
+_FB_AVATAR_SUFFIX_RE = re.compile(
+    r"\s*(?:的)?(?:大頭貼照|大頭貼|頭像|头像|相片|個人大頭貼|profile picture)\s*$", re.I
+)
+
+
+def _clean_fb_name(name: str) -> str:
+    """去掉头像链接误带的后缀：如「Hunt Kristina · Short Drama的大頭貼照」。"""
+    text = (name or "").strip()
+    for _ in range(2):
+        stripped = _FB_AVATAR_SUFFIX_RE.sub("", text).strip()
+        if stripped == text:
+            break
+        text = stripped
+    return text
+
+
+def _detect_managed_pages(page, personal_url: str = "") -> dict:
+    """检测账号名下的公共主页列表；个人号自身的入口会被过滤，不当作公共主页。"""
     try:
-        return _detect_managed_pages_inner(page)
+        return _detect_managed_pages_inner(page, personal_url)
     except Exception as exc:
         return {"pages": [], "has_pages": False, "no_pages": None, "error": str(exc)[:120]}
 
 
-def _detect_managed_pages_inner(page) -> dict:
-    """在当前 FB 登录态下检测账号名下的主页列表。"""
+def _detect_managed_pages_inner(page, personal_url: str = "") -> dict:
+    """在当前 FB 登录态下检测账号名下的公共主页列表。"""
     page.goto(
         "https://www.facebook.com/pages/?category=your_pages",
         wait_until="domcontentloaded",
@@ -1343,23 +1528,46 @@ def _detect_managed_pages_inner(page) -> dict:
         """() => {
           const main = document.querySelector('[role="main"]') || document.body;
           const out = new Map();
+          // 头像链接的文字常常是「某某的头像 / 大頭貼照」，不是实体名称
+          const avatarText = /(?:的)?(?:大頭貼照|大頭貼|頭像|头像|相片|profile picture)$/i;
           for (const a of main.querySelectorAll('a[href]')) {
             let u;
             try { u = new URL(a.href); } catch (e) { continue; }
             if (u.hostname !== 'www.facebook.com' && u.hostname !== 'facebook.com') continue;
-            const text = (a.innerText || a.getAttribute('aria-label') || '')
-              .trim().replace(/\\s+/g, ' ');
-            if (!text || text.length < 2 || text.length > 80) continue;
             const path = u.pathname.replace(/\\/+$/, '');
             const single = /^\\/[^\\/]+$/.test(path);
             const isProfile = path.startsWith('/profile.php');
             if (!single && !isProfile) continue;
-            if (!isProfile && !a.querySelector('img')) continue;
-            out.set(text.toLowerCase(), { name: text, url: u.href });
+            const img = a.querySelector('img');
+            if (!isProfile && !img) continue;
+            let text = (a.innerText || a.getAttribute('aria-label') || '')
+              .trim().replace(/\\s+/g, ' ');
+            if (avatarText.test(text)) text = ((img && img.getAttribute('alt')) || '').trim();
+            if (!text || text.length < 2 || text.length > 80) continue;
+            if (avatarText.test(text)) continue;
+            // 同一个实体会有头像区与名称区两个入口，按 URL（主页 id / 路径）去重
+            const key = isProfile
+              ? 'profile:' + (u.searchParams.get('id') || '')
+              : path.toLowerCase();
+            if (!out.has(key)) out.set(key, { name: text, url: u.href });
           }
           return Array.from(out.values());
         }"""
     ) or []
+    # 过滤掉个人号自身（按 URL / 数字 id 与 /me 的最终地址比对）
+    personal_norm = normalize_fb_url(personal_url).lower()
+    personal_pid = _page_id_from_url(personal_url)
+    filtered = []
+    for row in pages:
+        url = normalize_fb_url(str(row.get("url") or ""))
+        if not url:
+            continue
+        if personal_norm and url.lower() == personal_norm:
+            continue
+        if personal_pid and _page_id_from_url(url) == personal_pid:
+            continue
+        entry_name = _clean_fb_name(str(row.get("name") or ""))
+        filtered.append({"name": entry_name, "url": url})
     empty_hints = (
         "you don't have any pages",
         "you don't have any pages yet",
@@ -1389,10 +1597,11 @@ def _detect_managed_pages_inner(page) -> dict:
     redirected_to_create = "/pages/creation" in page.url or "/pages/create" in page.url
     heading_only = len(main_text) <= 40 and any(h in lowered for h in headings)
     return {
-        "pages": pages,
-        "has_pages": len(pages) > 0,
-        "no_pages": len(pages) == 0
-        and (redirected_to_create or heading_only or any(h in lowered for h in empty_hints)),
+        "pages": filtered,
+        "has_pages": len(filtered) > 0,
+        "no_pages": len(filtered) == 0
+        and (redirected_to_create or heading_only or any(h in lowered for h in empty_hints)
+             or len(pages) > 0),
     }
 
 
@@ -1433,25 +1642,34 @@ def _managed_page_links(page) -> list:
         """() => {
           const main = document.querySelector('[role="main"]') || document.body;
           const out = new Map();
+          const avatarText = /(?:的)?(?:大頭貼照|大頭貼|頭像|头像|相片|profile picture)$/i;
           for (const a of main.querySelectorAll('a[href]')) {
             let u;
             try { u = new URL(a.href); } catch (e) { continue; }
             if (u.hostname !== 'www.facebook.com' && u.hostname !== 'facebook.com') continue;
-            const text = (a.innerText || a.getAttribute('aria-label') || '')
-              .trim().replace(/\\s+/g, ' ');
-            if (!text || text.length < 2 || text.length > 80) continue;
             const path = u.pathname.replace(/\\/+$/, '');
             const single = /^\\/[^\\/]+$/.test(path);
             const isProfile = path.startsWith('/profile.php');
             if (!single && !isProfile) continue;
             if (isProfile && !u.searchParams.get('id')) continue;
-            if (!isProfile && !a.querySelector('img')) continue;
-            out.set(text.toLowerCase(), { name: text, url: u.href });
+            const img = a.querySelector('img');
+            if (!isProfile && !img) continue;
+            let text = (a.innerText || a.getAttribute('aria-label') || '')
+              .trim().replace(/\\s+/g, ' ');
+            if (avatarText.test(text)) text = ((img && img.getAttribute('alt')) || '').trim();
+            if (!text || text.length < 2 || text.length > 80) continue;
+            if (avatarText.test(text)) continue;
+            const key = isProfile
+              ? 'profile:' + (u.searchParams.get('id') || '')
+              : path.toLowerCase();
+            if (!out.has(key)) out.set(key, { name: text, url: u.href });
           }
           return Array.from(out.values());
         }"""
     ) or []
     for row in rows:
+        row["name"] = _clean_fb_name(str(row.get("name") or "")) or str(row.get("name") or "")
+        row["url"] = normalize_fb_url(str(row.get("url") or ""))
         row["id"] = _page_id_from_url(row.get("url", ""))
     return rows
 
@@ -1538,7 +1756,7 @@ def _profile_name_from_page(page) -> str:
     return ""
 
 
-def read_fb_profile(profile_dir: Path | None = None, log=print) -> dict:
+def read_fb_profile(profile_dir: Path | None = None, log=print, fp_key=None) -> dict:
     """用指定账号的登录态读取当前个人主页的名称与 URL，并检测名下是否有主页。"""
     from playwright.sync_api import sync_playwright
 
@@ -1546,43 +1764,45 @@ def read_fb_profile(profile_dir: Path | None = None, log=print) -> dict:
     if not ensure_chromium(log):
         raise RuntimeError("Playwright Chromium 未就绪，请回客户端点「修复浏览器」后重试")
     with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            str(env_dir), headless=True, user_agent=UA,
-            viewport={"width": 1280, "height": 900},
-        )
+        ctx = launch_fb_context(p, env_dir, fp_key or Path(env_dir).name, headless=True)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         try:
             page.goto("https://www.facebook.com/me", wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(3000)
             url = page.url
             title = page.title() or ""
-            name = re.sub(r"^\(\d+\+?\)\s*", "", title).split("|")[0].strip()
-            if name.lower() in ("facebook", "log in", "login"):
-                name = ""
-            if not name:
-                try:
-                    name = (page.evaluate(
-                        """() => {
-                          const m = document.querySelector('meta[property="og:title"]');
-                          return m && m.content ? m.content : '';
-                        }"""
-                    ) or "").replace("| Facebook", "").strip()
-                except Exception:
-                    name = ""
-            if not name:
-                try:
-                    h1 = page.locator("h1").first
-                    if h1.count():
-                        name = (h1.inner_text() or "").strip()
-                except Exception:
-                    name = ""
-            if not name:
-                name = _profile_name_from_page(page)
-            if name.lower() in ("facebook", "log in", "login"):
-                name = ""
-            if name and _is_bogus_fb_name(name):
-                log(f"[FB] 忽略疑似界面文案的名称：{name}")
-                name = ""
+            raw_title = re.sub(r"^\(\d+\+?\)\s*", "", title).split("|")[0].strip()
+            try:
+                og_title = (page.evaluate(
+                    """() => {
+                      const m = document.querySelector('meta[property="og:title"]');
+                      return m && m.content ? m.content : '';
+                    }"""
+                ) or "").split("|")[0].strip()
+            except Exception:
+                og_title = ""
+            try:
+                h1_text = ""
+                h1 = page.locator("h1").first
+                if h1.count():
+                    h1_text = (h1.inner_text() or "").strip()
+            except Exception:
+                h1_text = ""
+            body_name = _profile_name_from_page(page)
+            name = ""
+            ignored = []
+            for cand in (raw_title, og_title, h1_text, body_name):
+                text = _clean_fb_name((cand or "").strip())
+                if not text or text.lower() in ("facebook", "log in", "login"):
+                    continue
+                if _is_bogus_fb_name(text):
+                    if text not in ignored:
+                        ignored.append(text)
+                    continue
+                name = text
+                break
+            if ignored:
+                log(f"[FB] 忽略疑似界面文案的名称：{'、'.join(ignored[:2])}")
             if not name:
                 parsed_tmp = urllib.parse.urlparse(url)
                 pid = urllib.parse.parse_qs(parsed_tmp.query).get("id", [""])[0]
@@ -1608,7 +1828,7 @@ def read_fb_profile(profile_dir: Path | None = None, log=print) -> dict:
                 hint = ""
             info = {"url": url, "name": name, "handle": handle, "hint": hint}
             if "login" not in url.lower():
-                info.update(_detect_managed_pages(page))
+                info.update(_detect_managed_pages(page, url))
             return info
         finally:
             try:
@@ -2513,27 +2733,18 @@ class App:
 
     def _download_update(self, remote: str) -> None:
         try:
-            if getattr(sys, "frozen", False):
-                self._download_exe_update(remote)
+            if not getattr(sys, "frozen", False):
+                self.log("[更新] 源码模式不支持自动更新，请使用 exe 版本")
+                self.ui(lambda: messagebox.showinfo(
+                    "检查更新", "当前为源码运行模式，请使用 exe 版本以启用自动更新。"))
                 return
-            req = urllib.request.Request(
-                UPDATE_PY_URL + f"?t={int(time.time())}", headers={"User-Agent": UA}
-            )
-            with urllib.request.urlopen(req, timeout=90) as resp:
-                src = resp.read().decode("utf-8")
-            compile(src, "wangpai_client.py", "exec")
-            if "CLIENT_VERSION" not in src:
-                raise RuntimeError("下载内容不是客户端程序")
-            target = Path(__file__).resolve()
-            shutil.copy2(target, target.with_suffix(".bak"))
-            target.write_text(src, encoding="utf-8")
-            self.log(f"[更新] 已更新到 {remote}，重启后生效")
-            self.ui(lambda: self._finish_update(remote))
+            self._download_exe_update(remote)
         except Exception as exc:
             self.log(f"[更新] 下载失败：{exc}")
             self.ui(lambda: messagebox.showerror("更新失败", str(exc)))
 
     def _download_exe_update(self, remote: str) -> None:
+        """下载新版 exe，由新版 exe 以 --apply-update 模式完成替换并重启，无需 cmd 窗口。"""
         req = urllib.request.Request(
             update_exe_url(self.role) + f"?t={int(time.time())}", headers={"User-Agent": UA}
         )
@@ -2542,67 +2753,15 @@ class App:
         if len(data) < 5 * 1024 * 1024:
             raise RuntimeError("更新包不完整，请稍后重试")
         target = Path(sys.executable).resolve()
-        stem = target.stem
-        new = target.with_name(f"{stem}.new.exe")
+        new = target.with_name(f"{target.stem}.new.exe")
         new.write_bytes(data)
-        bat = target.with_name(f"update-{stem}.bat")
-        # 不再无限轮询 PID（PID 会被系统复用导致卡死）：改为直接重试覆盖 exe，
-        # 覆盖不成功时先确认该 PID 仍是本程序再强制结束，并设置最大尝试次数。
-        pid = os.getpid()
-        bat.write_text(
-            "@echo off\r\n"
-            "setlocal\r\n"
-            'cd /d "%~dp0"\r\n'
-            f'set "LOG=%~dp0update-{stem}.log"\r\n'
-            f'echo [%date% %time%] 开始升级，旧进程 {pid} >> "%LOG%"\r\n'
-            "timeout /t 3 /nobreak >nul\r\n"
-            "set /a n=0\r\n"
-            ":move\r\n"
-            "set /a n+=1\r\n"
-            f'move /y "{new.name}" "{target.name}" >nul 2>&1\r\n'
-            f'if not exist "{new.name}" goto moved\r\n'
-            "if %n% GEQ 10 (\r\n"
-            f'  tasklist /fi "PID eq {pid}" /nh 2>nul | find /i "{target.name}" >nul\r\n'
-            f'  if not errorlevel 1 taskkill /f /pid {pid} >nul 2>&1\r\n'
-            "  timeout /t 2 /nobreak >nul\r\n"
-            ")\r\n"
-            "if %n% GEQ 25 goto failed\r\n"
-            "timeout /t 2 /nobreak >nul\r\n"
-            "goto move\r\n"
-            ":moved\r\n"
-            f'echo [%date% %time%] 已替换（第 %n% 次尝试），启动新版本 >> "%LOG%"\r\n'
-            f'start "" /d "%~dp0" "{target.name}"\r\n'
-            "timeout /t 12 /nobreak >nul\r\n"
-            f'tasklist /fi "IMAGENAME eq {target.name}" /nh 2>nul | find /i "{target.name}" >nul\r\n'
-            "if errorlevel 1 (\r\n"
-            f'  echo [%date% %time%] 首次启动失败，8 秒后重试 >> "%LOG%"\r\n'
-            "  timeout /t 8 /nobreak >nul\r\n"
-            f'  start "" /d "%~dp0" "{target.name}"\r\n'
-            ")\r\n"
-            'del "%~f0"\r\n'
-            "exit\r\n"
-            ":failed\r\n"
-            f'echo [%date% %time%] 覆盖失败，保留旧版本并重新启动 >> "%LOG%"\r\n'
-            f'start "" /d "%~dp0" "{target.name}"\r\n'
-            'del "%~f0"\r\n',
-            encoding="mbcs",
-            errors="ignore",
-        )
         self.log(f"[更新] 已下载 {remote}，正在重启…")
         subprocess.Popen(
-            ["cmd", "/c", str(bat)],
-            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+            [str(new), "--apply-update", str(target), str(os.getpid())],
+            cwd=str(target.parent),
             close_fds=True,
         )
         self.ui(self.root.destroy)
-
-    def _finish_update(self, remote: str) -> None:
-        if messagebox.askyesno("更新完成", f"已更新到 {remote}。\n现在重启客户端？"):
-            # 源码模式：重启时继承角色，避免选剧程序重启后变成发布程序
-            env = os.environ.copy()
-            env["WANGPAI_ROLE"] = self.role
-            subprocess.Popen([sys.executable, str(Path(__file__).resolve())], env=env)
-            self.root.destroy()
 
     # ---------- 网络测速
     def start_speedtest(self) -> None:
@@ -2985,6 +3144,53 @@ class App:
         self.log(f"[工作流] 自动执行已{'开启' if self._agent_enabled else '关闭'}")
         self._update_agent_status()
 
+    def _sync_accounts_to_server(self, rows: list | None = None) -> tuple[int, int]:
+        """把本地主页登记到服务端并绑定本机；返回（提交数, 服务端绑定数）。"""
+        token = self._client_token()
+        accounts = rows if rows is not None else [
+            a for a in list_accounts_local()
+            if str(a.get("platform") or "") in ("facebook", "facebook_page", "facebook_profile")
+        ]
+        all_local = list_accounts_local()
+        owners_by_dir: dict = {}
+        for row in all_local:
+            if row.get("platform") == "facebook_profile" and row.get("page_url"):
+                key = str(row.get("profile_dir") or "")
+                if key:
+                    owners_by_dir[key] = str(row.get("page_url") or "")
+        urls, skipped = [], 0
+        for acct in accounts:
+            url = (acct.get("page_url") or "").strip()
+            if not url:
+                skipped += 1
+                continue
+            payload = {
+                "platform": acct.get("platform") or "facebook_profile",
+                "name": acct.get("name") or "",
+                "handle": acct.get("handle") or "",
+                "page_url": url,
+                "external_id": acct.get("external_id") or "",
+            }
+            if (payload["platform"] in ("facebook", "facebook_page")
+                    and owners_by_dir.get(str(acct.get("profile_dir") or ""))):
+                payload["source_account_url"] = owners_by_dir[str(acct.get("profile_dir") or "")]
+            try:
+                resp = self._api_request("POST", "/api/accounts/upsert", payload, token=token)
+                server_name = str(((resp or {}).get("account") or {}).get("name") or "").strip()
+                local_name = str(acct.get("name") or "").strip()
+                if server_name and server_name != local_name:
+                    update_account_name_local(int(acct.get("id") or 0), server_name)
+                    self.log(f"[工作流] 账号名称已修正：{local_name or '-'} → {server_name}")
+                urls.append(url)
+            except Exception as exc:
+                self.log(f"[工作流] 主页同步失败 {acct.get('name') or url}：{exc}")
+        if skipped:
+            self.log(f"[工作流] {skipped} 个账号没有主页地址，已跳过")
+        if not urls:
+            return 0, 0
+        res = self._api_request("POST", "/api/agent/bind", {"page_urls": urls}, token=token)
+        return len(urls), int(res.get("bound") or 0)
+
     def start_agent_sync(self) -> None:
         if self.busy:
             return
@@ -2992,48 +3198,20 @@ class App:
         def task():
             cfg = load_config()
             self.cfg = cfg
+            machine = self._machine_name()
             try:
-                token = self._client_token()
+                submitted, bound = self._sync_accounts_to_server()
             except Exception as exc:
                 self.log(f"[工作流] 机器凭证不可用：{exc}")
                 return
-            machine = self._machine_name()
-            accounts = [
-                a for a in list_accounts_local()
-                if str(a.get("platform") or "") in ("facebook", "facebook_page", "facebook_profile")
-            ]
-            urls, skipped = [], 0
-            for acct in accounts:
-                url = (acct.get("page_url") or "").strip()
-                if not url:
-                    skipped += 1
-                    continue
-                try:
-                    self._api_request("POST", "/api/accounts/upsert", {
-                        "platform": acct.get("platform") or "facebook_profile",
-                        "name": acct.get("name") or "",
-                        "handle": acct.get("handle") or "",
-                        "page_url": url,
-                        "external_id": acct.get("external_id") or "",
-                    }, token=token)
-                    urls.append(url)
-                except Exception as exc:
-                    self.log(f"[工作流] 主页同步失败 {acct.get('name') or url}：{exc}")
-            if not urls:
+            if not submitted:
                 self.log("[工作流] 没有可同步的主页地址，请先在「FB 主页」完成登录登记")
                 return
-            res = self._api_request(
-                "POST", "/api/agent/bind",
-                {"page_urls": urls}, token=token,
-            )
-            bound = int(res.get("bound") or 0)
             self.log(
-                f"[工作流] 机器 {machine}：提交 {len(urls)} 个主页，"
+                f"[工作流] 机器 {machine}：提交 {submitted} 个主页，"
                 f"服务端绑定 {bound} 个"
             )
-            if skipped:
-                self.log(f"[工作流] {skipped} 个账号没有主页地址，已跳过")
-            if bound < len(urls):
+            if bound < submitted:
                 self.log("[工作流] 未绑定成功的主页可能尚未在服务端登记，请检查 API Token 是否同一账号")
             self.ui(self._update_agent_status)
 
@@ -3192,10 +3370,7 @@ class App:
                     continue
                 try:
                     with sync_playwright() as p:
-                        ctx = p.chromium.launch_persistent_context(
-                            str(env_dir), headless=False, user_agent=UA,
-                            viewport={"width": 1280, "height": 900},
-                        )
+                        ctx = launch_fb_context(p, env_dir, account, headless=False)
                         page = ctx.pages[0] if ctx.pages else ctx.new_page()
                         try:
                             page.goto(url, wait_until="domcontentloaded", timeout=60000)
@@ -3307,10 +3482,7 @@ class App:
         error = ""
         verified = False
         with sync_playwright() as p:
-            ctx = p.chromium.launch_persistent_context(
-                str(env_dir), headless=False, user_agent=UA,
-                viewport={"width": 1280, "height": 900},
-            )
+            ctx = launch_fb_context(p, env_dir, account, headless=False)
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             try:
                 try:
@@ -3325,17 +3497,14 @@ class App:
                                   "id": row.get("id") or ""}
                         break
 
-                identity_ok = True
+                form_ok = True
                 if not result:
-                    identity_ok = self._ensure_personal_identity(
-                        ctx, page, str(account.get("page_url") or ""), job_id, token)
-                    if not identity_ok:
-                        error = "当前浏览器身份是公共主页，需切回绑定个人账号后才能建页"
-                if not result and identity_ok:
-                    page.goto("https://www.facebook.com/pages/create",
-                              wait_until="domcontentloaded", timeout=60000)
-                    page.wait_for_timeout(3500)
-                    if "login" in page.url.lower():
+                    form_ok = self._open_create_form(
+                        page, str(account.get("page_url") or ""), job_id, token)
+                    if not form_ok:
+                        error = "建页入口不可用：当前浏览器可能停在公共主页身份，需切回绑定个人账号"
+                if not result and form_ok:
+                    if "login" in (page.url or "").lower():
                         error = "FB 登录态已失效，请重新登录"
                     else:
                         self.set_status("填写主页信息")
@@ -3518,10 +3687,7 @@ class App:
         ep_no = int(post["part"])
         post_url = ""
         with sync_playwright() as p:
-            ctx = p.chromium.launch_persistent_context(
-                str(env_dir), headless=False, user_agent=UA,
-                viewport={"width": 1280, "height": 900},
-            )
+            ctx = launch_fb_context(p, env_dir, account, headless=False)
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             try:
                 marker = self._caption_marker(post["caption"])
@@ -3584,9 +3750,9 @@ class App:
             conn = local_db()
             try:
                 conn.execute(
-                    "INSERT OR IGNORE INTO posts(plan_id,episode_id,account_id,part,total,platform," +
+                    "INSERT OR IGNORE INTO posts(episode_id,account_id,part,total,platform," +
                     "caption,first_comment,link_url,video_file,status,post_url,published_at,created_at)" +
-                    " VALUES(0,?,?,?,1,'facebook',?,?,?,?, 'published',?,?,?)",
+                    " VALUES(?,?,?,1,'facebook',?,?,?,?, 'published',?,?,?)",
                     (
                         ep_id, int(account.get("id") or 0), int(job.get("part") or 1),
                         job.get("caption") or "", job.get("first_comment") or "",
@@ -3891,9 +4057,9 @@ class App:
                         self.log(f"[检查] {row['name']}：环境 {Path(env_dir).name} 未登录")
                     continue
                 self.log(f"[检查] 打开环境 {Path(env_dir).name}（{len(items)} 个账号）")
-                ctx = p.chromium.launch_persistent_context(
-                    env_dir, headless=not self.headed_var.get(), user_agent=UA,
-                    viewport={"width": 1280, "height": 900},
+                ctx = launch_fb_context(
+                    p, env_dir, items[0] if items else Path(env_dir).name,
+                    headless=not self.headed_var.get(),
                 )
                 page = ctx.pages[0] if ctx.pages else ctx.new_page()
                 for row in items:
@@ -4337,9 +4503,8 @@ class App:
         if not self._ensure_chromium_ui():
             return
         with sync_playwright() as p:
-            ctx = p.chromium.launch_persistent_context(
-                str(env_dir), headless=False, user_agent=UA,
-                viewport={"width": 1280, "height": 900},
+            ctx = launch_fb_context(
+                p, env_dir, target if target else env_dir.name, headless=False
             )
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             page.goto("https://www.facebook.com/", wait_until="domcontentloaded", timeout=60000)
@@ -4359,7 +4524,9 @@ class App:
         self.set_status("正在登记个人主页")
         self.log("[FB] 正在识别当前登录的个人主页…")
         try:
-            info = read_fb_profile(env_dir, self.log)
+            info = read_fb_profile(
+                env_dir, self.log, fp_key=target if target else env_dir.name
+            )
         except Exception as exc:
             self.log(f"[FB] 识别主页失败：{exc}")
             return
@@ -4380,27 +4547,27 @@ class App:
         # 缓存账号主题信息，供创建主页时自动生成名称/分类/简介
         _save_profile_cache(info)
 
-        # 检测名下主页：有主页时按 FB 主页登记（一个浏览器环境可管理多个主页）；无主页仅本地登记
-        page_entries = [
-            {"name": str(p.get("name") or name), "url": normalize_fb_url(str(p.get("url") or ""))}
-            for p in (info.get("pages") or [])
-            if isinstance(p, dict) and p.get("url")
-        ]
-        if info.get("no_pages"):
-            self.log("[FB] 未检测到该账号名下的 Facebook 主页；仅本地登记，不同步服务端。")
-            self.ui(lambda: messagebox.showinfo(
-                "没有公共主页",
-                "当前 Facebook 账号还没有任何主页。\n\n"
-                "该账号只在本机使用，不会进入服务端规划和发布；\n"
-                "如需公共主页，可点上方「创建 FB 主页」。",
-            ))
-        elif page_entries:
+        # 检测名下的公共主页：个人号自身不算公共主页，二者分别登记
+        page_entries = []
+        _seen_page_urls: set = set()
+        for p in (info.get("pages") or []):
+            if not isinstance(p, dict) or not p.get("url"):
+                continue
+            entry_url = normalize_fb_url(str(p.get("url") or ""))
+            if not entry_url or entry_url.lower() in _seen_page_urls:
+                continue
+            _seen_page_urls.add(entry_url.lower())
+            entry_name = _clean_fb_name(str(p.get("name") or "").strip())
+            if not entry_name or _is_bogus_fb_name(entry_name):
+                entry_name = account_display_name("", entry_url)
+            page_entries.append({"name": entry_name, "url": entry_url})
+        if page_entries:
             self.log(
-                f"[FB] 检测到 {len(page_entries)} 个主页："
+                f"[FB] 检测到 {len(page_entries)} 个公共主页："
                 + "、".join(p["name"] for p in page_entries[:5])
             )
         else:
-            self.log("[FB] 未能确认主页列表，将仅按个人主页本地登记。")
+            self.log("[FB] 未检测到公共主页，仅登记个人账号（个人账号可用于创建公共主页）")
             if info.get("pages_error"):
                 self.log(f"[FB] 主页检测异常（已忽略）：{info['pages_error']}")
 
@@ -4415,50 +4582,53 @@ class App:
                 self.log(f"[FB] 主页地址：{page_url}")
                 self.ui(self.refresh_all)
                 return
-            if page_entries:
-                ids = []
-                for entry in page_entries:
-                    entry_name = entry["name"]
-                    if _is_bogus_fb_name(entry_name):
-                        entry_name = ""
-                    res = upsert_account_local(
-                        "facebook_page",
-                        account_display_name(entry_name, entry["url"]),
-                        entry["url"],
-                        "",
-                    )
-                    ids.append(int(res.get("id")))
-                final_dir = FB_PROFILES_DIR / f"a{ids[0]}"
-                if env_dir != final_dir and not final_dir.exists():
-                    try:
-                        env_dir.rename(final_dir)
-                        env_dir = final_dir
-                    except Exception as exc:
-                        self.log(f"[FB] 环境目录改名失败，继续使用 {env_dir}：{exc}")
-                for acct_id in ids:
-                    set_account_profile_dir(acct_id, env_dir)
-                self.log(
-                    f"[FB] 已登记 {len(ids)} 个 FB 主页（本地 ID {', '.join(map(str, ids))}），"
-                    f"共用浏览器环境 {env_dir}"
-                )
-                self.ui(self.refresh_all)
-                return
-            res = upsert_account_local(
+            # 个人账号登记为 facebook_profile（用于创建公共主页），名下公共主页登记为 facebook_page
+            personal_res = upsert_account_local(
                 "facebook_profile", name, page_url, info.get("handle") or ""
             )
-            acct_id = res.get("id")
-            final_dir = FB_PROFILES_DIR / f"a{acct_id}"
+            personal_id = int(personal_res.get("id") or 0)
+            page_ids: list = []
+            for entry in page_entries:
+                res = upsert_account_local(
+                    "facebook_page", entry["name"], entry["url"], ""
+                )
+                pid = int(res.get("id") or 0)
+                if pid and pid not in page_ids and pid != personal_id:
+                    page_ids.append(pid)
+            all_ids = ([personal_id] if personal_id else []) + page_ids
+            final_dir = FB_PROFILES_DIR / f"a{personal_id or (page_ids[0] if page_ids else 0)}"
             if env_dir != final_dir and not final_dir.exists():
                 try:
                     env_dir.rename(final_dir)
                     env_dir = final_dir
                 except Exception as exc:
                     self.log(f"[FB] 环境目录改名失败，继续使用 {env_dir}：{exc}")
-            set_account_profile_dir(int(acct_id), env_dir)
-            action = "已创建" if res.get("action") == "created" else "已更新"
-            self.log(f"[FB] 个人主页{action}：{name}（本地 ID {acct_id}），仅本地使用")
-            self.log(f"[FB] 主页地址：{page_url}")
+            for acct_id in all_ids:
+                set_account_profile_dir(acct_id, env_dir)
+            action = "已创建" if personal_res.get("action") == "created" else "已更新"
+            self.log(
+                f"[FB] 个人账号{action}：{name}（本地 ID {personal_id}）"
+                + (f"，名下 {len(page_ids)} 个公共主页（本地 ID {', '.join(map(str, page_ids))}）" if page_ids else "")
+            )
+            self.log(f"[FB] 个人主页地址：{page_url}")
             self.log(f"[FB] 浏览器环境：{env_dir}")
+            # 同步到服务端：个人账号可自动创建公共主页，公共主页进入发布运营计划
+            try:
+                rows = [
+                    a for a in list_accounts_local()
+                    if int(a.get("id") or 0) in set(all_ids)
+                ]
+                submitted, bound = self._sync_accounts_to_server(rows)
+                if bound:
+                    self.log(
+                        f"[FB] 已同步到服务端：提交 {submitted} 个账号，绑定本机 {bound} 个"
+                    )
+                else:
+                    self.log(
+                        "[FB] 服务端暂未绑定新账号，可在「工作流」页点「同步账号并绑定本机」重试"
+                    )
+            except Exception as exc:
+                self.log(f"[FB] 同步到服务端失败：{exc}（可点「同步账号并绑定本机」重试）")
             self.ui(self.refresh_all)
         except Exception as exc:
             self.log(f"[FB] 自动登记主页失败：{exc}")
@@ -4531,7 +4701,7 @@ class App:
         def refresh_theme() -> None:
             nonlocal variants
             try:
-                info = read_fb_profile(env_dir, self.log)
+                info = read_fb_profile(env_dir, self.log, fp_key=account)
             except Exception as exc:
                 self.log(f"[FB] 读取账号主题失败：{exc}")
                 return
@@ -4612,9 +4782,8 @@ class App:
         if not self._ensure_chromium_ui():
             return
         with sync_playwright() as p:
-            ctx = p.chromium.launch_persistent_context(
-                str(env), headless=False, user_agent=UA,
-                viewport={"width": 1280, "height": 900},
+            ctx = launch_fb_context(
+                p, env, account if account else env.name, headless=False
             )
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             try:
@@ -4624,17 +4793,11 @@ class App:
                     raise RuntimeError("同名主页已存在，请换一个名称")
                 self.log(f"[FB] 当前已有 {len(before_links)} 个主页，开始创建…")
 
-                page.goto(
-                    "https://www.facebook.com/pages/create",
-                    wait_until="domcontentloaded",
-                    timeout=60000,
-                )
-                page.wait_for_timeout(3500)
-                if "login" in page.url.lower():
-                    raise RuntimeError("FB 登录态已失效，请重新登录")
                 personal_url = str((account or {}).get("page_url") or "")
-                if not self._ensure_personal_identity(ctx, page, personal_url, 0, ""):
-                    raise RuntimeError("当前浏览器身份是公共主页，需切回绑定个人账号后才能建页")
+                if not self._open_create_form(page, personal_url, 0, ""):
+                    raise RuntimeError("建页入口不可用：当前浏览器可能停在公共主页身份，需切回绑定个人账号")
+                if "login" in (page.url or "").lower():
+                    raise RuntimeError("FB 登录态已失效，请重新登录")
 
                 self.set_status("填写主页信息")
                 self._fill_page_name(page, name)
@@ -4676,22 +4839,30 @@ class App:
             encoding="utf-8",
         )
 
-        page_url = created.get("url") or ""
+        page_url = normalize_fb_url(created.get("url") or "")
         page_id = created.get("id") or ""
-        self.log(f"[FB] 主页已创建：{created.get('name') or name}")
+        created_name = _clean_fb_name(str(created.get("name") or "")) or name
+        self.log(f"[FB] 主页已创建：{created_name}")
         self.log(f"[FB] 主页地址：{page_url or '-'}（ID {page_id or '-'}）")
 
         registered = False
         try:
             res = upsert_account_local(
-                "facebook_page", created.get("name") or name, page_url, "", page_id
+                "facebook_page", created_name, page_url, "", page_id
             )
             if res.get("id"):
                 set_account_profile_dir(int(res["id"]), env)
             action = "已创建" if res.get("action") == "created" else "已更新"
             registered = True
-            self.log(f"[FB] 主页账号{action}：{created.get('name') or name}（本地 ID {res.get('id')}）")
+            self.log(f"[FB] 主页账号{action}：{created_name}（本地 ID {res.get('id')}）")
             self.log(f"[FB] 浏览器环境：{env}")
+            try:
+                rows = [a for a in list_accounts_local() if int(a.get("id") or 0) == int(res.get("id") or 0)]
+                submitted, bound = self._sync_accounts_to_server(rows)
+                if bound:
+                    self.log(f"[FB] 新主页已同步到服务端并绑定本机：{created_name}")
+            except Exception as exc:
+                self.log(f"[FB] 新主页同步到服务端失败：{exc}（可点「同步账号并绑定本机」重试）")
             self.ui(self.refresh_all)
         except Exception as exc:
             self.log(f"[FB] 自动登记主页失败：{exc}")
@@ -4737,15 +4908,32 @@ class App:
                   const buttons = Array.from(document.querySelectorAll('div[role="button"], button, [role="link"]'))
                     .filter(vis).map((el) => (el.innerText || '').trim())
                     .filter((t) => t && t.length < 40).slice(0, 15);
+                  const topbar = Array.from(document.querySelectorAll(
+                    '[role="banner"] div[role="button"], [role="banner"] a[role="button"], [role="banner"] button'))
+                    .filter(vis).slice(0, 8)
+                    .map((el) => ({
+                      t: (el.innerText || '').trim().slice(0, 30),
+                      a: el.getAttribute('aria-label') || '',
+                    }));
                   return {
                     url: location.href,
                     title: document.title,
                     inputs,
                     buttons,
+                    topbar,
                     text: (document.body ? document.body.innerText : '').slice(0, 400),
                   };
                 }"""
             )
+            try:
+                cookies = page.context.cookies("https://www.facebook.com")
+                info["cookies"] = {
+                    c["name"]: (c.get("value", "")[:24] if c["name"] in ("c_user", "i_user") else "")
+                    for c in cookies
+                    if c["name"] in ("c_user", "i_user") or "user" in c["name"].lower()
+                }
+            except Exception:
+                pass
             return json.dumps(info, ensure_ascii=False)
         except Exception as exc:
             return f"探针失败：{exc}"
@@ -4770,120 +4958,142 @@ class App:
             return segs[0].lower()
         return ""
 
-    def _whoami(self, ctx, page, personal_url: str) -> dict:
-        """判断当前浏览器登录身份是否为绑定的个人号（/me 最终地址 + 个人主页特征）。"""
-        out = {"ok": False, "current_url": "", "login": False}
+    def _read_personal_name(self, page, personal_url: str) -> str:
+        """读取绑定个人号的显示名，用于在头像菜单里准确点中个人账号入口。"""
+        if not personal_url:
+            return ""
         try:
-            page.goto("https://www.facebook.com/me", wait_until="domcontentloaded", timeout=60000)
+            page.goto(personal_url, wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(2500)
-        except Exception as exc:
-            out["current_url"] = f"打开 /me 失败：{exc}"
-            return out
-        url = page.url or ""
-        out["current_url"] = url
-        low = url.lower()
-        if "login" in low or "/checkpoint" in low:
-            out["login"] = True
-            return out
-        personal_pid = self._fb_pid(personal_url)
-        current_pid = self._fb_pid(url)
-        if personal_pid and current_pid and current_pid == personal_pid:
-            out["ok"] = True
-            return out
-        # 用户名路径无法直接与 numeric id 比对时，看页面是否带「个人自己的主页」特征
-        hint = False
-        try:
-            body_head = (page.inner_text("body") or "")[:2500]
-            hint = any(k in body_head for k in (
-                "編輯個人檔案", "编辑个人资料", "Edit profile",
-                "新增至限時動態", "新增到限時動態", "Add to story", "Create story",
-            ))
+            title = page.title() or ""
+            name = re.sub(r"^\(\d+\+?\)\s*", "", title).split("|")[0].strip()
+            if name.lower() in ("facebook", "log in", "login"):
+                name = ""
+            if not name:
+                try:
+                    name = (page.evaluate(
+                        "() => { const m = document.querySelector('meta[property=\"og:title\"]');"
+                        " return m && m.content ? m.content : ''; }"
+                    ) or "").replace("| Facebook", "").strip()
+                except Exception:
+                    name = ""
+            if not name:
+                try:
+                    h1 = page.locator("h1").first
+                    if h1.count():
+                        name = (h1.inner_text() or "").strip()
+                except Exception:
+                    name = ""
+            if not name:
+                name = _profile_name_from_page(page)
+            if not name or _is_bogus_fb_name(name):
+                return ""
+            return name.strip()
         except Exception:
-            pass
-        if current_pid and not current_pid.isdigit() and hint:
-            out["ok"] = True
-            return out
-        if not personal_pid and not current_pid:
-            out["ok"] = hint
-        return out
+            return ""
 
-    def _try_switch_to_personal(self, page, personal_url: str) -> bool:
-        """通过 FB 右上角头像菜单尝试切回个人账号身份（公共主页身份无权建页）。"""
+    def _try_switch_to_personal(self, page, personal_url: str, personal_name: str = "") -> bool:
+        """通过 FB 右上角头像菜单切回个人账号：优先按个人主页 id 匹配，其次按个人号名称匹配。"""
         try:
             page.goto("https://www.facebook.com/", wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(3000)
         except Exception:
             return False
-        opened = page.evaluate(
-            """() => {
-              const nodes = Array.from(document.querySelectorAll(
-                'div[role="button"], a[role="button"], [role="link"], button'));
-              const list = [];
-              for (const el of nodes) {
-                const r = el.getBoundingClientRect();
-                if (r.width < 16 || r.height < 16) continue;
-                if (r.top > 90 || r.left < window.innerWidth * 0.6) continue;
-                list.push(el);
-              }
-              let target = list.find((el) =>
-                /個人檔案|个人主页|个人档案|你的帳號|Your profile|Account/i.test(el.getAttribute('aria-label') || '')
-              );
-              if (!target) {
-                list.sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left);
-                target = list.find((el) => el.querySelector('img, svg, image')) || list[0];
-              }
-              if (!target) return false;
-              target.click();
-              return true;
-            }"""
-        )
+        opened = False
+        for sel in (
+            'div[role="button"][aria-label*="個人檔案"]',
+            'div[role="button"][aria-label*="个人主页"]',
+            'div[role="button"][aria-label*="Your profile"]',
+            'a[role="button"][aria-label*="個人檔案"]',
+            '[aria-label="你的個人檔案"]',
+            '[aria-label="Your profile"]',
+        ):
+            try:
+                loc = page.locator(sel).first
+                if loc.count() and loc.is_visible():
+                    loc.click(timeout=3000)
+                    opened = True
+                    break
+            except Exception:
+                continue
+        if not opened:
+            try:
+                opened = bool(page.evaluate(
+                    """() => {
+                      const nodes = Array.from(document.querySelectorAll(
+                        'div[role="button"], a[role="button"], button, [role="link"]'));
+                      const list = [];
+                      for (const el of nodes) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width < 16 || r.height < 16) continue;
+                        if (r.top > 90 || r.left < window.innerWidth * 0.6) continue;
+                        list.push(el);
+                      }
+                      list.sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left);
+                      const target = list.find((el) => el.querySelector('img, svg, image')) || list[0];
+                      if (!target) return false;
+                      target.click();
+                      return true;
+                    }"""
+                ))
+            except Exception:
+                opened = False
         if not opened:
             return False
-        page.wait_for_timeout(2000)
+        page.wait_for_timeout(2200)
         target_id = self._fb_pid(personal_url)
-        clicked = page.evaluate(
-            """(targetId) => {
-              const vis = (el) => {
-                const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-              };
-              const roots = Array.from(document.querySelectorAll(
-                '[role="menu"], [role="dialog"], [role="listbox"], [data-pagelet*="Menu"]'));
-              const scopes = roots.length ? roots : [document];
-              for (const root of scopes) {
-                const links = Array.from(root.querySelectorAll(
-                  'a[href], [role="button"], [role="link"], button, [role="menuitem"]'));
-                for (const el of links) {
-                  if (!vis(el)) continue;
-                  const href = (el.getAttribute('href') || '').toLowerCase();
-                  const text = ((el.innerText || '') + ' ' +
-                    (el.getAttribute('aria-label') || '')).trim();
-                  const id = String(targetId || '').toLowerCase();
-                  const hitHref = id && (
-                    href.includes('profile.php?id=' + id) || href.includes('/' + id)
-                  );
-                  const hitText = /個人檔案|个人主页|个人档案|切換至個人|switch to your profile|switch to personal|your profile/i.test(text);
-                  if (hitHref || hitText) {
+        name_low = (personal_name or "").strip().lower()
+        try:
+            clicked = bool(page.evaluate(
+                """([targetId, nameLow]) => {
+                  const vis = (el) => {
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
+                  };
+                  const clickEl = (el) => {
+                    const btn = el.querySelector('div[role="button"], button, [role="link"]');
+                    if (btn && btn !== el && vis(btn)) { btn.click(); return true; }
                     el.click();
                     return true;
+                  };
+                  const skipRe = /查看所有|view all|個人檔案|个人主页|your profile/i;
+                  const nodes = Array.from(document.querySelectorAll(
+                    'a[href], div[role="button"], [role="link"], [role="menuitem"], button, li, div'));
+                  const id = String(targetId || '').toLowerCase();
+                  if (id) {
+                    for (const el of nodes) {
+                      if (!vis(el)) continue;
+                      const href = (el.getAttribute && el.getAttribute('href')) || '';
+                      const h = href.toLowerCase();
+                      if (h.includes('profile.php?id=' + id) || h === '/' + id + '/'
+                          || h === '/' + id) {
+                        return clickEl(el);
+                      }
+                    }
                   }
-                }
-              }
-              for (const root of scopes) {
-                const rows = Array.from(root.querySelectorAll('*')).filter((el) => {
-                  const t = (el.innerText || '').trim();
-                  return vis(el) && t.length > 0 && t.length < 80
-                    && /個人檔案|个人主页|个人档案|your profile/i.test(t);
-                });
-                for (const row of rows) {
-                  const btn = row.querySelector('div[role="button"], button, [role="link"]');
-                  if (btn && vis(btn)) { btn.click(); return true; }
-                }
-              }
-              return false;
-            }""",
-            target_id,
-        )
+                  if (nameLow) {
+                    let best = null;
+                    for (const el of nodes) {
+                      if (!vis(el)) continue;
+                      const t = (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                      if (!t || t.length > 60) continue;
+                      if (skipRe.test(t)) continue;
+                      if (t === nameLow) {
+                        const r = el.getBoundingClientRect();
+                        if (!best || r.width * r.height > best._area) {
+                          best = el;
+                          best._area = r.width * r.height;
+                        }
+                      }
+                    }
+                    if (best) return clickEl(best);
+                  }
+                  return false;
+                }""",
+                [target_id, name_low],
+            ))
+        except Exception:
+            clicked = False
         page.wait_for_timeout(3500)
         # 切换时可能弹出确认框
         for text in ("切換", "Switch", "切換身分", "切換帳號", "切換個人檔案"):
@@ -4895,35 +5105,51 @@ class App:
                     break
             except Exception:
                 continue
-        return bool(clicked)
+        return clicked
 
-    def _ensure_personal_identity(self, ctx, page, personal_url: str, job_id: int,
-                                  token: str) -> bool:
-        """确保以绑定个人号身份操作；若当前停在公共主页身份，先尝试自动切回，再等人工切回。"""
-        info = self._whoami(ctx, page, personal_url)
-        if info.get("ok"):
+    def _open_create_form(self, page, personal_url: str, job_id: int, token: str) -> bool:
+        """打开建页表单并等到名称输入框出现；若入口不可用（主页身份），自动切回个人账号或等人工切回。"""
+        def try_open() -> bool:
+            try:
+                page.goto("https://www.facebook.com/pages/create",
+                          wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(3000)
+            except Exception as exc:
+                self.log(f"[建页] 打开建页页失败：{exc}")
+                return False
+            if "login" in (page.url or "").lower():
+                return False
+            return self._find_page_name_input(page, wait_ms=6000) is not None
+
+        if try_open():
             return True
-        self.log(f"[建页] 当前身份不是绑定个人号（{info.get('current_url') or '未知'}），尝试切回个人账号…")
+        self.log("[建页] 建页入口不可用（当前浏览器可能停在公共主页身份），尝试切回个人账号…")
         try:
-            self._try_switch_to_personal(page, personal_url)
+            personal_name = self._read_personal_name(page, personal_url)
+            if personal_name:
+                self.log(f"[建页] 绑定个人号名称：{personal_name}")
+            self._try_switch_to_personal(page, personal_url, personal_name)
         except Exception as exc:
             self.log(f"[建页] 自动切换身份异常：{exc}")
-        page.wait_for_timeout(1500)
-        info = self._whoami(ctx, page, personal_url)
-        if info.get("ok"):
-            self.log("[建页] 已切回个人账号身份")
+        if try_open():
+            self.log("[建页] 已切回个人账号身份，继续建页")
             return True
-        self.log(f"[建页] 自动切换未成功（当前 {info.get('current_url') or '未知'}），"
-                 "等待在浏览器里切回个人账号（最长 15 分钟）")
+        self.log("[建页] 自动切回未成功，已上报待人工；请在浏览器里切回个人账号（最长等待 15 分钟）")
         self._report_page_job(job_id, "verify_required", token,
-                              note="当前浏览器身份为公共主页，请切回绑定个人账号")
+                              note="当前浏览器身份为主页，请在浏览器切回个人账号")
         deadline = time.time() + 15 * 60
         while time.time() < deadline:
             if page.is_closed():
                 return False
             page.wait_for_timeout(5000)
-            info = self._whoami(ctx, page, personal_url)
-            if info.get("ok"):
+            cur = (page.url or "").lower()
+            if "/pages/create" in cur:
+                # 仍停在建页错误页：等人工切换后被 FB 重新加载出表单
+                if self._find_page_name_input(page, wait_ms=500) is not None:
+                    self.log("[建页] 检测到已切回个人账号，继续建页")
+                    return True
+                continue
+            if try_open():
                 self.log("[建页] 检测到已切回个人账号，继续建页")
                 return True
         self.log(f"[FB] 页面诊断：{self._page_probe(page)[:900]}")
@@ -5294,9 +5520,10 @@ class App:
                         )
                         items = items[:remain]
                 self.log(f"[FB] 打开环境 {Path(env_dir).name}，待发布 {len(items)} 条")
-                ctx = p.chromium.launch_persistent_context(
-                    env_dir, headless=False, user_agent=UA,
-                    viewport={"width": 1280, "height": 900},
+                ctx = launch_fb_context(
+                    p, env_dir,
+                    (items[0].get("account_page_url") if items else "") or Path(env_dir).name,
+                    headless=False,
                 )
                 page = ctx.pages[0] if ctx.pages else ctx.new_page()
                 for idx, post in enumerate(items):
@@ -6187,9 +6414,95 @@ class App:
         return (target.name, target.stat().st_size), None
 
 
+def _apply_update_and_exit(target: str, pid: int) -> None:
+    """新版 exe 以 --apply-update 启动：等旧进程退出后覆盖目标 exe 并重新启动，全程无 cmd 窗口。"""
+    target_path = Path(target)
+    log_path = target_path.with_name(f"update-{target_path.stem}.log")
+
+    def log(text: str) -> None:
+        try:
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(f"[{now_text()}] {text}\n")
+        except Exception:
+            pass
+
+    log(f"开始升级：旧进程 {pid}，新程序 {sys.executable}")
+    # 1) 等旧进程退出（最多 60 秒），超时则强制结束，避免升级卡住
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(0x00100001, False, int(pid)) if int(pid) > 0 else 0
+        if handle:
+            try:
+                waited = kernel32.WaitForSingleObject(handle, 60000)
+                if waited != 0:
+                    log("旧进程 60 秒未退出，强制结束")
+                    kernel32.TerminateProcess(handle, 1)
+                    kernel32.WaitForSingleObject(handle, 5000)
+            finally:
+                kernel32.CloseHandle(handle)
+    except Exception as exc:
+        log(f"等待旧进程异常：{exc}")
+    # 2) 用新文件覆盖目标 exe（旧进程已退出，不会再被占用）
+    copied = False
+    for i in range(30):
+        try:
+            shutil.copyfile(sys.executable, target_path)
+            copied = True
+            log(f"覆盖成功（第 {i + 1} 次尝试）")
+            break
+        except Exception as exc:
+            if i == 0:
+                log(f"覆盖失败，稍后重试：{exc}")
+            time.sleep(1)
+    if not copied:
+        log("覆盖失败，保留旧版本")
+    # 3) 启动新版本
+    try:
+        subprocess.Popen([str(target_path)], cwd=str(target_path.parent), close_fds=True)
+        log("已启动新版本" + ("" if copied else "（旧版）"))
+    except Exception as exc:
+        log(f"启动失败：{exc}")
+
+
+def _cleanup_update_leftovers() -> None:
+    """启动时清理上次升级残留的 *.new.exe（不影响当前运行的 exe）。"""
+    try:
+        if not getattr(sys, "frozen", False):
+            return
+        me = Path(sys.executable).resolve()
+        for item in me.parent.glob("*.new.exe"):
+            if item.resolve() != me:
+                try:
+                    item.unlink()
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
 def main(role: str = "publish") -> None:
+    if "--apply-update" in sys.argv:
+        idx = sys.argv.index("--apply-update")
+        try:
+            target = sys.argv[idx + 1]
+            pid = int(sys.argv[idx + 2])
+        except Exception:
+            return
+        _apply_update_and_exit(target, pid)
+        return
     if role not in ROLE_LABELS:
         role = "publish"
+    _cleanup_update_leftovers()
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
     root = tk.Tk()
     App(root, role)

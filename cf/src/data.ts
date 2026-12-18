@@ -1154,7 +1154,7 @@ export async function ensureAccountPlans(db: D1Database, userId: number): Promis
   const accounts = await db
     .prepare(
       "SELECT id, created_at FROM accounts WHERE user_id=? AND status='active'" +
-        " AND platform IN ('facebook','facebook_profile')",
+        " AND platform='facebook'",
     )
     .bind(userId)
     .all<{ id: number; created_at: string }>();
@@ -1297,7 +1297,7 @@ export async function generatePlanPosts(
         " JOIN accounts a ON a.id=ap.account_id" +
         " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
         " WHERE ap.user_id=? AND ap.status='active' AND a.status='active'" +
-        " AND a.platform IN ('facebook','facebook_profile')",
+        " AND a.platform='facebook'",
     )
     .bind(userId)
     .all<
@@ -1509,7 +1509,7 @@ export async function computeMaterialGaps(
         " FROM account_plans ap JOIN accounts a ON a.id=ap.account_id" +
         " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
         " WHERE ap.user_id=? AND ap.status='active' AND a.status='active'" +
-        " AND a.platform IN ('facebook','facebook_profile')",
+        " AND a.platform='facebook'",
     )
     .bind(userId)
     .all<{

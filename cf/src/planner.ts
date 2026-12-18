@@ -39,8 +39,8 @@ type Slot = "morning" | "afternoon" | "evening";
 const SLOT_ORDER: Slot[] = ["morning", "afternoon", "evening"];
 const DEFAULT_WINDOWS = "09:00-12:00,18:00-22:00";
 const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
-// 主页（Graph API）与个人主页（客户端浏览器发布）都可参与规划
-const PUBLISHABLE = ["facebook", "facebook_profile"];
+// 只有公共主页参与发布规划；个人账号只用于创建公共主页
+const PUBLISHABLE = ["facebook"];
 
 function parseWindows(text: string): Array<[number, number]> {
   const out: Array<[number, number]> = [];
@@ -363,7 +363,7 @@ export async function generateAiPlans(
           user_id: userId,
           episode_id: item.episode_id,
           account_id: accountId,
-          platform: accounts.find((a) => a.id === accountId)?.platform ?? "facebook_profile",
+          platform: accounts.find((a) => a.id === accountId)?.platform ?? "facebook",
           scheduled_at: scheduledAt,
           status: "planned",
           note: item.reason,

@@ -1,152 +1,71 @@
 @echo off
 setlocal EnableExtensions
-title ÍõÅÆÖÇÃ½ ¿Í»§¶ËÔËÐÐ»·¾³°²×°
+chcp 65001 >nul
+title çŽ‹ç‰Œæ™ºåª’å®¢æˆ·ç«¯å®‰è£…
 
-rem ================= ÅäÖÃ =================
+rem ================= é…ç½® =================
 set "BASE=https://wp.1024byte.net"
 if not "%WANGPAI_BASE%"=="" set "BASE=%WANGPAI_BASE%"
-set "PY_VER=3.12.10"
 set "DIR=%LOCALAPPDATA%\WangpaiClient"
 if not "%~1"=="" set "DIR=%~1"
 if not "%WANGPAI_DIR%"=="" set "DIR=%WANGPAI_DIR%"
-set "MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple"
 
 echo ==============================================
-echo  ÍõÅÆÖÇÃ½ ¿Í»§¶ËÔËÐÐ»·¾³°²×°
-echo  ·þÎñÆ÷£º%BASE%
-echo  °²×°Ä¿Â¼£º%DIR%
+echo  çŽ‹ç‰Œæ™ºåª’å®¢æˆ·ç«¯å®‰è£…ï¼ˆä»…ä¸‹è½½ exeï¼‰
+echo  æœåŠ¡å™¨ï¼š%BASE%
+echo  å®‰è£…ç›®å½•ï¼š%DIR%
 echo ==============================================
 echo.
 
 if not exist "%DIR%" mkdir "%DIR%" >nul 2>nul
 if not exist "%DIR%" goto dir_fail
 
-rem ================= 1. ²éÕÒ»ò°²×° Python 3.12 =================
-set "PY="
-if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
-if not defined PY if exist "%ProgramFiles%\Python312\python.exe" set "PY=%ProgramFiles%\Python312\python.exe"
-if not defined PY for /f "delims=" %%P in ('py -3.12 -c "import sys;print(sys.executable)" 2^>nul') do set "PY=%%P"
-if defined PY goto python_ready
+rem ================= 1. ä¸‹è½½å‘å¸ƒç¨‹åº =================
+echo [1/2] ä¸‹è½½å‘å¸ƒç¨‹åº wangpai-publish.exeâ€¦
+curl.exe -fL --retry 2 --connect-timeout 20 -o "%DIR%\wangpai-publish.exe" "%BASE%/download/wangpai-publish.exe?t=%RANDOM%"
+if errorlevel 1 goto publish_fail
+if not exist "%DIR%\wangpai-publish.exe" goto publish_fail
+for %%A in ("%DIR%\wangpai-publish.exe") do if %%~zA LSS 5000000 goto publish_fail
+echo [1/2] å‘å¸ƒç¨‹åºå·²ä¸‹è½½
 
-echo [1/5] Î´¼ì²âµ½ Python 3.12£¬¿ªÊ¼ÏÂÔØ²¢°²×°¡­
-set "PYINST=%TEMP%\python-%PY_VER%-amd64.exe"
-if exist "%PYINST%" del /q "%PYINST%" >nul 2>nul
-curl.exe -fL --retry 2 --connect-timeout 20 -o "%PYINST%" "https://registry.npmmirror.com/-/binary/python/%PY_VER%/python-%PY_VER%-amd64.exe"
-if errorlevel 1 curl.exe -fL --retry 2 --connect-timeout 20 -o "%PYINST%" "https://mirrors.huaweicloud.com/python/%PY_VER%/python-%PY_VER%-amd64.exe"
-if errorlevel 1 curl.exe -fL --retry 2 --connect-timeout 20 -o "%PYINST%" "https://www.python.org/ftp/python/%PY_VER%/python-%PY_VER%-amd64.exe"
-if errorlevel 1 goto python_dl_fail
-if not exist "%PYINST%" goto python_dl_fail
-for %%A in ("%PYINST%") do if %%~zA LSS 20000000 goto python_dl_fail
-echo       ÕýÔÚ¾²Ä¬°²×° Python %PY_VER%£¬´óÔ¼ÐèÒª 1-2 ·ÖÖÓ¡­
-start "" /wait "%PYINST%" /quiet InstallAllUsers=0 PrependPath=1 Include_test=0 Include_launcher=0
-if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
-if not defined PY if exist "%ProgramFiles%\Python312\python.exe" set "PY=%ProgramFiles%\Python312\python.exe"
-if not defined PY goto python_install_fail
-del /q "%PYINST%" >nul 2>nul
+rem ================= 2. ä¸‹è½½é€‰å‰§ç¨‹åº =================
+echo [2/2] ä¸‹è½½é€‰å‰§ç¨‹åº wangpai-pull.exeâ€¦
+curl.exe -fL --retry 2 --connect-timeout 20 -o "%DIR%\wangpai-pull.exe" "%BASE%/download/wangpai-pull.exe?t=%RANDOM%"
+if errorlevel 1 echo       [æç¤º] é€‰å‰§ç¨‹åºä¸‹è½½å¤±è´¥ï¼Œå¯ç¨åŽåœ¨ä¸‹è½½é¡µå•ç‹¬ä¸‹è½½ã€‚
+if exist "%DIR%\wangpai-pull.exe" echo [2/2] é€‰å‰§ç¨‹åºå·²ä¸‹è½½
 
-:python_ready
-echo [1/5] Python ¾ÍÐ÷£º%PY%
-
-rem ================= 2. ´´½¨¶ÀÁ¢ÐéÄâ»·¾³ =================
-echo [2/5] ×¼±¸ Python ÐéÄâ»·¾³¡­
-if exist "%DIR%\venv\Scripts\python.exe" goto venv_ready
-"%PY%" -m venv "%DIR%\venv"
-if errorlevel 1 goto venv_fail
-if not exist "%DIR%\venv\Scripts\python.exe" goto venv_fail
-
-:venv_ready
-set "VPY=%DIR%\venv\Scripts\python.exe"
-echo [2/5] ÐéÄâ»·¾³¾ÍÐ÷£º%DIR%\venv
-
-rem ================= 3. °²×°ÒÀÀµ playwright =================
-echo [3/5] °²×°ÒÀÀµ playwright¡­
-"%VPY%" -m pip install --disable-pip-version-check -q playwright -i "%MIRROR%"
-if errorlevel 1 "%VPY%" -m pip install --disable-pip-version-check -q playwright
-if errorlevel 1 goto pip_fail
-echo [3/5] ÒÀÀµ°²×°Íê³É
-
-rem ================= 4. ÏÂÔØ¿Í»§¶Ë³ÌÐò =================
-echo [4/5] ÏÂÔØ¿Í»§¶Ë³ÌÐò¡­
-curl.exe -fsSL --retry 2 --connect-timeout 20 -o "%DIR%\wangpai_client.py" "%BASE%/download/wangpai_client.py?t=%RANDOM%"
-if errorlevel 1 goto client_dl_fail
-if not exist "%DIR%\wangpai_client.py" goto client_dl_fail
-for %%A in ("%DIR%\wangpai_client.py") do if %%~zA LSS 100000 goto client_dl_fail
-findstr /C:"CLIENT_VERSION" "%DIR%\wangpai_client.py" >nul
-if errorlevel 1 goto client_dl_fail
-echo [4/5] ¿Í»§¶Ë³ÌÐòÒÑÏÂÔØ
-
-rem ================= 5. ×¼±¸ Chromium ä¯ÀÀÆ÷ =================
-echo [5/5] ¼ì²é Playwright Chromium ä¯ÀÀÆ÷£¬Ê×´Î¿ÉÄÜÐèÒª¼¸·ÖÖÓ¡­
-"%VPY%" -m playwright install chromium
-if errorlevel 1 echo       [ÌáÊ¾] ä¯ÀÀÆ÷Î´×¼±¸Íê³É£¬Ê×´ÎÆô¶¯¿Í»§¶ËÊ±»á×Ô¶¯ÖØÊÔÏÂÔØ¡£
-
-rem ================= ´´½¨Æô¶¯½Å±¾Óë×ÀÃæ¿ì½Ý·½Ê½ =================
-set "VPYW=%DIR%\venv\Scripts\pythonw.exe"
-set "VPY_RUN=pythonw.exe"
-if not exist "%VPYW%" set "VPY_RUN=python.exe"
-
-> "%DIR%\start-publish.bat" echo @echo off
->> "%DIR%\start-publish.bat" echo set "WANGPAI_ROLE=publish"
->> "%DIR%\start-publish.bat" echo cd /d "%%~dp0"
->> "%DIR%\start-publish.bat" echo "%%~dp0venv\Scripts\%VPY_RUN%" "%%~dp0wangpai_client.py"
-
-> "%DIR%\start-pull.bat" echo @echo off
->> "%DIR%\start-pull.bat" echo set "WANGPAI_ROLE=pull"
->> "%DIR%\start-pull.bat" echo cd /d "%%~dp0"
->> "%DIR%\start-pull.bat" echo "%%~dp0venv\Scripts\%VPY_RUN%" "%%~dp0wangpai_client.py"
-
+rem ================= åˆ›å»ºæ¡Œé¢å¿«æ·æ–¹å¼ï¼ˆç›´æŽ¥æŒ‡å‘ exeï¼‰ =================
 set "TARGET_DIR=%DIR%"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws=New-Object -ComObject WScript.Shell; $d=[Environment]::GetFolderPath('Desktop'); $dir=$env:TARGET_DIR; foreach($p in @(@('ÍõÅÆ·¢²¼³ÌÐò','start-publish.bat'),@('ÍõÅÆÑ¡¾ç³ÌÐò','start-pull.bat'))){ $s=$ws.CreateShortcut((Join-Path $d ($p[0]+'.lnk'))); $s.TargetPath=(Join-Path $dir $p[1]); $s.WorkingDirectory=$dir; $s.Save() }" >nul 2>nul
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws=New-Object -ComObject WScript.Shell; $d=[Environment]::GetFolderPath('Desktop'); $dir=$env:TARGET_DIR; foreach($p in @(@('çŽ‹ç‰Œå‘å¸ƒç¨‹åº','wangpai-publish.exe'),@('çŽ‹ç‰Œé€‰å‰§ç¨‹åº','wangpai-pull.exe'))){ $exe=Join-Path $dir $p[1]; if(Test-Path $exe){ $s=$ws.CreateShortcut((Join-Path $d ($p[0]+'.lnk'))); $s.TargetPath=$exe; $s.WorkingDirectory=$dir; $s.Save() } }" >nul 2>nul
 
 echo.
 echo ==============================================
-echo  °²×°Íê³É
+echo  å®‰è£…å®Œæˆ
 echo ==============================================
-echo  °²×°Ä¿Â¼£º%DIR%
+echo  å®‰è£…ç›®å½•ï¼š%DIR%
 echo.
-echo  Æô¶¯·½Ê½£º
-echo    ¡¤ ·¢²¼³ÌÐò£ºË«»÷ %DIR%\start-publish.bat »ò×ÀÃæ¡¸ÍõÅÆ·¢²¼³ÌÐò¡¹
-echo    ¡¤ Ñ¡¾ç³ÌÐò£ºË«»÷ %DIR%\start-pull.bat »ò×ÀÃæ¡¸ÍõÅÆÑ¡¾ç³ÌÐò¡¹
+echo  å¯åŠ¨æ–¹å¼ï¼š
+echo    Â· å‘å¸ƒç¨‹åºï¼šæ¡Œé¢ã€ŒçŽ‹ç‰Œå‘å¸ƒç¨‹åºã€æˆ–åŒå‡» wangpai-publish.exe
+echo    Â· é€‰å‰§ç¨‹åºï¼šæ¡Œé¢ã€ŒçŽ‹ç‰Œé€‰å‰§ç¨‹åºã€æˆ–åŒå‡» wangpai-pull.exe
 echo.
-echo  Éý¼¶ËµÃ÷£º
-echo    ¡¤ ÒÔºóÉý¼¶Ö»ÐèÔÚ¿Í»§¶ËÀïµã¡¸¼ì²é¸üÐÂ¡¹£¬×Ô¶¯Ìæ»» wangpai_client.py ¼´¿É
-echo    ¡¤ ²»ÔÙÏÂÔØÌæ»» exe£¬²»»á³öÏÖÉý¼¶ºó DLL ±¨´í
+echo  å‡çº§è¯´æ˜Žï¼š
+echo    Â· åœ¨å®¢æˆ·ç«¯é‡Œç‚¹ã€Œæ£€æŸ¥æ›´æ–°ã€å³å¯è‡ªåŠ¨ä¸‹è½½æ–°ç‰ˆ exe å¹¶æ›¿æ¢é‡å¯
+echo    Â· ä¸å†æä¾› py æºç ä¸‹è½½
 echo.
-echo  ¾É°æÇ¨ÒÆ£¨¿ÉÑ¡£©£º
-echo    ¡¤ °Ñ¾É exe Ä¿Â¼ÀïµÄ .state ÎÄ¼þ¼ÐºÍ config.json ¸´ÖÆµ½ÉÏ·½°²×°Ä¿Â¼ºóÔÙÆô¶¯
-echo    ¡¤ ¿ÉÑØÓÃÔ­À´µÄ FB µÇÂ¼Ì¬¡¢»úÆ÷ÅäÖÃÓë±¾µØ»º´æ
+echo  æ—§ç‰ˆè¿ç§»ï¼ˆå¯é€‰ï¼‰ï¼š
+echo    Â· æŠŠæ—§ç›®å½•é‡Œçš„ .state æ–‡ä»¶å¤¹å’Œ config.json å¤åˆ¶åˆ°ä¸Šæ–¹å®‰è£…ç›®å½•åŽå†å¯åŠ¨
+echo    Â· å¯æ²¿ç”¨åŽŸæ¥çš„ FB ç™»å½•æ€ã€æœºå™¨é…ç½®ä¸Žæœ¬åœ°ç¼“å­˜
 echo.
 pause
 exit /b 0
 
 :dir_fail
-echo [´íÎó] ÎÞ·¨´´½¨°²×°Ä¿Â¼£º%DIR%
-echo ÇëÈ·ÈÏÄ¿Â¼¿ÉÐ´£¬»òÖ¸¶¨ÆäËûÄ¿Â¼£¬ÀýÈç£ºinstall_env.bat "D:\wangpai"
+echo [é”™è¯¯] æ— æ³•åˆ›å»ºå®‰è£…ç›®å½•ï¼š%DIR%
+echo è¯·ç¡®è®¤ç›®å½•å¯å†™ï¼Œæˆ–æŒ‡å®šå…¶ä»–ç›®å½•ï¼Œä¾‹å¦‚ï¼šinstall_env.bat "D:\wangpai"
 pause
 exit /b 1
 
-:python_dl_fail
-echo [´íÎó] Python °²×°°üÏÂÔØÊ§°Ü£¬Çë¼ì²éÍøÂçºóÖØÊÔ±¾½Å±¾
-pause
-exit /b 1
-
-:python_install_fail
-echo [´íÎó] Python ¾²Ä¬°²×°Î´³É¹¦£¬ÇëÊÖ¶¯°²×° Python 3.12 ºóÖØÐÂÔËÐÐ±¾½Å±¾
-echo ÏÂÔØµØÖ·£ºhttps://www.python.org/downloads/release/python-31210/
-pause
-exit /b 1
-
-:venv_fail
-echo [´íÎó] ´´½¨ Python ÐéÄâ»·¾³Ê§°Ü
-pause
-exit /b 1
-
-:pip_fail
-echo [´íÎó] °²×° playwright ÒÀÀµÊ§°Ü£¬Çë¼ì²éÍøÂçºóÖØÊÔ±¾½Å±¾
-pause
-exit /b 1
-
-:client_dl_fail
-echo [´íÎó] ÏÂÔØ¿Í»§¶Ë³ÌÐòÊ§°Ü£¬Çë¼ì²éÍøÂç»ò·þÎñÆ÷µØÖ·£º%BASE%
+:publish_fail
+echo [é”™è¯¯] ä¸‹è½½å‘å¸ƒç¨‹åºå¤±è´¥ï¼Œè¯·æ£€æŸ¥ç½‘ç»œæˆ–æœåŠ¡å™¨åœ°å€ï¼š%BASE%
 pause
 exit /b 1
