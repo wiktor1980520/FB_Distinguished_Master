@@ -46,7 +46,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-19.4"
+CLIENT_VERSION = "2026-12-19.5"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -6595,6 +6595,40 @@ class App:
                         return item
             except Exception:
                 continue
+        # 兼容按钮/链接带图标或文案略有差异的情况
+        pattern = re.compile(
+            r"(建立|創建|创建|新增|開始|开始).{0,4}(Reel|連續短片|短视频|短片)|"
+            r"Create\s*(a\s*)?Reel|New\s*Reel",
+            re.I,
+        )
+        for role in ("button", "link"):
+            try:
+                cand = page.get_by_role(role, name=pattern)
+                for i in range(min(cand.count(), 10)):
+                    item = cand.nth(i)
+                    if item.is_visible():
+                        return item
+            except Exception:
+                continue
+        return None
+
+    def _reveal_reel_entry(self, page):
+        """Reels 标签页内容在首屏下方懒加载时，滚动页面后再找建立入口。"""
+        btn = self._find_reel_entry(page)
+        if btn is not None:
+            return btn
+        for _ in range(3):
+            try:
+                page.mouse.wheel(0, 700)
+            except Exception:
+                try:
+                    page.evaluate("window.scrollBy(0, 700)")
+                except Exception:
+                    break
+            page.wait_for_timeout(2000)
+            btn = self._find_reel_entry(page)
+            if btn is not None:
+                return btn
         return None
 
     def _find_reel_dialog(self, page):
@@ -6618,7 +6652,7 @@ class App:
         dialog = None
         saw_button = False
         for attempt in range(2):
-            reel_btn = self._find_reel_entry(page)
+            reel_btn = self._reveal_reel_entry(page)
             if reel_btn is not None:
                 saw_button = True
                 try:
