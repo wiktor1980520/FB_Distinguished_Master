@@ -46,7 +46,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-19.1"
+CLIENT_VERSION = "2026-12-19.2"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -3386,10 +3386,10 @@ class App:
             tmp.rename(dst)
 
     def _prepare_agent_profiles(self) -> None:
-        """把公共主页从共享个人号环境复制为各自独立环境，支持多槽位并发。"""
+        """确保每个公共主页使用独立浏览器环境（独立指纹），不与个人号共用同一目录。"""
         accounts = [
             a for a in list_accounts_local()
-            if str(a.get("platform") or "") in ("facebook", "facebook_page")
+            if str(a.get("platform") or "") in ("facebook", "facebook_page", "facebook_profile")
         ]
         by_path: dict = {}
         for acct in accounts:
@@ -3402,20 +3402,44 @@ class App:
             if len(group) <= 1:
                 continue
             source = Path(path_str)
+            # 共享目录留给个人号（建主页用）；没有个人号时留给 id 最小的账号
+            keeper = next(
+                (a for a in group if str(a.get("platform") or "") == "facebook_profile"),
+                min(group, key=lambda a: int(a.get("id") or 0)),
+            )
+            keeper_id = int(keeper.get("id") or 0)
             for acct in group:
-                target = FB_PROFILES_DIR / f"a{int(acct.get('id') or 0)}"
+                acct_id = int(acct.get("id") or 0)
+                if acct_id == keeper_id:
+                    continue
+                target = FB_PROFILES_DIR / f"a{acct_id}"
                 try:
-                    if target.resolve() == source:
-                        continue
                     if not target.exists():
                         self._clone_profile_dir(source, target)
                         self.log(
-                            f"[工作流] 已为主页「{acct.get('name') or acct.get('id')}」"
+                            f"[工作流] 已为主页「{acct.get('name') or acct_id}」"
                             f"创建独立浏览器环境：{target.name}"
                         )
-                    set_account_profile_dir(int(acct.get("id") or 0), _profile_dir_value(target))
+                    set_account_profile_dir(acct_id, _profile_dir_value(target))
+                    self.log(
+                        f"[工作流] 环境拆分：{acct.get('name') or acct_id} → {target.name}"
+                        f"（原共用 {source.name}）"
+                    )
                 except Exception as exc:
-                    self.log(f"[工作流] 复制主页环境失败 {acct.get('name') or acct.get('id')}：{exc}")
+                    self.log(f"[工作流] 复制主页环境失败 {acct.get('name') or acct_id}：{exc}")
+
+    def _maybe_fix_agent_profiles(self) -> None:
+        """空闲时定期校正环境目录，修复历史版本留下的共用环境。"""
+        if self._agent_active_slots() > 0:
+            return
+        now = time.time()
+        if now < getattr(self, "_profile_fix_next_at", 0.0):
+            return
+        self._profile_fix_next_at = now + 600
+        try:
+            self._prepare_agent_profiles()
+        except Exception as exc:
+            self.log(f"[工作流] 校正浏览器环境失败：{exc}")
 
     def _agent_loop(self) -> None:
         if self.role == "publish":
@@ -3485,6 +3509,8 @@ class App:
         active = self._agent_active_slots()
         if active >= slots:
             return
+        # 空闲时定期检查是否有账号共用同一浏览器环境，自动拆分为独立环境
+        self._maybe_fix_agent_profiles()
         # 互动采集占用一个槽位，避免额外浏览器挤占 4C/8G 机器内存
         if now >= self._metrics_next_at and not self._metrics_running and active < slots:
             self._metrics_next_at = now + 3600
@@ -5270,8 +5296,19 @@ class App:
                     env_dir = final_dir
                 except Exception as exc:
                     self.log(f"[FB] 环境目录改名失败，继续使用 {env_dir}：{exc}")
-            for acct_id in all_ids:
-                set_account_profile_dir(acct_id, env_dir)
+            # 个人号使用当前登录环境；每个公共主页复制为独立环境（独立指纹），不再共用
+            if personal_id:
+                set_account_profile_dir(personal_id, env_dir)
+            for pid in page_ids:
+                page_env = FB_PROFILES_DIR / f"a{pid}"
+                try:
+                    if not page_env.exists():
+                        self._clone_profile_dir(Path(env_dir), page_env)
+                    set_account_profile_dir(pid, _profile_dir_value(page_env))
+                    self.log(f"[FB] 主页独立环境：{pid} → {page_env.name}")
+                except Exception as exc:
+                    self.log(f"[FB] 主页独立环境创建失败，暂时共用个人号环境：{exc}")
+                    set_account_profile_dir(pid, env_dir)
             try:
                 self._prepare_agent_profiles()
             except Exception as exc:
