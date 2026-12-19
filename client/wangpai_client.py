@@ -46,7 +46,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-18.12"
+CLIENT_VERSION = "2026-12-19.1"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -6470,6 +6470,53 @@ class App:
         page.wait_for_timeout(1500)
         page.locator('div[role="dialog"] input[type="file"]').first.set_input_files(str(video))
 
+    # 主页 Reels 入口与建 Reel 弹窗的多语言文案（英文/繁体/简体）
+    REEL_ENTRY_TEXTS = (
+        "建立 Reel",
+        "建立連續短片",
+        "新增 Reel",
+        "创建 Reel",
+        "Create reel",
+        "Create Reel",
+        "Create a reel",
+    )
+    REEL_DIALOG_TEXTS = (
+        "建立 Reel",
+        "建立連續短片",
+        "新增影片",
+        "新增视频",
+        "建立短片",
+        "创建 Reel",
+        "Create reel",
+        "Create Reel",
+        "Add video",
+        "New reel",
+    )
+
+    def _find_reel_entry(self, page):
+        """在主页 Reels 页找建 Reel 入口，兼容英文与繁简中文界面。"""
+        for text in self.REEL_ENTRY_TEXTS:
+            try:
+                cand = page.get_by_text(text, exact=True)
+                for i in range(min(cand.count(), 10)):
+                    item = cand.nth(i)
+                    if item.is_visible():
+                        return item
+            except Exception:
+                continue
+        return None
+
+    def _find_reel_dialog(self, page):
+        """在页面上找建 Reel 弹窗，兼容英文与繁简中文界面。"""
+        for text in self.REEL_DIALOG_TEXTS:
+            try:
+                found = page.locator('div[role="dialog"]').filter(has_text=text).last
+                if found.count():
+                    return found
+            except Exception:
+                continue
+        return None
+
     def _fb_post_reel(self, page, post: dict, video: Path) -> None:
         """通过主页的「Reel」入口发布竖版短视频。"""
         account_url = post.get("account_page_url") or ""
@@ -6478,31 +6525,21 @@ class App:
                   timeout=60000)
         page.wait_for_timeout(6000)
         dialog = None
+        saw_button = False
         for attempt in range(2):
-            reel_btn = None
-            cand = page.get_by_text("建立 Reel", exact=True)
-            for i in range(min(cand.count(), 10)):
-                item = cand.nth(i)
-                if item.is_visible():
-                    reel_btn = item
-                    break
+            reel_btn = self._find_reel_entry(page)
             if reel_btn is not None:
-                reel_btn.click(timeout=15000)
-                for _ in range(15):
+                saw_button = True
+                try:
+                    reel_btn.click(timeout=15000)
+                except Exception:
+                    pass
+                # 慢网络下弹窗可能需要较长时间加载，最多等 45 秒
+                for _ in range(30):
                     page.wait_for_timeout(1500)
-                    try:
-                        found = page.locator('div[role="dialog"]').filter(
-                            has_text="建立 Reel").last
-                        if found.count():
-                            dialog = found
-                            break
-                        found = page.locator('div[role="dialog"]').filter(
-                            has_text="新增影片").last
-                        if found.count():
-                            dialog = found
-                            break
-                    except Exception:
-                        continue
+                    dialog = self._find_reel_dialog(page)
+                    if dialog is not None:
+                        break
             if dialog is not None:
                 break
             if attempt == 0:
@@ -6511,13 +6548,38 @@ class App:
                 page.reload(wait_until="domcontentloaded")
                 page.wait_for_timeout(6000)
         if dialog is None:
+            sample = ""
+            try:
+                sample = re.sub(r"\s+", " ", page.inner_text("body"))[:180]
+            except Exception:
+                pass
+            self.log(
+                f"[FB] Reels 页诊断：入口按钮{'已找到但弹窗未出现' if saw_button else '未找到'}"
+                f" · 页面文案样本：{sample}"
+            )
+            if saw_button:
+                raise RuntimeError(
+                    "Facebook「建立 Reel」窗口一直显示载入中，通常是 Facebook 临时限制或网络问题，"
+                    "请 10-30 分钟后重试，或在主页 Reels 页手动创建"
+                )
             raise RuntimeError(
-                "Facebook「建立 Reel」窗口一直显示载入中，通常是 Facebook 临时限制或网络问题，"
-                "请 10-30 分钟后重试，或在主页 Reels 页手动创建"
+                "主页 Reels 页没有「建立 Reel」入口（可能该主页暂未开放 Reels、语言不匹配或当前"
+                f"浏览器不在主页管理身份）。页面文案样本：{sample[:80]}"
             )
         try:
+            add_btn = None
+            for text in ("新增影片", "新增视频", "添加视频", "Add video", "Select video", "Upload video"):
+                cand = dialog.get_by_text(text, exact=False)
+                for i in range(min(cand.count(), 5)):
+                    if cand.nth(i).is_visible():
+                        add_btn = cand.nth(i)
+                        break
+                if add_btn is not None:
+                    break
+            if add_btn is None:
+                raise RuntimeError("未找到新增影片按钮")
             with page.expect_file_chooser(timeout=12000) as chooser:
-                dialog.get_by_text("新增影片", exact=True).first.click()
+                add_btn.click(timeout=10000)
             chooser.value.set_files(str(video))
         except Exception:
             inputs = dialog.locator('input[type="file"]')
@@ -6532,15 +6594,18 @@ class App:
             next_btn = None
             for _ in range(60):
                 dlg = page.locator('div[role="dialog"]').last
-                try:
-                    cand = dlg.get_by_role("button", name="下一頁")
-                    for i in range(cand.count() - 1, -1, -1):
-                        item = cand.nth(i)
-                        if item.is_visible() and self._is_enabled(item):
-                            next_btn = item
-                            break
-                except Exception:
-                    pass
+                for text in ("下一頁", "下一页", "Next"):
+                    try:
+                        cand = dlg.get_by_role("button", name=text)
+                        for i in range(cand.count() - 1, -1, -1):
+                            item = cand.nth(i)
+                            if item.is_visible() and self._is_enabled(item):
+                                next_btn = item
+                                break
+                    except Exception:
+                        pass
+                    if next_btn is not None:
+                        break
                 if next_btn is not None:
                     break
                 page.wait_for_timeout(2000)
