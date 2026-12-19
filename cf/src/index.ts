@@ -1216,18 +1216,41 @@ app.get("/api/agent/page-jobs", async (c) => {
     console.error("ensure page jobs failed", err);
   }
   const rows = await takePageJobs(c.env.DB, user.id, client?.machine ?? "", limit);
+  // 复用剧集封面图作为新建主页的头像和背景封面；按任务 ID 取两张不同封面
+  const origin = originOf(c);
+  const covers = await c.env.DB.prepare(
+    "SELECT id,external_id,cover_file FROM episodes" +
+      " WHERE user_id=? AND cover_file IS NOT NULL AND cover_file<>'' ORDER BY id DESC LIMIT 60",
+  )
+    .bind(user.id)
+    .all<{ id: number; external_id: string | null; cover_file: string }>();
+  const coverUrls = covers.results.map((ep) => {
+    const folder = [`u${user.id}`, ep.external_id || String(ep.id)]
+      .map(encodeURIComponent)
+      .join("/");
+    return `${origin}/assets/${folder}/${encodeURIComponent(ep.cover_file)}`;
+  });
+  const pickCover = (index: number) =>
+    coverUrls.length ? coverUrls[index % coverUrls.length] : "";
   return c.json({
     ok: true,
-    items: rows.map((r) => ({
-      id: r.id,
-      account_id: r.account_id,
-      account_page_url: r.account_page_url,
-      account_name: r.account_name,
-      name: r.name,
-      category: r.category,
-      bio: r.bio,
-      attempts: r.attempts,
-    })),
+    items: rows.map((r) => {
+      const n = coverUrls.length;
+      const avatarIdx = n ? Math.abs(r.id) % n : 0;
+      const coverIdx = n > 1 ? (avatarIdx + 1) % n : avatarIdx;
+      return {
+        id: r.id,
+        account_id: r.account_id,
+        account_page_url: r.account_page_url,
+        account_name: r.account_name,
+        name: r.name,
+        category: r.category,
+        bio: r.bio,
+        attempts: r.attempts,
+        avatar_url: pickCover(avatarIdx),
+        cover_url: pickCover(coverIdx),
+      };
+    }),
   });
 });
 

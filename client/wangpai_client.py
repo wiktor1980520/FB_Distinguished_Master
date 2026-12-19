@@ -46,7 +46,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-18.11"
+CLIENT_VERSION = "2026-12-18.12"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -3768,6 +3768,20 @@ class App:
             self._report_page_job(job_id, "failed", token, note="Chromium 未就绪")
             return
 
+        # 头像和背景封面复用服务端下发的剧集封面图；下载失败不阻断建页
+        avatar_path = None
+        cover_path = None
+        try:
+            avatar_path = self._download_page_asset(job_id, "avatar", str(job.get("avatar_url") or ""))
+            cover_path = self._download_page_asset(job_id, "cover", str(job.get("cover_url") or ""))
+            if avatar_path or cover_path:
+                self.log(
+                    f"[建页] 已准备主页素材：头像={avatar_path.name if avatar_path else '无'}，"
+                    f"封面={cover_path.name if cover_path else '无'}"
+                )
+        except Exception as exc:
+            self.log(f"[建页] 下载剧集封面素材失败，跳过头像/封面设置：{exc}")
+
         label = account_display_name(account.get("name") or "", account.get("page_url") or "")
         self.log(f"[建页] 任务 #{job_id}：为「{label}」创建主页「{name}」（分类 {category}）")
         result: dict | None = None
@@ -3866,6 +3880,16 @@ class App:
                             page.wait_for_timeout(2000)
                         if not result and not error:
                             error = "15 分钟内未完成创建"
+                if result and result.get("url") and (avatar_path or cover_path):
+                    try:
+                        self.set_status("设置主页头像和封面")
+                        brand_note = self._apply_page_branding(
+                            page, str(result["url"]), avatar_path, cover_path
+                        )
+                        if brand_note:
+                            self.log(f"[建页] 主页素材：{brand_note}")
+                    except Exception as exc:
+                        self.log(f"[建页] 设置头像/封面失败（不影响建页）：{exc}")
             except Exception as exc:
                 error = str(exc)[:300]
                 try:
@@ -3915,6 +3939,314 @@ class App:
         else:
             self._report_page_job(job_id, "failed", token, note=error or "建页未完成")
             self.log(f"[建页] 未完成：{error or '未知原因'}")
+
+    def _download_page_asset(self, job_id: int, kind: str, url: str) -> Path | None:
+        """下载服务端下发的剧集封面图（头像/背景），失败返回 None。"""
+        url = (url or "").strip()
+        if not url:
+            return None
+        ext = os.path.splitext(urllib.parse.urlparse(url).path)[1].lower()
+        if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+            ext = ".jpg"
+        folder = BASE_DIR / ".state" / "page_assets"
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"job_{job_id}_{kind}{ext}"
+        if target.exists() and target.stat().st_size >= 1024:
+            return target
+        tmp = target.with_suffix(target.suffix + ".part")
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as fh:
+            shutil.copyfileobj(resp, fh)
+        if tmp.stat().st_size < 1024:
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
+            self.log(f"[建页] 封面素材 {kind} 下载结果过小：{url}")
+            return None
+        tmp.replace(target)
+        return target
+
+    def _save_page_debug_shot(self, page, tag: str) -> None:
+        try:
+            shot_dir = BASE_DIR / ".state" / "screenshots"
+            shot_dir.mkdir(parents=True, exist_ok=True)
+            shot = shot_dir / f"page_brand_{tag}_{int(time.time())}.png"
+            page.screenshot(path=str(shot))
+            self.log(f"[建页] 已保存截图：{shot}")
+        except Exception:
+            pass
+
+    def _fb_find_clickable(self, page, patterns: list, selectors: list | None = None):
+        """按选择器或中英文文案查找第一个可见可点击元素。"""
+        for sel in (selectors or []):
+            try:
+                loc = page.locator(sel)
+                for i in range(min(loc.count(), 8)):
+                    item = loc.nth(i)
+                    if item.is_visible():
+                        return item
+            except Exception:
+                continue
+        for pat in patterns:
+            for role in ("button", "menuitem", "link"):
+                try:
+                    loc = page.get_by_role(role, name=re.compile(pat, re.I))
+                    for i in range(min(loc.count(), 8)):
+                        item = loc.nth(i)
+                        if item.is_visible():
+                            return item
+                except Exception:
+                    continue
+        for pat in patterns:
+            try:
+                loc = page.get_by_text(re.compile(pat, re.I))
+                for i in range(min(loc.count(), 8)):
+                    item = loc.nth(i)
+                    if item.is_visible():
+                        return item
+            except Exception:
+                continue
+        return None
+
+    def _fb_set_file_input(self, page, image: Path) -> bool:
+        """直接给页面上的隐藏图片 input 赋值，避免系统文件选择框卡住。"""
+        try:
+            inputs = page.locator('input[type="file"]')
+            for i in range(inputs.count() - 1, -1, -1):
+                item = inputs.nth(i)
+                accept = (item.get_attribute("accept") or "").lower()
+                if accept and "image" not in accept:
+                    continue
+                try:
+                    item.set_input_files(str(image))
+                    return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return False
+
+    def _fb_trigger_file_chooser(self, page, trigger, image: Path) -> bool:
+        """点击上传入口并把本地图片交给 Facebook；失败时兜底写隐藏 input。"""
+        try:
+            with page.expect_file_chooser(timeout=8000) as info:
+                trigger.click(timeout=8000)
+            info.value.set_files(str(image))
+            return True
+        except Exception:
+            pass
+        page.wait_for_timeout(1500)
+        return self._fb_set_file_input(page, image)
+
+    def _fb_feed_image(self, page, entry_patterns: list, image: Path) -> bool:
+        """在当前弹窗/菜单中点击上传图片入口并选中本地文件。"""
+        deadline = time.time() + 8
+        trigger = None
+        while time.time() < deadline:
+            trigger = self._fb_find_clickable(page, entry_patterns)
+            if trigger is not None:
+                break
+            page.wait_for_timeout(500)
+        if trigger is None:
+            return self._fb_set_file_input(page, image)
+        if self._fb_trigger_file_chooser(page, trigger, image):
+            return True
+        # 点击后可能弹出带「选择文件/上传」按钮的二级弹窗
+        page.wait_for_timeout(1500)
+        second = self._fb_find_clickable(page, entry_patterns)
+        if second is not None:
+            try:
+                with page.expect_file_chooser(timeout=8000) as info:
+                    second.click(timeout=8000)
+                info.value.set_files(str(image))
+                return True
+            except Exception:
+                pass
+        return self._fb_set_file_input(page, image)
+
+    def _fb_confirm_photo_dialog(self, page) -> bool:
+        """图片选好后点击弹窗内的裁剪/保存/完成按钮。"""
+        patterns = [
+            r"^(Save|Done|Apply|Confirm|OK)",
+            r"^(儲存|保存|完成|確定|确定|套用|裁剪並儲存|裁剪并保存)",
+        ]
+        clicked = False
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            btn = None
+            try:
+                dialogs = page.locator('div[role="dialog"]')
+                for i in range(dialogs.count() - 1, -1, -1):
+                    dlg = dialogs.nth(i)
+                    if not dlg.is_visible():
+                        continue
+                    for pat in patterns:
+                        for role in ("button", "menuitem"):
+                            loc = dlg.get_by_role(role, name=re.compile(pat, re.I))
+                            for j in range(min(loc.count(), 6)):
+                                item = loc.nth(j)
+                                if item.is_visible() and self._is_enabled(item):
+                                    btn = item
+                                    break
+                            if btn is not None:
+                                break
+                        if btn is not None:
+                            break
+                    if btn is not None:
+                        break
+            except Exception:
+                btn = None
+            if btn is not None:
+                try:
+                    btn.click(timeout=5000)
+                    clicked = True
+                    break
+                except Exception:
+                    pass
+            page.wait_for_timeout(1000)
+        page.wait_for_timeout(2000)
+        try:
+            dialogs = page.locator('div[role="dialog"]')
+            for _ in range(10):
+                if not dialogs.count():
+                    break
+                page.wait_for_timeout(1000)
+        except Exception:
+            pass
+        return clicked
+
+    def _set_page_photo(self, page, image: Path, kind: str) -> bool:
+        """在当前主页页面设置头像（avatar）或封面（cover）。"""
+        if kind == "avatar":
+            entry_patterns = [
+                r"^(Edit|Change|Update|Replace)\s+profile\s+(picture|photo)",
+                r"^(Add|Upload)\s+profile\s+(picture|photo)",
+                r"^(編輯|變更|更換|修改|更新)(大頭貼照|大頭貼|頭像|头像|個人大頭貼|个人头像|專頁頭像|主页头像)",
+                r"^(新增|添加|上傳|上传)(大頭貼照|大頭貼|頭像|头像)",
+            ]
+            entry_selectors = [
+                '[aria-label*="Edit profile picture" i]',
+                '[aria-label*="Change profile picture" i]',
+                '[aria-label*="Add profile picture" i]',
+                '[aria-label*="Upload profile picture" i]',
+                '[aria-label*="Edit profile photo" i]',
+                '[aria-label*="Add profile photo" i]',
+                '[aria-label*="編輯大頭貼"]',
+                '[aria-label*="更換大頭貼"]',
+                '[aria-label*="新增大頭貼"]',
+                '[aria-label*="編輯頭像"]',
+                '[aria-label*="更換頭像"]',
+                '[aria-label*="新增頭像"]',
+                '[aria-label*="编辑头像"]',
+                '[aria-label*="更换头像"]',
+                '[aria-label*="添加头像"]',
+            ]
+        else:
+            entry_patterns = [
+                r"^(Edit|Change|Update|Replace)\s+cover\s+(photo|picture)",
+                r"^(Add|Upload)\s+cover\s+(photo|picture)",
+                r"^(編輯|變更|更換|修改|更新)(封面相片|封面照片|封面圖|封面图|封面)",
+                r"^(新增|添加|上傳|上传)(封面相片|封面照片|封面圖|封面图|封面)",
+            ]
+            entry_selectors = [
+                '[aria-label*="Edit cover photo" i]',
+                '[aria-label*="Change cover photo" i]',
+                '[aria-label*="Add cover photo" i]',
+                '[aria-label*="Upload cover photo" i]',
+                '[aria-label*="編輯封面"]',
+                '[aria-label*="更換封面"]',
+                '[aria-label*="新增封面"]',
+                '[aria-label*="编辑封面"]',
+                '[aria-label*="更换封面"]',
+                '[aria-label*="添加封面"]',
+            ]
+        upload_patterns = [
+            r"^Upload\s+(a\s+)?(photo|picture|image)",
+            r"^Upload\s+(profile|cover)\s+(photo|picture)",
+            r"^(上傳|上传)(相片|照片|圖片|图片|大頭貼照|大頭貼|頭像|头像|封面相片|封面照片|封面圖|封面图|封面)",
+            r"^(選擇|选择|更換|更换)(相片|照片|圖片|图片|大頭貼|頭像|头像|封面|檔案|文件)",
+            r"^(Choose|Select)\s+(a\s+)?(photo|picture|image|file)",
+        ]
+        label = "头像" if kind == "avatar" else "封面"
+        entry = self._fb_find_clickable(page, entry_patterns, entry_selectors)
+        if entry is None:
+            # 入口可能悬停后才出现：把鼠标移到页面顶部区域再找
+            try:
+                page.mouse.move(400, 300)
+                page.wait_for_timeout(1200)
+            except Exception:
+                pass
+            entry = self._fb_find_clickable(page, entry_patterns, entry_selectors)
+        if entry is None:
+            self.log(f"[建页] 未找到{label}编辑入口")
+            self._save_page_debug_shot(page, f"{kind}_entry")
+            return False
+        try:
+            entry.scroll_into_view_if_needed()
+        except Exception:
+            pass
+        click_ok = True
+        direct = False
+        try:
+            with page.expect_file_chooser(timeout=4000) as info:
+                try:
+                    entry.click(timeout=8000)
+                except Exception as exc:
+                    click_ok = False
+                    self.log(f"[建页] 点击{label}入口失败：{exc}")
+            if click_ok:
+                info.value.set_files(str(image))
+                direct = True
+        except Exception:
+            direct = False
+        if not click_ok:
+            self._save_page_debug_shot(page, f"{kind}_click")
+            return False
+        if direct:
+            self.log(f"[建页] 已直接提交{label}图片，等待保存…")
+            self._fb_confirm_photo_dialog(page)
+            page.wait_for_timeout(3000)
+            return True
+        page.wait_for_timeout(2000)
+        if not self._fb_feed_image(page, upload_patterns, image):
+            self.log(f"[建页] 未找到{label}图片上传入口")
+            self._save_page_debug_shot(page, f"{kind}_upload")
+            return False
+        self.log(f"[建页] 已提交{label}图片，等待保存…")
+        saved = self._fb_confirm_photo_dialog(page)
+        if not saved:
+            self.log(f"[建页] {label}未检测到保存按钮（可能已自动生效）")
+        page.wait_for_timeout(3000)
+        return True
+
+    def _apply_page_branding(self, page, page_url: str, avatar: Path | None,
+                             cover: Path | None) -> str:
+        """在新主页上复用剧集封面图设置头像和背景封面；失败只记录，不影响建页结果。"""
+        notes = []
+        try:
+            page.goto(page_url, wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(5000)
+        except Exception as exc:
+            return f"打开主页失败：{exc}"
+        if avatar and avatar.exists():
+            try:
+                if self._set_page_photo(page, avatar, "avatar"):
+                    notes.append("头像已设置")
+                else:
+                    notes.append("头像未设置")
+            except Exception as exc:
+                notes.append(f"头像设置异常：{exc}")
+        page.wait_for_timeout(1500)
+        if cover and cover.exists():
+            try:
+                if self._set_page_photo(page, cover, "cover"):
+                    notes.append("封面已设置")
+                else:
+                    notes.append("封面未设置")
+            except Exception as exc:
+                notes.append(f"封面设置异常：{exc}")
+        return "，".join(notes)
 
     def _agent_download_video(self, job: dict) -> Path | None:
         with self._video_download_lock:
