@@ -4171,13 +4171,16 @@ class App:
         label = "头像" if kind == "avatar" else "封面"
         entry = self._fb_find_clickable(page, entry_patterns, entry_selectors)
         if entry is None:
-            # 入口可能悬停后才出现：把鼠标移到页面顶部区域再找
-            try:
-                page.mouse.move(400, 300)
-                page.wait_for_timeout(1200)
-            except Exception:
-                pass
-            entry = self._fb_find_clickable(page, entry_patterns, entry_selectors)
+            # 入口可能悬停后才出现：在页面顶部头像/封面常见区域移动鼠标再找
+            for pt in ((220, 330), (300, 370), (420, 300), (760, 220)):
+                try:
+                    page.mouse.move(*pt)
+                    page.wait_for_timeout(800)
+                except Exception:
+                    break
+                entry = self._fb_find_clickable(page, entry_patterns, entry_selectors)
+                if entry is not None:
+                    break
         if entry is None:
             self.log(f"[建页] 未找到{label}编辑入口")
             self._save_page_debug_shot(page, f"{kind}_entry")
