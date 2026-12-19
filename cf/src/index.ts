@@ -944,7 +944,7 @@ app.get("/api/agent/jobs", async (c) => {
   // 每天首次轮询时生成次日账号计划任务（幂等，不阻塞领取）
   await generatePlanPosts(c.env.DB, c.env.ASSETS, originOf(c), user.id);
   // 每 2 小时检查一次策略与现有计划的差异，不一致则自动重排
-  await maybeSyncPolicySchedule(c.env.DB, user.id);
+  await maybeSyncPolicySchedule(c.env.DB, c.env.ASSETS, originOf(c), user.id);
   const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 1) || 1, 5));
   const requestedDaily = Math.max(0, Math.min(Number(c.req.query("daily") ?? 0) || 0, 50));
   const policy = await getPublishPolicy(c.env.DB, user.id);
@@ -1749,7 +1749,7 @@ app.get("/accounts", async (c) => c.html(await viewAccounts(c.env, c.get("user")
 app.get("/account-plans", async (c) => {
   const user = c.get("user");
   await generatePlanPosts(c.env.DB, c.env.ASSETS, originOf(c), user.id);
-  await maybeSyncPolicySchedule(c.env.DB, user.id);
+  await maybeSyncPolicySchedule(c.env.DB, c.env.ASSETS, originOf(c), user.id);
   return c.html(await viewAccountPlans(c.env, user, c.req.query("msg") ?? ""));
 });
 
@@ -2111,6 +2111,8 @@ app.post("/settings/policy", async (c) => {
       nowTs(),
     )
     .run();
+  // 保存策略后立即补足条数并重排，不必等次日 0 点或 2 小时轮询
+  await syncPolicySchedule(c.env.DB, c.env.ASSETS, originOf(c), user.id);
   await audit(
     c,
     "修改发布策略",
@@ -2544,7 +2546,7 @@ app.post("/plans/reschedule", async (c) => {
     return c.redirect(`/queue?msg=${encodeURIComponent("没有未来待发布的计划可重排")}`, 303);
   }
   // 手动重排后同步策略签名，避免定时检查重复处理
-  await syncPolicySchedule(db, user.id);
+  await syncPolicySchedule(db, c.env.ASSETS, originOf(c), user.id);
   await audit(c, "重排待发布队列", `plans:${res.total}`, `调整 ${res.moved} 条`);
   const unchanged = res.total - res.moved;
   const msg =

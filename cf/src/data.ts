@@ -1501,8 +1501,10 @@ async function pendingPlansDifferFromPolicy(
  */
 export async function syncPolicySchedule(
   db: D1Database,
+  bucket: R2Bucket,
+  origin: string,
   userId: number,
-): Promise<{ changed: boolean; moved: number; reason: string }> {
+): Promise<{ changed: boolean; moved: number; added: number; reason: string }> {
   const now = nowTs();
   const policy = await getPublishPolicy(db, userId);
   const sig = policyScheduleSignature(policy);
@@ -1518,8 +1520,10 @@ export async function syncPolicySchedule(
   }
   if (!reason) {
     await db.prepare("UPDATE policy_sync SET checked_at=? WHERE user_id=?").bind(now, userId).run();
-    return { changed: false, moved: 0, reason: "" };
+    return { changed: false, moved: 0, added: 0, reason: "" };
   }
+  // 先按最新策略补足今天剩余 + 次日的计划条数，再统一重排时间
+  const added = await topUpPlanQuotas(db, bucket, origin, userId, policy);
   const res = await reschedulePendingPlans(db, userId, policy);
   await db
     .prepare(
@@ -1529,14 +1533,19 @@ export async function syncPolicySchedule(
     )
     .bind(userId, sig, now, now, now)
     .run();
-  return { changed: true, moved: res.moved, reason };
+  return { changed: true, moved: res.moved, added, reason };
 }
 
 /**
  * 每 2 小时检查一次策略与计划的差异（由客户端轮询/打开运营计划页触发，无独立定时器）。
  * 未到检查间隔时直接返回，最多每 2 小时执行一次重排检查。
  */
-export async function maybeSyncPolicySchedule(db: D1Database, userId: number): Promise<void> {
+export async function maybeSyncPolicySchedule(
+  db: D1Database,
+  bucket: R2Bucket,
+  origin: string,
+  userId: number,
+): Promise<void> {
   const row = await db
     .prepare("SELECT checked_at FROM policy_sync WHERE user_id=?")
     .bind(userId)
@@ -1546,11 +1555,256 @@ export async function maybeSyncPolicySchedule(db: D1Database, userId: number): P
     : 0;
   if (Number.isFinite(lastMs) && lastMs > 0 && Date.now() - lastMs < 2 * 3600_000) return;
   try {
-    const res = await syncPolicySchedule(db, userId);
-    if (res.changed) console.log("policy schedule synced", userId, res.reason, res.moved);
+    const res = await syncPolicySchedule(db, bucket, origin, userId);
+    if (res.changed) {
+      console.log("policy schedule synced", userId, res.reason, res.moved, res.added);
+    }
   } catch (err) {
     console.error("policy schedule sync failed", userId, err);
   }
+}
+
+interface PlanContentItem {
+  episode: Episode;
+  file: string;
+  epNo: number;
+  total: number;
+  epOrder: number;
+}
+
+async function loadAutoPlanContent(
+  db: D1Database,
+  bucket: R2Bucket,
+  userId: number,
+): Promise<PlanContentItem[]> {
+  const content: PlanContentItem[] = [];
+  const episodes = await db
+    .prepare("SELECT * FROM episodes WHERE user_id=? AND status='active' ORDER BY created_at, id")
+    .bind(userId)
+    .all<Episode>();
+  let epOrder = 0;
+  for (const ep of episodes.results) {
+    const files = await episodeVideoFiles(bucket, ep, userId);
+    files.forEach((file, i) => {
+      content.push({
+        episode: ep,
+        file,
+        epNo: Number(/\d+/.exec(file)?.[0] ?? i + 1),
+        total: files.length,
+        epOrder,
+      });
+    });
+    epOrder += 1;
+  }
+  return content;
+}
+
+interface PlanAccountRow extends AccountPlan {
+  account_name: string;
+  account_platform: string;
+  account_page_url: string | null;
+  account_created_at: string;
+  account_warmup_until: string | null;
+  t_stages: string | null;
+  t_scope: string | null;
+  t_drama_ids: string | null;
+  t_timezone: string | null;
+}
+
+/**
+ * 按当前策略补足「今天剩余时段 + 次日」的自动计划数量：
+ * 每日上限 = min(阶段条数, 策略每日上限/新号限额)，不会动已发布/发布中计划。
+ */
+export async function topUpPlanQuotas(
+  db: D1Database,
+  bucket: R2Bucket,
+  origin: string,
+  userId: number,
+  policy?: PublishPolicy,
+): Promise<number> {
+  const pol = policy ?? (await getPublishPolicy(db, userId));
+  const plans = await db
+    .prepare(
+      "SELECT ap.*, a.name AS account_name, a.platform AS account_platform, a.page_url AS account_page_url," +
+        " a.created_at AS account_created_at, a.warmup_until AS account_warmup_until," +
+        " t.stages AS t_stages, t.drama_scope AS t_scope, t.drama_ids AS t_drama_ids, t.timezone AS t_timezone" +
+        " FROM account_plans ap" +
+        " JOIN accounts a ON a.id=ap.account_id" +
+        " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
+        " WHERE ap.user_id=? AND ap.status='active' AND a.status='active'" +
+        " AND a.platform='facebook'",
+    )
+    .bind(userId)
+    .all<PlanAccountRow>();
+  if (!plans.results.length) return 0;
+
+  let content: PlanContentItem[] | null = null;
+  let created = 0;
+  const now = nowTs();
+  const gap = Math.max(1, Number(pol.interval_min) || 10);
+
+  for (const plan of plans.results) {
+    const warmup = (plan.account_warmup_until || "").replace(" ", "T").slice(0, 19);
+    if (warmup && Date.parse(`${warmup}+08:00`) > Date.now()) continue;
+    const tz = plan.template_id ? plan.t_timezone || "Asia/Shanghai" : "Asia/Shanghai";
+    const stages = plan.template_id ? plan.t_stages || plan.stages : plan.stages;
+    const scope = plan.template_id ? plan.t_scope || "all" : "all";
+    let dramaIds: number[] = [];
+    if (scope === "selected") {
+      try {
+        const parsed = JSON.parse(plan.template_id ? plan.t_drama_ids || "[]" : "[]");
+        if (Array.isArray(parsed)) dramaIds = parsed.map((v) => Number(v)).filter(Number.isFinite);
+      } catch {
+        dramaIds = [];
+      }
+    }
+    const account: Account = {
+      id: plan.account_id,
+      user_id: userId,
+      platform: plan.account_platform,
+      name: plan.account_name,
+      handle: null,
+      page_url: plan.account_page_url,
+      status: "active",
+      note: null,
+      created_at: plan.account_created_at,
+    } as Account;
+    const marketToday = tzDateStr(tz, 0);
+    const dates = [tzDateStr(tz, 1), marketToday];
+    let usedSet: Set<string> | null = null;
+    let pool: PlanContentItem[] | null = null;
+    let lastPostedId: number | null | undefined = undefined;
+
+    for (const target of dates) {
+      const cap = Math.min(
+        stageDaily(stages, planDayNo(plan.start_date, target)),
+        accountDailyLimitOn(pol, plan.account_created_at, target),
+      );
+      if (cap <= 0) continue;
+      const dayStart = marketSlotToBeijing(target, "00:00", tz);
+      const dayEnd = marketSlotToBeijing(addDateStr(target, 1), "00:00", tz);
+      const existingRow = await db
+        .prepare(
+          "SELECT COUNT(*) AS c FROM posts p JOIN plans pl ON p.plan_id=pl.id" +
+            " WHERE p.user_id=? AND p.account_id=? AND datetime(pl.scheduled_at)>=datetime(?) AND datetime(pl.scheduled_at)<datetime(?)",
+        )
+        .bind(userId, plan.account_id, dayStart, dayEnd)
+        .first<{ c: number }>();
+      let need = cap - Number(existingRow?.c ?? 0);
+      if (need <= 0) continue;
+      let notBefore = 0;
+      if (target === marketToday) {
+        const nowMinute = tzNowMinute(tz);
+        if (nowMinute < 0) continue;
+        notBefore = Math.ceil((nowMinute + 5) / 5) * 5;
+      }
+      const slots = planSlotsForCount(pol.windows, cap, gap, notBefore);
+      if (!slots.length) continue;
+      const existingPending = await db
+        .prepare(
+          "SELECT pl.scheduled_at FROM plans pl JOIN posts p ON p.plan_id=pl.id" +
+            " WHERE p.user_id=? AND p.account_id=? AND datetime(pl.scheduled_at)>=datetime(?)" +
+            " AND datetime(pl.scheduled_at)<datetime(?) AND datetime(pl.scheduled_at)>datetime(?)" +
+            " AND p.status IN ('draft','failed','processing')",
+        )
+        .bind(userId, plan.account_id, dayStart, dayEnd, now)
+        .all<{ scheduled_at: string }>();
+      const occupied = existingPending.results
+        .map((r) => clockMinuteOf(beijingToMarketText(r.scheduled_at, tz).slice(6)))
+        .filter((m) => m >= 0);
+      const freeSlots = slots.filter((slot) => {
+        const minute = clockMinuteOf(slot);
+        return minute >= 0 && !occupied.some((occ) => Math.abs(occ - minute) < gap);
+      });
+      const pickSlots = freeSlots.length >= need ? freeSlots.slice(0, need) : slots.slice(0, need);
+      if (!pickSlots.length) continue;
+      need = Math.min(need, pickSlots.length);
+
+      if (!content) content = await loadAutoPlanContent(db, bucket, userId);
+      if (!usedSet) {
+        const usedRows = await db
+          .prepare("SELECT episode_id, video_file FROM posts WHERE user_id=? AND account_id=?")
+          .bind(userId, plan.account_id)
+          .all<{ episode_id: number; video_file: string | null }>();
+        usedSet = new Set(usedRows.results.map((r) => `${r.episode_id}|${r.video_file ?? ""}`));
+      }
+      if (lastPostedId === undefined) {
+        const lastPosted = await db
+          .prepare("SELECT episode_id FROM posts WHERE user_id=? AND account_id=? ORDER BY id DESC LIMIT 1")
+          .bind(userId, plan.account_id)
+          .first<{ episode_id: number }>();
+        lastPostedId = lastPosted?.episode_id ?? null;
+      }
+      if (!pool) {
+        pool = scope === "selected"
+          ? content.filter((item) => dramaIds.includes(item.episode.id))
+          : content;
+      }
+      const ordered = lastPostedId
+        ? [...pool].sort((a, b) => {
+            const aLast = a.episode.id === lastPostedId ? 0 : 1;
+            const bLast = b.episode.id === lastPostedId ? 0 : 1;
+            return aLast - bLast || a.epOrder - b.epOrder || a.epNo - b.epNo;
+          })
+        : pool;
+      let added = 0;
+      for (const item of ordered) {
+        if (need <= 0) break;
+        if (usedSet.has(`${item.episode.id}|${item.file}`)) continue;
+        const slot = pickSlots[added];
+        if (!slot) break;
+        const scheduled = marketSlotToBeijing(target, slot, tz);
+        const note = `自动计划 ${target} ${slot}`;
+        const inserted = await db
+          .prepare(
+            "INSERT OR IGNORE INTO plans(user_id,episode_id,account_id,platform,scheduled_at,status,note,created_at)" +
+              " VALUES(?,?,?,?,?,'generated',?,?)",
+          )
+          .bind(userId, item.episode.id, plan.account_id, account.platform, scheduled, note, nowTs())
+          .run();
+        if (!inserted.meta.changes) continue;
+        const planId = Number(inserted.meta.last_row_id);
+        const promo = await ensureLink(db, account, item.episode, "episode", origin);
+        const appLink = await ensureLink(db, account, item.episode, "app", origin);
+        const copy = makeCopy(account.platform, item.episode, account, promo, appLink, item.epNo, item.total);
+        const postRes = await db
+          .prepare(
+            "INSERT INTO posts(user_id,plan_id,part,platform,account_id,episode_id,caption,first_comment," +
+              "link_url,video_file,status,source,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,'draft','account_plan',?)",
+          )
+          .bind(
+            userId,
+            planId,
+            item.epNo,
+            account.platform,
+            plan.account_id,
+            item.episode.id,
+            copy.caption,
+            copy.first_comment,
+            copy.link,
+            item.file,
+            nowTs(),
+          )
+          .run();
+        await applyPostTracking(db, {
+          postId: Number(postRes.meta.last_row_id ?? 0),
+          userId,
+          platform: account.platform,
+          episode: item.episode,
+          account,
+          promo,
+          appLink,
+          part: item.epNo,
+          total: item.total,
+        });
+        usedSet.add(`${item.episode.id}|${item.file}`);
+        created += 1;
+        added += 1;
+        need -= 1;
+      }
+    }
+  }
+  return created;
 }
 
 /**
