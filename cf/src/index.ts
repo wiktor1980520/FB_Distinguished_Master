@@ -365,6 +365,8 @@ const FB_BOGUS_NAMES = new Set([
   "首頁", "首页", "通知", "notifications", "messenger", "log in", "login",
 ]);
 const FB_AVATAR_SUFFIX = /\s*(?:的)?(?:大頭貼照|大頭貼|頭像|头像|相片|個人大頭貼|profile picture)\s*$/i;
+/** 头像/相册类链接不是公共主页，登记时直接跳过。 */
+const FB_AVATAR_URL = /\/photos?\/|photo\.php|[?&]sk=photos?\b|\/media\/|\/picture\//i;
 
 /** 清理 FB 名称：去掉头像链接后缀；界面文案（如「管理專頁」）返回空，避免覆盖正确名称。 */
 function cleanFbAccountName(raw: string): string {
@@ -793,6 +795,9 @@ app.post("/api/accounts/upsert", async (c) => {
   const handle = (body.handle ?? "").trim();
   const externalId = (body.external_id ?? "").trim();
   const pageUrl = normalizeProfileUrl(body.page_url ?? "");
+  if (FB_AVATAR_URL.test((body.page_url ?? "").trim())) {
+    return c.json({ ok: true, skipped: true, error: "头像/相册链接不是公共主页" });
+  }
   if (!name && !pageUrl) return c.json({ error: "缺少主页名称或 URL" }, 400);
 
   const db = c.env.DB;

@@ -46,7 +46,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-19.2"
+CLIENT_VERSION = "2026-12-19.3"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -1565,6 +1565,19 @@ def _clean_fb_name(name: str) -> str:
             break
         text = stripped
     return text
+
+
+_FB_AVATAR_URL_RE = re.compile(
+    r"(?:/photos?/|photo\.php|\bsk=photos?\b|/media/|/picture/)", re.I
+)
+
+
+def _is_avatar_url(url: str) -> bool:
+    """头像/相册类链接不是公共主页，不能当账号发布。"""
+    text = (url or "").strip()
+    if not text:
+        return False
+    return bool(_FB_AVATAR_URL_RE.search(text))
 
 
 def _detect_managed_pages(page, personal_url: str = "") -> dict:
@@ -3299,6 +3312,8 @@ class App:
         for acct in accounts:
             url = (acct.get("page_url") or "").strip()
             if not url:
+                continue
+            if str(acct.get("status") or "") == "ignored" or _is_avatar_url(url):
                 skipped += 1
                 continue
             payload = {
@@ -3390,6 +3405,8 @@ class App:
         accounts = [
             a for a in list_accounts_local()
             if str(a.get("platform") or "") in ("facebook", "facebook_page", "facebook_profile")
+            and str(a.get("status") or "") != "ignored"
+            and not _is_avatar_url(str(a.get("page_url") or ""))
         ]
         by_path: dict = {}
         for acct in accounts:
@@ -3428,6 +3445,22 @@ class App:
                 except Exception as exc:
                     self.log(f"[工作流] 复制主页环境失败 {acct.get('name') or acct_id}：{exc}")
 
+    def _sanitize_local_accounts(self) -> None:
+        """清理历史误登记：名字去掉头像后缀，头像/相册链接不当公共主页。"""
+        for acct in list_accounts_local():
+            if str(acct.get("platform") or "") not in ("facebook", "facebook_page"):
+                continue
+            acct_id = int(acct.get("id") or 0)
+            name = str(acct.get("name") or "")
+            url = str(acct.get("page_url") or "")
+            clean = _clean_fb_name(name)
+            if clean and clean != name:
+                update_account_name_local(acct_id, clean)
+                self.log(f"[FB] 账号名称已清洗：{name} → {clean}")
+            if _is_avatar_url(url) and str(acct.get("status") or "") != "ignored":
+                set_account_status(acct_id, "ignored", "头像/相册链接，不是公共主页")
+                self.log(f"[FB] 已忽略非主页账号：{clean or name}（{url}）")
+
     def _maybe_fix_agent_profiles(self) -> None:
         """空闲时定期校正环境目录，修复历史版本留下的共用环境。"""
         if self._agent_active_slots() > 0:
@@ -3443,6 +3476,10 @@ class App:
 
     def _agent_loop(self) -> None:
         if self.role == "publish":
+            try:
+                self._sanitize_local_accounts()
+            except Exception as exc:
+                self.log(f"[FB] 清理历史误登记账号失败：{exc}")
             try:
                 self._prepare_agent_profiles()
             except Exception as exc:
