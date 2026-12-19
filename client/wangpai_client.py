@@ -46,7 +46,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-19.3"
+CLIENT_VERSION = "2026-12-19.4"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -3530,6 +3530,19 @@ class App:
         with self._agent_state_lock:
             self._agent_account_next[account_id] = time.time() + wait
 
+    def _note_outside_window(self) -> None:
+        """当前不在发布时段时给出可见提示（半小时最多一次），避免被误认为卡住。"""
+        now = time.time()
+        if now < getattr(self, "_outside_notice_next_at", 0.0):
+            self.set_status("工作流：当前不在发布时段，等待窗口开启")
+            return
+        self._outside_notice_next_at = now + 1800
+        self.log(
+            "[工作流] 当前不在发布时段（市场当地 08:00-24:00），"
+            "客户端会每 5 分钟自动检查，窗口开启后继续发布"
+        )
+        self.set_status("工作流：当前不在发布时段，等待窗口开启")
+
     def _agent_tick(self) -> None:
         if self.role != "publish":
             return
@@ -3589,7 +3602,11 @@ class App:
             return
         jobs = res.get("jobs") or []
         if not jobs:
-            self._agent_next_at = now + (300 if res.get("reason") == "outside_window" else 10)
+            if res.get("reason") == "outside_window":
+                self._agent_next_at = now + 300
+                self._note_outside_window()
+            else:
+                self._agent_next_at = now + 10
             self.ui(self._update_agent_status)
             return
         self._agent_next_at = 0.0
