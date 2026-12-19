@@ -1419,7 +1419,7 @@ export async function generatePlanPosts(
   let created = 0;
 
   for (const plan of plans.results) {
-    // 新建主页的冷却期（默认 24 小时）内不排任何帖子
+    // 新建主页的启动冷却期（4–8 小时）内不排任何帖子
     const warmup = (plan.account_warmup_until || "").replace(" ", "T").slice(0, 19);
     if (warmup && Date.parse(`${warmup}+08:00`) > Date.now()) continue;
     const tz = plan.template_id ? plan.t_timezone || "Asia/Shanghai" : "Asia/Shanghai";

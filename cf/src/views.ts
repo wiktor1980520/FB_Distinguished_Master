@@ -874,7 +874,7 @@ main.dash-main [style*="font-size:12px"]{font-size:15px!important}
 </div>
 <div class="card">
   <h2>主页创建</h2>
-  <div class="muted" style="font-size:12px;margin-bottom:8px">个人号绑定本机后自动排队建公共主页；触发验证码会停下等人工，建页成功后自动挂默认运营计划模板并冷却 24 小时。</div>
+  <div class="muted" style="font-size:12px;margin-bottom:8px">个人号绑定本机后自动排队建公共主页；触发验证码会停下等人工，建页成功后自动挂默认运营计划模板并冷却 4–8 小时。</div>
   <table><thead><tr><th>个人号</th><th>目标主页</th><th>状态</th><th>尝试</th><th>时间</th><th>说明</th></tr></thead>
   <tbody>${pageJobRows}</tbody></table>
 </div>
@@ -2462,7 +2462,7 @@ export async function viewPageJobs(env: Env, user: User, msg = ""): Promise<stri
   const body =
     `<div class="card">
   <h1>主页创建</h1>
-  <div class="sub">个人号 → 自动创建公共主页 → 自动挂默认运营计划模板（默认计划（全部剧集））→ 冷却 24 小时后开始发布。</div>
+  <div class="sub">个人号 → 自动创建公共主页 → 自动挂默认运营计划模板（默认计划（全部剧集））→ 冷却 4–8 小时后开始发布。</div>
   ${msg ? `<div class="tag" style="margin-top:8px">${e(msg)}</div>` : ""}
   <div class="kpis" style="margin-top:12px">
     <div class="kpi"><div class="label">进行中</div><div class="val${pending ? " warn" : " zero"}">${pending}</div></div>

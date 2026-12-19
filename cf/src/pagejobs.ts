@@ -16,7 +16,8 @@ import {
 export const PAGE_CATEGORY = "Entertainment";
 export const PAGE_TZ = "America/New_York";
 const PAGE_WINDOW = "10:00-20:00";
-const WARMUP_HOURS = 24;
+const WARMUP_MIN_HOURS = 4;
+const WARMUP_MAX_HOURS = 8;
 const MAX_ATTEMPTS = 3;
 const GLOBAL_DAILY_PAGES = 3;
 const DAILY_PER_ACCOUNT = 1;
@@ -294,7 +295,10 @@ export async function settlePageCreated(
   const url = normalizePageUrl(rawUrl);
   if (!url) return null;
   const now = nowTs();
-  const warmupUntil = new Date(Date.now() + 8 * 3600_000 + WARMUP_HOURS * 3600_000)
+  // 新主页启动冷却随机 4–8 小时，避免所有新页同一时刻开跑
+  const warmupHours =
+    WARMUP_MIN_HOURS + Math.floor(Math.random() * (WARMUP_MAX_HOURS - WARMUP_MIN_HOURS + 1));
+  const warmupUntil = new Date(Date.now() + 8 * 3600_000 + warmupHours * 3600_000)
     .toISOString()
     .slice(0, 19)
     .replace("T", " ");
