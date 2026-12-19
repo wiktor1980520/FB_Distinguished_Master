@@ -2541,6 +2541,84 @@ app.post("/plans/:id/schedule", async (c) => {
   );
 });
 
+/** 把指定用户的失败帖子重置为待发布：清空错误与租约，并把计划时间改到当前。 */
+async function retryFailedPosts(
+  db: D1Database,
+  userId: number,
+  planId?: number,
+): Promise<{ reset: number; plans: number }> {
+  const scope = planId ? " AND plan_id=?" : "";
+  const binds = planId ? [userId, planId] : [userId];
+  const failed = await db
+    .prepare(`SELECT DISTINCT plan_id FROM posts WHERE user_id=? AND status='failed'${scope}`)
+    .bind(...binds)
+    .all<{ plan_id: number }>();
+  const planIds = failed.results.map((r) => Number(r.plan_id)).filter((n) => Number.isFinite(n));
+  if (!planIds.length) return { reset: 0, plans: 0 };
+  const reset = await db
+    .prepare(
+      `UPDATE posts SET status='draft', error='', lease_until='' WHERE user_id=? AND status='failed'${scope}`,
+    )
+    .bind(...binds)
+    .run();
+  const when = tsPlusMinutes(1);
+  for (const id of planIds) {
+    await db
+      .prepare("UPDATE plans SET scheduled_at=? WHERE user_id=? AND id=? AND status<>'published'")
+      .bind(when, userId, id)
+      .run();
+  }
+  // 清除账号暂停与连续失败计数，让客户端下一轮就能领取
+  const placeholders = planIds.map(() => "?").join(",");
+  const accounts = await db
+    .prepare(`SELECT DISTINCT account_id FROM plans WHERE user_id=? AND id IN (${placeholders})`)
+    .bind(userId, ...planIds)
+    .all<{ account_id: number }>();
+  for (const row of accounts.results) {
+    await db
+      .prepare("UPDATE accounts SET paused_until='', fail_streak=0 WHERE user_id=? AND id=?")
+      .bind(userId, Number(row.account_id))
+      .run();
+  }
+  return { reset: Number(reset.meta.changes ?? 0), plans: planIds.length };
+}
+
+/** 单条计划重发：仅重置该计划下失败的帖子。 */
+app.post("/plans/:id/retry-failed", async (c) => {
+  const db = c.env.DB;
+  const user = c.get("user");
+  const id = Number(c.req.param("id"));
+  if (!Number.isFinite(id) || id <= 0) {
+    return c.redirect(`/queue?msg=${encodeURIComponent("计划 ID 无效")}`, 303);
+  }
+  const res = await retryFailedPosts(db, user.id, id);
+  if (!res.reset) {
+    return c.redirect(`/queue?msg=${encodeURIComponent("该计划下没有失败的帖子")}`, 303);
+  }
+  await audit(c, "重发失败帖子", `plan#${id}`, `${res.reset} 条`);
+  return c.redirect(
+    `/queue?msg=${encodeURIComponent(`已重置 ${res.reset} 条失败帖子为待发布，客户端下一轮会自动领取`)}`,
+    303,
+  );
+});
+
+/** 批量重发：重置当前用户全部失败帖子。 */
+app.post("/plans/retry-failed-all", async (c) => {
+  const db = c.env.DB;
+  const user = c.get("user");
+  const res = await retryFailedPosts(db, user.id);
+  if (!res.reset) {
+    return c.redirect(`/queue?msg=${encodeURIComponent("没有失败的帖子")}`, 303);
+  }
+  await audit(c, "批量重发失败帖子", `plans:${res.plans}`, `${res.reset} 条`);
+  return c.redirect(
+    `/queue?msg=${encodeURIComponent(
+      `已重置 ${res.reset} 条失败帖子（涉及 ${res.plans} 条计划）为待发布，客户端下一轮会自动领取`,
+    )}`,
+    303,
+  );
+});
+
 /** 一键重排：按当前发布策略窗口/间隔与各账号时区，重新分配未来未发布计划的发布时间。 */
 app.post("/plans/reschedule", async (c) => {
   const db = c.env.DB;

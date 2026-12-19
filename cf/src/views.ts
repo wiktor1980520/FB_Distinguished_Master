@@ -1318,6 +1318,7 @@ export async function viewQueue(env: Env, user: User, note = ""): Promise<string
       " (SELECT COUNT(*) FROM posts x WHERE x.plan_id=p.id) AS post_parts," +
       " (SELECT COUNT(*) FROM posts x WHERE x.plan_id=p.id" +
       "   AND x.status IN ('published','processing','duplicate')) AS locked_parts," +
+      " (SELECT COUNT(*) FROM posts x WHERE x.plan_id=p.id AND x.status='failed') AS failed_parts," +
       " (SELECT group_concat(x.video_file, ',') FROM posts x WHERE x.plan_id=p.id) AS post_files" +
       " FROM plans p JOIN accounts a ON p.account_id=a.id JOIN episodes e ON p.episode_id=e.id" +
       " WHERE p.user_id=? ORDER BY p.scheduled_at DESC, p.id DESC",
@@ -1331,6 +1332,7 @@ export async function viewQueue(env: Env, user: User, note = ""): Promise<string
       post_status: string | null;
       post_parts: number;
       locked_parts: number;
+      failed_parts: number;
       post_files: string | null;
     }
   >();
@@ -1350,7 +1352,13 @@ export async function viewQueue(env: Env, user: User, note = ""): Promise<string
       : `<form method="post" action="/plans/${p.id}/schedule" style="display:inline-flex;gap:4px;align-items:center">` +
         `<input type="datetime-local" name="scheduled_at" value="${e(datetimeLocalValue(p.scheduled_at))}" style="width:186px" required>` +
         `<button class="btn sm" type="submit">改时间</button></form> `;
-    const action = (p.post_status
+    const retryFailed =
+      Number(p.failed_parts || 0) > 0
+        ? `<form method="post" action="/plans/${p.id}/retry-failed" style="display:inline"` +
+          ` onsubmit="return confirm('立即重发这条计划下失败的帖子？计划时间会改为当前时间。')">` +
+          `<button class="btn sm danger" type="submit">重发失败 ${p.failed_parts} 条</button></form> `
+        : "";
+    const action = retryFailed + (p.post_status
       ? `<a class="btn sm" href="/package">查看文案</a> ` +
         `<form method="post" action="/plans/${p.id}/regenerate" style="display:inline">` +
         `<button class="btn sm" type="submit">重新生成</button></form> ` +
@@ -1380,6 +1388,12 @@ export async function viewQueue(env: Env, user: User, note = ""): Promise<string
       `<td>${statusBadge(p.post_status ?? p.status)}</td><td>${action}</td></tr>`;
   }
   if (!rows) rows = '<tr><td colspan="6" class="muted">暂无计划。</td></tr>';
+  const failedTotal = plans.results.reduce((sum, p) => sum + Number(p.failed_parts || 0), 0);
+  const retryAllBtn =
+    failedTotal > 0
+      ? `<form method="post" action="/plans/retry-failed-all" onsubmit="return confirm('立即重发全部失败的帖子？相关计划时间会改为当前时间。')">` +
+        `<button class="btn danger" type="submit">重发全部失败（${failedTotal} 条）</button></form>`
+      : "";
 
   const accounts = await env.DB.prepare(
     "SELECT id, platform, name FROM accounts WHERE user_id=? AND status='active'" +
@@ -1410,6 +1424,7 @@ ${aiNote}
   <form method="post" action="/plans/reschedule" onsubmit="return confirm('按当前发布窗口、间隔和各账号时区重新编排未来未发布计划的发布时间？已发布、发布中计划不受影响。')">
     <button class="btn primary" type="submit">重排待发布队列</button>
   </form>
+  ${retryAllBtn}
   <span class="muted" style="font-size:13px">保持每条计划原有日期和数量，按发布窗口、间隔与账号时区重新分配当天时间；已发布、发布中计划不参与。</span>
 </div>
 <div class="card">
