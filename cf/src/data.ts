@@ -1364,6 +1364,195 @@ export function planSlotsForCount(
   return evenWindowSlots(usable, count);
 }
 
+/** 影响自动排期的时间/数量策略签名；签名变化即视为需要重排。 */
+export function policyScheduleSignature(policy: PublishPolicy): string {
+  return JSON.stringify([
+    policy.windows,
+    policy.daily_limit,
+    policy.interval_min,
+    policy.new_account_days,
+    policy.new_account_daily,
+  ]);
+}
+
+const clockMinuteOf = (hhmm: string): number => {
+  const m = /^(\d{1,2}):(\d{2})$/.exec((hhmm || "").trim());
+  return m ? Number(m[1]) * 60 + Number(m[2]) : -1;
+};
+
+/** 判断市场墙钟时间是否落在发布策略窗口内。 */
+export function clockInPolicyWindows(windows: string, minute: number): boolean {
+  const segs = windowSegments(windows);
+  if (!segs.length) return true;
+  return segs.some((s) => minute >= s.start && minute < s.end);
+}
+
+/** 未来待发布计划（未发布/发布中/重复）的查询，供重排与策略差异检查复用。 */
+async function futurePendingPlans(db: D1Database, userId: number, now: string) {
+  return db
+    .prepare(
+      "SELECT pl.id, pl.account_id, pl.scheduled_at," +
+        " COALESCE(t.timezone, ap.timezone, 'Asia/Shanghai') AS tz" +
+        " FROM plans pl" +
+        " JOIN accounts a ON a.id=pl.account_id AND a.user_id=pl.user_id" +
+        " LEFT JOIN account_plans ap ON ap.account_id=pl.account_id AND ap.user_id=pl.user_id" +
+        " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
+        " WHERE pl.user_id=? AND pl.status<>'published'" +
+        " AND datetime(pl.scheduled_at)>datetime(?)" +
+        " AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.user_id=pl.user_id AND p.plan_id=pl.id" +
+        "   AND p.status IN ('published','processing','duplicate'))" +
+        " ORDER BY pl.scheduled_at, pl.id",
+    )
+    .bind(userId, now)
+    .all<{ id: number; account_id: number; scheduled_at: string; tz: string }>();
+}
+
+/** 按当前策略重排未来未发布计划的发布时间（保持账号、日期和条数不变）。 */
+export async function reschedulePendingPlans(
+  db: D1Database,
+  userId: number,
+  policy: PublishPolicy,
+): Promise<{ total: number; moved: number }> {
+  const now = nowTs();
+  const gap = Math.max(1, Number(policy.interval_min) || 10);
+  const rows = await futurePendingPlans(db, userId, now);
+  if (!rows.results.length) return { total: 0, moved: 0 };
+  interface RescheduleGroup {
+    tz: string;
+    date: string;
+    items: Array<{ id: number; scheduled_at: string }>;
+  }
+  const groups = new Map<string, RescheduleGroup>();
+  for (const row of rows.results) {
+    const tz = row.tz || "Asia/Shanghai";
+    const date = beijingToMarketDate(row.scheduled_at, tz);
+    const key = `${row.account_id}|${tz}|${date}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { tz, date, items: [] };
+      groups.set(key, group);
+    }
+    group.items.push({ id: row.id, scheduled_at: row.scheduled_at });
+  }
+  let moved = 0;
+  for (const group of groups.values()) {
+    const marketToday = tzDateStr(group.tz, 0);
+    if (group.date < marketToday) continue;
+    let notBefore = 0;
+    if (group.date === marketToday) {
+      const nowMinute = tzNowMinute(group.tz);
+      if (nowMinute < 0) continue;
+      // 当天只使用当前时刻之后的窗口，并留 5 分钟余量
+      notBefore = Math.ceil((nowMinute + 5) / 5) * 5;
+    }
+    const slots = planSlotsForCount(policy.windows, group.items.length, gap, notBefore);
+    if (!slots.length) continue;
+    for (let i = 0; i < group.items.length && i < slots.length; i++) {
+      const item = group.items[i];
+      const when = marketSlotToBeijing(group.date, slots[i], group.tz);
+      if (!when) continue;
+      if ((item.scheduled_at || "").slice(0, 16) === when.slice(0, 16)) continue;
+      await db
+        .prepare("UPDATE plans SET scheduled_at=? WHERE user_id=? AND id=?")
+        .bind(when, userId, item.id)
+        .run();
+      moved += 1;
+    }
+  }
+  return { total: rows.results.length, moved };
+}
+
+/** 检查未来待发布计划是否已偏离当前策略（时间在窗口外，或同账号相邻间隔不足）。 */
+async function pendingPlansDifferFromPolicy(
+  db: D1Database,
+  userId: number,
+  policy: PublishPolicy,
+): Promise<boolean> {
+  const rows = await futurePendingPlans(db, userId, nowTs());
+  if (!rows.results.length) return false;
+  const gap = Math.max(1, Number(policy.interval_min) || 10);
+  const byGroup = new Map<string, number[]>();
+  for (const row of rows.results) {
+    const tz = row.tz || "Asia/Shanghai";
+    const date = beijingToMarketDate(row.scheduled_at, tz);
+    const text = beijingToMarketText(row.scheduled_at, tz);
+    const minute = clockMinuteOf(text.slice(6));
+    if (minute < 0 || !clockInPolicyWindows(policy.windows, minute)) return true;
+    const key = `${row.account_id}|${tz}|${date}`;
+    let list = byGroup.get(key);
+    if (!list) {
+      list = [];
+      byGroup.set(key, list);
+    }
+    list.push(minute);
+  }
+  for (const list of byGroup.values()) {
+    list.sort((a, b) => a - b);
+    for (let i = 1; i < list.length; i++) {
+      if (list[i] - list[i - 1] < gap) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 每 2 小时执行一次的策略同步：策略签名变化或现有计划偏离策略时，按当前策略重排未来待发布计划。
+ * 计划数量仍由每日自动排期按阶段生成，这里只调整时间分布。
+ */
+export async function syncPolicySchedule(
+  db: D1Database,
+  userId: number,
+): Promise<{ changed: boolean; moved: number; reason: string }> {
+  const now = nowTs();
+  const policy = await getPublishPolicy(db, userId);
+  const sig = policyScheduleSignature(policy);
+  const state = await db
+    .prepare("SELECT policy_sig FROM policy_sync WHERE user_id=?")
+    .bind(userId)
+    .first<{ policy_sig: string }>();
+  let reason = "";
+  if (!state || state.policy_sig !== sig) {
+    reason = "策略已变更";
+  } else if (await pendingPlansDifferFromPolicy(db, userId, policy)) {
+    reason = "计划偏离策略";
+  }
+  if (!reason) {
+    await db.prepare("UPDATE policy_sync SET checked_at=? WHERE user_id=?").bind(now, userId).run();
+    return { changed: false, moved: 0, reason: "" };
+  }
+  const res = await reschedulePendingPlans(db, userId, policy);
+  await db
+    .prepare(
+      "INSERT INTO policy_sync(user_id,policy_sig,last_reschedule_at,checked_at,updated_at)" +
+        " VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET policy_sig=excluded.policy_sig," +
+        " last_reschedule_at=excluded.last_reschedule_at, checked_at=excluded.checked_at, updated_at=excluded.updated_at",
+    )
+    .bind(userId, sig, now, now, now)
+    .run();
+  return { changed: true, moved: res.moved, reason };
+}
+
+/**
+ * 每 2 小时检查一次策略与计划的差异（由客户端轮询/打开运营计划页触发，无独立定时器）。
+ * 未到检查间隔时直接返回，最多每 2 小时执行一次重排检查。
+ */
+export async function maybeSyncPolicySchedule(db: D1Database, userId: number): Promise<void> {
+  const row = await db
+    .prepare("SELECT checked_at FROM policy_sync WHERE user_id=?")
+    .bind(userId)
+    .first<{ checked_at: string }>();
+  const lastMs = row?.checked_at
+    ? Date.parse(`${row.checked_at.replace(" ", "T")}+08:00`)
+    : 0;
+  if (Number.isFinite(lastMs) && lastMs > 0 && Date.now() - lastMs < 2 * 3600_000) return;
+  try {
+    const res = await syncPolicySchedule(db, userId);
+    if (res.changed) console.log("policy schedule synced", userId, res.reason, res.moved);
+  } catch (err) {
+    console.error("policy schedule sync failed", userId, err);
+  }
+}
+
 /**
  * 为每个启用中的账号计划生成「次日」任务：按剧集顺序追更，定额受阶段与策略双重约束。
  * 通过 last_generated 保证每个计划每天只生成一次；帖子 source='account_plan'。

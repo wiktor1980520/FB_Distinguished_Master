@@ -10,7 +10,6 @@ import {
   PUBLISH_TIMEZONES,
   accountDailyLimit,
   assetFolder,
-  beijingToMarketDate,
   computeStats,
   detectLanguage,
   ensureAccountPlans,
@@ -22,14 +21,13 @@ import {
   generateTodayPosts,
   markPlanPublished,
   markPostPublished,
-  marketSlotToBeijing,
+  maybeSyncPolicySchedule,
   nowTs,
-  planSlotsForCount,
   publishPost,
   publishPlan,
+  reschedulePendingPlans,
+  syncPolicySchedule,
   todayStr,
-  tzDateStr,
-  tzNowMinute,
 } from "./data";
 import {
   ClientCred,
@@ -945,6 +943,8 @@ app.get("/api/agent/jobs", async (c) => {
   await touchClient(c, client);
   // 每天首次轮询时生成次日账号计划任务（幂等，不阻塞领取）
   await generatePlanPosts(c.env.DB, c.env.ASSETS, originOf(c), user.id);
+  // 每 2 小时检查一次策略与现有计划的差异，不一致则自动重排
+  await maybeSyncPolicySchedule(c.env.DB, user.id);
   const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 1) || 1, 5));
   const requestedDaily = Math.max(0, Math.min(Number(c.req.query("daily") ?? 0) || 0, 50));
   const policy = await getPublishPolicy(c.env.DB, user.id);
@@ -1749,6 +1749,7 @@ app.get("/accounts", async (c) => c.html(await viewAccounts(c.env, c.get("user")
 app.get("/account-plans", async (c) => {
   const user = c.get("user");
   await generatePlanPosts(c.env.DB, c.env.ASSETS, originOf(c), user.id);
+  await maybeSyncPolicySchedule(c.env.DB, user.id);
   return c.html(await viewAccountPlans(c.env, user, c.req.query("msg") ?? ""));
 });
 
@@ -2537,76 +2538,19 @@ app.post("/plans/:id/schedule", async (c) => {
 app.post("/plans/reschedule", async (c) => {
   const db = c.env.DB;
   const user = c.get("user");
-  const now = nowTs();
   const policy = await getPublishPolicy(db, user.id);
-  const gap = Math.max(1, Number(policy.interval_min) || 10);
-  const rows = await db
-    .prepare(
-      "SELECT pl.id, pl.account_id, pl.scheduled_at," +
-        " COALESCE(t.timezone, ap.timezone, 'Asia/Shanghai') AS tz" +
-        " FROM plans pl" +
-        " JOIN accounts a ON a.id=pl.account_id AND a.user_id=pl.user_id" +
-        " LEFT JOIN account_plans ap ON ap.account_id=pl.account_id AND ap.user_id=pl.user_id" +
-        " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
-        " WHERE pl.user_id=? AND pl.status<>'published'" +
-        " AND datetime(pl.scheduled_at)>datetime(?)" +
-        " AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.user_id=pl.user_id AND p.plan_id=pl.id" +
-        "   AND p.status IN ('published','processing','duplicate'))" +
-        " ORDER BY pl.scheduled_at, pl.id",
-    )
-    .bind(user.id, now)
-    .all<{ id: number; account_id: number; scheduled_at: string; tz: string }>();
-  if (!rows.results.length) {
+  const res = await reschedulePendingPlans(db, user.id, policy);
+  if (!res.total) {
     return c.redirect(`/queue?msg=${encodeURIComponent("没有未来待发布的计划可重排")}`, 303);
   }
-  interface RescheduleGroup {
-    tz: string;
-    date: string;
-    items: Array<{ id: number; scheduled_at: string }>;
-  }
-  const groups = new Map<string, RescheduleGroup>();
-  for (const row of rows.results) {
-    const tz = row.tz || "Asia/Shanghai";
-    const date = beijingToMarketDate(row.scheduled_at, tz);
-    const key = `${row.account_id}|${tz}|${date}`;
-    let group = groups.get(key);
-    if (!group) {
-      group = { tz, date, items: [] };
-      groups.set(key, group);
-    }
-    group.items.push({ id: row.id, scheduled_at: row.scheduled_at });
-  }
-  let moved = 0;
-  for (const group of groups.values()) {
-    const marketToday = tzDateStr(group.tz, 0);
-    if (group.date < marketToday) continue;
-    let notBefore = 0;
-    if (group.date === marketToday) {
-      const nowMinute = tzNowMinute(group.tz);
-      if (nowMinute < 0) continue;
-      // 当天只使用当前时刻之后的窗口，并留 5 分钟余量
-      notBefore = Math.ceil((nowMinute + 5) / 5) * 5;
-    }
-    const slots = planSlotsForCount(policy.windows, group.items.length, gap, notBefore);
-    if (!slots.length) continue;
-    for (let i = 0; i < group.items.length && i < slots.length; i++) {
-      const item = group.items[i];
-      const when = marketSlotToBeijing(group.date, slots[i], group.tz);
-      if (!when) continue;
-      if ((item.scheduled_at || "").slice(0, 16) === when.slice(0, 16)) continue;
-      await db
-        .prepare("UPDATE plans SET scheduled_at=? WHERE user_id=? AND id=?")
-        .bind(when, user.id, item.id)
-        .run();
-      moved += 1;
-    }
-  }
-  await audit(c, "重排待发布队列", `plans:${rows.results.length}`, `调整 ${moved} 条`);
-  const unchanged = rows.results.length - moved;
+  // 手动重排后同步策略签名，避免定时检查重复处理
+  await syncPolicySchedule(db, user.id);
+  await audit(c, "重排待发布队列", `plans:${res.total}`, `调整 ${res.moved} 条`);
+  const unchanged = res.total - res.moved;
   const msg =
     unchanged > 0
-      ? `已重排 ${moved} 条未来待发布计划（${unchanged} 条时间不变或窗口已过）`
-      : `已重排 ${moved} 条未来待发布计划`;
+      ? `已重排 ${res.moved} 条未来待发布计划（${unchanged} 条时间不变或窗口已过）`
+      : `已重排 ${res.moved} 条未来待发布计划`;
   return c.redirect(`/queue?msg=${encodeURIComponent(msg)}`, 303);
 });
 
