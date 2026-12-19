@@ -10,6 +10,7 @@ import {
   PUBLISH_TIMEZONES,
   accountDailyLimit,
   assetFolder,
+  beijingToMarketDate,
   computeStats,
   detectLanguage,
   ensureAccountPlans,
@@ -21,10 +22,14 @@ import {
   generateTodayPosts,
   markPlanPublished,
   markPostPublished,
+  marketSlotToBeijing,
   nowTs,
+  planSlotsForCount,
   publishPost,
   publishPlan,
   todayStr,
+  tzDateStr,
+  tzNowMinute,
 } from "./data";
 import {
   ClientCred,
@@ -1925,7 +1930,7 @@ app.get("/episodes/:id", async (c) => {
 app.get("/queue", async (c) => {
   const added = c.req.query("ai_added");
   const warn = c.req.query("ai_warn") ?? "";
-  let note = "";
+  let note = c.req.query("msg") ?? "";
   if (added !== undefined) {
     note = `AI 规划完成：新增 ${Number(added) || 0} 条计划并生成文案。`;
     if (warn) note += ` ${warn}`;
@@ -2483,6 +2488,126 @@ app.post("/plans/add", async (c) => {
     .bind(user.id, eid, aid, account.platform, `${date} ${time}`, "planned", "", nowTs())
     .run();
   return c.redirect("/queue", 303);
+});
+
+/** 单条计划改时间：仅允许尚未发布/发布中的计划。 */
+app.post("/plans/:id/schedule", async (c) => {
+  const db = c.env.DB;
+  const user = c.get("user");
+  const id = Number(c.req.param("id"));
+  const f = await formReader(c);
+  if (!Number.isFinite(id) || id <= 0) {
+    return c.redirect(`/queue?msg=${encodeURIComponent("计划 ID 无效")}`, 303);
+  }
+  const raw = f("scheduled_at").trim().replace("T", " ");
+  const m = /^(\d{4}-\d{2}-\d{2}) (\d{2}):(\d{2})(?::(\d{2}))?$/.exec(raw);
+  const when = m ? `${m[1]} ${m[2]}:${m[3]}:${m[4] ?? "00"}` : "";
+  if (!m || !Number.isFinite(Date.parse(`${m[1]}T${m[2]}:${m[3]}:00+08:00`))) {
+    return c.redirect(`/queue?msg=${encodeURIComponent("时间格式无效，请重新选择")}`, 303);
+  }
+  const plan = await db
+    .prepare("SELECT * FROM plans WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<Plan>();
+  if (!plan) {
+    return c.redirect(`/queue?msg=${encodeURIComponent("计划不存在")}`, 303);
+  }
+  const locked = await db
+    .prepare(
+      "SELECT 1 AS x FROM posts WHERE user_id=? AND plan_id=?" +
+        " AND status IN ('published','processing','duplicate') LIMIT 1",
+    )
+    .bind(user.id, id)
+    .first();
+  if (locked || plan.status === "published") {
+    return c.redirect(`/queue?msg=${encodeURIComponent("已发布或发布中的计划不能改时间")}`, 303);
+  }
+  await db
+    .prepare("UPDATE plans SET scheduled_at=? WHERE user_id=? AND id=?")
+    .bind(when, user.id, id)
+    .run();
+  await audit(c, "修改计划时间", `plan#${id}`, `${plan.scheduled_at} → ${when}`);
+  return c.redirect(
+    `/queue?msg=${encodeURIComponent(`计划时间已改为 ${when.slice(0, 16)}`)}`,
+    303,
+  );
+});
+
+/** 一键重排：按当前发布策略窗口/间隔与各账号时区，重新分配未来未发布计划的发布时间。 */
+app.post("/plans/reschedule", async (c) => {
+  const db = c.env.DB;
+  const user = c.get("user");
+  const now = nowTs();
+  const policy = await getPublishPolicy(db, user.id);
+  const gap = Math.max(1, Number(policy.interval_min) || 10);
+  const rows = await db
+    .prepare(
+      "SELECT pl.id, pl.account_id, pl.scheduled_at," +
+        " COALESCE(t.timezone, ap.timezone, 'Asia/Shanghai') AS tz" +
+        " FROM plans pl" +
+        " JOIN accounts a ON a.id=pl.account_id AND a.user_id=pl.user_id" +
+        " LEFT JOIN account_plans ap ON ap.account_id=pl.account_id AND ap.user_id=pl.user_id" +
+        " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
+        " WHERE pl.user_id=? AND pl.status<>'published'" +
+        " AND datetime(pl.scheduled_at)>datetime(?)" +
+        " AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.user_id=pl.user_id AND p.plan_id=pl.id" +
+        "   AND p.status IN ('published','processing','duplicate'))" +
+        " ORDER BY pl.scheduled_at, pl.id",
+    )
+    .bind(user.id, now)
+    .all<{ id: number; account_id: number; scheduled_at: string; tz: string }>();
+  if (!rows.results.length) {
+    return c.redirect(`/queue?msg=${encodeURIComponent("没有未来待发布的计划可重排")}`, 303);
+  }
+  interface RescheduleGroup {
+    tz: string;
+    date: string;
+    items: Array<{ id: number; scheduled_at: string }>;
+  }
+  const groups = new Map<string, RescheduleGroup>();
+  for (const row of rows.results) {
+    const tz = row.tz || "Asia/Shanghai";
+    const date = beijingToMarketDate(row.scheduled_at, tz);
+    const key = `${row.account_id}|${tz}|${date}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { tz, date, items: [] };
+      groups.set(key, group);
+    }
+    group.items.push({ id: row.id, scheduled_at: row.scheduled_at });
+  }
+  let moved = 0;
+  for (const group of groups.values()) {
+    const marketToday = tzDateStr(group.tz, 0);
+    if (group.date < marketToday) continue;
+    let notBefore = 0;
+    if (group.date === marketToday) {
+      const nowMinute = tzNowMinute(group.tz);
+      if (nowMinute < 0) continue;
+      // 当天只使用当前时刻之后的窗口，并留 5 分钟余量
+      notBefore = Math.ceil((nowMinute + 5) / 5) * 5;
+    }
+    const slots = planSlotsForCount(policy.windows, group.items.length, gap, notBefore);
+    if (!slots.length) continue;
+    for (let i = 0; i < group.items.length && i < slots.length; i++) {
+      const item = group.items[i];
+      const when = marketSlotToBeijing(group.date, slots[i], group.tz);
+      if (!when) continue;
+      if ((item.scheduled_at || "").slice(0, 16) === when.slice(0, 16)) continue;
+      await db
+        .prepare("UPDATE plans SET scheduled_at=? WHERE user_id=? AND id=?")
+        .bind(when, user.id, item.id)
+        .run();
+      moved += 1;
+    }
+  }
+  await audit(c, "重排待发布队列", `plans:${rows.results.length}`, `调整 ${moved} 条`);
+  const unchanged = rows.results.length - moved;
+  const msg =
+    unchanged > 0
+      ? `已重排 ${moved} 条未来待发布计划（${unchanged} 条时间不变或窗口已过）`
+      : `已重排 ${moved} 条未来待发布计划`;
+  return c.redirect(`/queue?msg=${encodeURIComponent(msg)}`, 303);
 });
 
 app.post("/plans/:id/generate", async (c) => {

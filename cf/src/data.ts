@@ -231,6 +231,40 @@ export function beijingToMarketText(beijing: string, tz: string): string {
   }
 }
 
+/** 北京时间字符串 → 市场当地日期（YYYY-MM-DD）。 */
+export function beijingToMarketDate(beijing: string, tz: string): string {
+  const ms = Date.parse(`${(beijing || "").replace(" ", "T")}+08:00`);
+  if (!Number.isFinite(ms)) return (beijing || "").slice(0, 10);
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz || "Asia/Shanghai",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(new Date(ms));
+    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+    return `${get("year")}-${get("month")}-${get("day")}`;
+  } catch {
+    return (beijing || "").slice(0, 10);
+  }
+}
+
+/** 指定时区当前墙钟时间距 00:00 的分钟数；失败返回 -1。 */
+export function tzNowMinute(tz: string, at = new Date()): number {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz || "Asia/Shanghai",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(at);
+    const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0);
+    return get("hour") * 60 + get("minute");
+  } catch {
+    return -1;
+  }
+}
+
 export interface PublishPolicy {
   windows: string;
   daily_limit: number;
@@ -1266,6 +1300,68 @@ export function dynamicPlanSlots(windows: string, count: number, minGap = 10): s
     const mm = m % 60;
     return `${String(h).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
   });
+}
+
+const fmtMinuteClock = (m: number): string => {
+  const total = Math.max(0, Math.min(1440, Math.round(m)));
+  const h = Math.floor(total / 60);
+  const mm = total % 60;
+  return `${String(h).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+};
+
+/** 按窗口长度比例把 count 条均匀铺开（极端容量不足时允许同分钟）。 */
+function evenWindowSlots(windows: string, count: number): string[] {
+  let segs = windowSegments(windows);
+  if (!segs.length) segs = [{ start: 8 * 60, end: 23 * 60 }];
+  const lens = segs.map((s) => Math.max(0, s.end - s.start));
+  const total = lens.reduce((a, b) => a + b, 0);
+  if (total <= 0 || count <= 0) return [];
+  const raw = lens.map((len) => (len * count) / total);
+  const ks = raw.map((v) => Math.floor(v));
+  let left = count - ks.reduce((a, b) => a + b, 0);
+  const order = raw
+    .map((v, i) => ({ i, frac: v - Math.floor(v) }))
+    .sort((a, b) => b.frac - a.frac);
+  for (let j = 0; left > 0; j++, left--) ks[order[j % order.length].i] += 1;
+  const minutes: number[] = [];
+  segs.forEach((s, i) => {
+    const k = ks[i];
+    if (!k) return;
+    const len = s.end - s.start;
+    for (let j = 0; j < k; j++) {
+      minutes.push(Math.min(1439, Math.max(0, Math.round(s.start + (len * (j + 0.5)) / k))));
+    }
+  });
+  minutes.sort((a, b) => a - b);
+  return minutes.map(fmtMinuteClock);
+}
+
+/**
+ * 重排队列用：在发布窗口内为 count 条待发计划生成时间（HH:MM）。
+ * notBeforeMinute 用于「当天」场景，只使用当前时刻之后的剩余窗口；
+ * 容量不足时逐级放宽最小间隔，极端情况均匀铺开，保证条数不丢。
+ */
+export function planSlotsForCount(
+  windows: string,
+  count: number,
+  minGap = 10,
+  notBeforeMinute = 0,
+): string[] {
+  if (count <= 0) return [];
+  let segs = windowSegments(windows);
+  if (!segs.length) segs = [{ start: 8 * 60, end: 23 * 60 }];
+  if (notBeforeMinute > 0) {
+    segs = segs
+      .map((s) => ({ start: Math.max(s.start, notBeforeMinute), end: s.end }))
+      .filter((s) => s.end - s.start >= 5);
+  }
+  const usable = segs.map((s) => `${fmtMinuteClock(s.start)}-${fmtMinuteClock(s.end)}`).join(",");
+  if (!usable) return [];
+  for (const gap of [minGap, Math.max(1, Math.floor(minGap / 2)), 1]) {
+    const slots = dynamicPlanSlots(usable, count, gap);
+    if (slots.length >= count) return slots.slice(0, count);
+  }
+  return evenWindowSlots(usable, count);
 }
 
 /**

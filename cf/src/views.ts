@@ -1305,12 +1305,19 @@ export async function viewEpisodeDetail(
 }
 
 // ---------------------------------------------------------------- 发布队列
+function datetimeLocalValue(ts: string): string {
+  const m = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})/.exec(ts || "");
+  return m ? `${m[1]}T${m[2]}` : "";
+}
+
 export async function viewQueue(env: Env, user: User, note = ""): Promise<string> {
   const plans = await env.DB.prepare(
     "SELECT p.*, a.name AS account_name, e.title AS ep_title," +
       " (SELECT id FROM posts x WHERE x.plan_id=p.id) AS post_id," +
       " (SELECT status FROM posts x WHERE x.plan_id=p.id) AS post_status," +
       " (SELECT COUNT(*) FROM posts x WHERE x.plan_id=p.id) AS post_parts," +
+      " (SELECT COUNT(*) FROM posts x WHERE x.plan_id=p.id" +
+      "   AND x.status IN ('published','processing','duplicate')) AS locked_parts," +
       " (SELECT group_concat(x.video_file, ',') FROM posts x WHERE x.plan_id=p.id) AS post_files" +
       " FROM plans p JOIN accounts a ON p.account_id=a.id JOIN episodes e ON p.episode_id=e.id" +
       " WHERE p.user_id=? ORDER BY p.scheduled_at DESC, p.id DESC",
@@ -1323,6 +1330,7 @@ export async function viewQueue(env: Env, user: User, note = ""): Promise<string
       post_id: number | null;
       post_status: string | null;
       post_parts: number;
+      locked_parts: number;
       post_files: string | null;
     }
   >();
@@ -1336,13 +1344,19 @@ export async function viewQueue(env: Env, user: User, note = ""): Promise<string
       `<button class="btn sm primary" type="submit">标记全部 ${p.post_parts} 集已发布</button></form>`;
     const markOne = `<form method="post" action="/posts/${p.post_id}/mark-published" style="display:inline">` +
       `<button class="btn sm primary" type="submit">标记已发布</button></form>`;
+    const locked = Number(p.locked_parts || 0) > 0 || p.status === "published";
+    const editTime = locked
+      ? ""
+      : `<form method="post" action="/plans/${p.id}/schedule" style="display:inline-flex;gap:4px;align-items:center">` +
+        `<input type="datetime-local" name="scheduled_at" value="${e(datetimeLocalValue(p.scheduled_at))}" style="width:186px" required>` +
+        `<button class="btn sm" type="submit">改时间</button></form> `;
     const action = (p.post_status
       ? `<a class="btn sm" href="/package">查看文案</a> ` +
         `<form method="post" action="/plans/${p.id}/regenerate" style="display:inline">` +
         `<button class="btn sm" type="submit">重新生成</button></form> ` +
         (p.post_parts > 1 ? markAll : markOne)
       : `<form method="post" action="/plans/${p.id}/generate" style="display:inline">` +
-        `<button class="btn sm" type="submit">生成文案</button></form>`) + " " + del;
+        `<button class="btn sm" type="submit">生成文案</button></form>`) + " " + editTime + del;
     const epNumbers = [
       ...new Set(
         (p.post_files || "")
@@ -1392,6 +1406,12 @@ ${banner()}
 <h1>发布队列</h1>
 <div class="sub">生成文案 → 检查链接 → 由绑定机器的客户端浏览器自动发布。</div>
 ${aiNote}
+<div class="card" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+  <form method="post" action="/plans/reschedule" onsubmit="return confirm('按当前发布窗口、间隔和各账号时区重新编排未来未发布计划的发布时间？已发布、发布中计划不受影响。')">
+    <button class="btn primary" type="submit">重排待发布队列</button>
+  </form>
+  <span class="muted" style="font-size:13px">保持每条计划原有日期和数量，按发布窗口、间隔与账号时区重新分配当天时间；已发布、发布中计划不参与。</span>
+</div>
 <div class="card">
   <h2>AI 智能规划</h2>
   <div class="sub">大模型根据剧集点击表现、语言和系列，自动把剧集分配到主页并排好发布时段；生成后可直接被客户端领取。</div>
