@@ -46,7 +46,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-19.5"
+CLIENT_VERSION = "2026-12-20.1"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -417,6 +417,69 @@ def fb_quality_grade(metrics: dict) -> tuple:
 
 
 _CHROMIUM_READY = False
+_HEADLESS_FALLBACK_NOTE = False
+# 界面日志出口：App 初始化时指向 self.log，供模块级函数复用
+APP_LOG = print
+
+
+def _missing_exe_error(exc: Exception) -> bool:
+    """判断是否为「浏览器可执行文件不存在」（通常是无头专用内核没装上）。"""
+    text = str(exc)
+    return "Executable doesn't exist" in text or "headless_shell" in text or "headless-shell" in text
+
+
+def _launch_with_full_chromium(p, persistent_dir, opts, log=print):
+    """无头内核缺失时，改用完整 Chromium 跑无头模式。
+
+    Playwright 1.49+ 默认无头启动需要独立的 chrome-headless-shell，
+    客户端只保证完整 Chromium 存在；两者缺一就会报 Executable doesn't exist。
+    这里依次尝试 channel="chromium" 与直接指定完整 Chromium 路径。
+    """
+    global _HEADLESS_FALLBACK_NOTE
+    if not _HEADLESS_FALLBACK_NOTE:
+        _HEADLESS_FALLBACK_NOTE = True
+        log("[环境] 缺少无头专用内核（chrome-headless-shell），已自动改用完整 Chromium 的无头模式")
+    trials = [{"channel": "chromium"}]
+    exe = ""
+    try:
+        exe = p.chromium.executable_path
+    except Exception:
+        exe = ""
+    if exe and Path(exe).is_file():
+        trials.append({"executable_path": exe})
+    last = ""
+    for extra in trials:
+        merged = dict(opts)
+        merged.update(extra)
+        try:
+            if persistent_dir is not None:
+                return p.chromium.launch_persistent_context(str(persistent_dir), **merged)
+            return p.chromium.launch(**merged)
+        except Exception as exc:
+            last = str(exc).strip().splitlines()[0] if str(exc).strip() else repr(exc)
+    raise RuntimeError(f"Chromium 无头内核不可用，请点「修复浏览器」：{last}")
+
+
+def launch_chromium(p, headless: bool = True, log=print, **opts):
+    """启动普通 Chromium，无头内核缺失时自动回退到完整 Chromium。"""
+    try:
+        return p.chromium.launch(headless=headless, **opts)
+    except Exception as exc:
+        if not headless or not _missing_exe_error(exc):
+            raise
+        return _launch_with_full_chromium(p, None, {**opts, "headless": True}, log=log)
+
+
+def launch_persistent_chromium(p, user_data_dir, log=print, **opts):
+    """启动持久化 Chromium 环境，无头内核缺失时自动回退到完整 Chromium。"""
+    try:
+        return p.chromium.launch_persistent_context(str(user_data_dir), **opts)
+    except Exception as exc:
+        if not opts.get("headless") or not _missing_exe_error(exc):
+            raise
+        return _launch_with_full_chromium(
+            p, user_data_dir, {**opts, "headless": True}, log=log
+        )
 
 
 def _chromium_executable() -> tuple:
@@ -708,7 +771,7 @@ def fetch_task_list(keyword: str = "", page_no: int = 1, headed: bool = False, l
     if not ensure_chromium(log):
         raise RuntimeError("Playwright Chromium 未就绪，请回客户端点「修复浏览器」后重试")
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=not headed)
+        browser = launch_chromium(p, headless=not headed, log=log)
         options = {"user_agent": UA}
         if STATE_PATH.exists():
             options["storage_state"] = str(STATE_PATH)
@@ -1012,7 +1075,7 @@ def fb_launch_options(key, headless: bool = False) -> tuple:
 def launch_fb_context(p, env_dir, key, headless: bool = False):
     """以账号专属指纹启动 FB 持久化浏览器环境（同一环境内不同账号也相互隔离）。"""
     opts, script = fb_launch_options(key, headless=headless)
-    ctx = p.chromium.launch_persistent_context(str(env_dir), **opts)
+    ctx = launch_persistent_chromium(p, env_dir, log=APP_LOG, **opts)
     try:
         ctx.add_init_script(script)
     except Exception:
@@ -1933,7 +1996,7 @@ def fetch_detail_meta(drama: str, headed: bool = False, log=print) -> dict:
     if not ensure_chromium(log):
         raise RuntimeError("Playwright Chromium 未就绪，请回客户端点「修复浏览器」后重试")
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=not headed)
+        browser = launch_chromium(p, headless=not headed, log=log)
         context = browser.new_context(storage_state=str(STATE_PATH), user_agent=UA)
         context.add_init_script(CHAPTER_HOOK_JS)
         page = context.new_page()
@@ -2670,6 +2733,9 @@ class App:
 
     def log(self, msg: str) -> None:
         """写界面队列 + 本地日志文件 + 待上传队列。"""
+        global APP_LOG
+        if getattr(APP_LOG, "__self__", None) is not self:
+            APP_LOG = self.log
         line = f"{now_text()} {msg}"
         self.q.put(line)
         try:
@@ -4404,7 +4470,13 @@ class App:
         ep_no = int(post["part"])
         post_url = ""
         with sync_playwright() as p:
-            ctx = launch_fb_context(p, env_dir, account, headless=headless)
+            try:
+                ctx = launch_fb_context(p, env_dir, account, headless=headless)
+            except Exception as exc:
+                # 浏览器起不来时立即上报失败，避免任务卡在「发布中」等到租约过期
+                self._agent_report(job, token, False, error=f"浏览器启动失败：{exc}")
+                self.log(f"[工作流] 浏览器启动失败：{exc}")
+                return False
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             try:
                 marker = self._caption_marker(post["caption"])
@@ -7268,7 +7340,7 @@ class App:
         if not self._ensure_chromium_ui():
             return
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=not headed)
+            browser = launch_chromium(p, headless=not headed, log=self.log)
             context = browser.new_context(storage_state=str(STATE_PATH), user_agent=UA)
             context.add_init_script(CHAPTER_HOOK_JS)
             page = context.new_page()
