@@ -1960,7 +1960,7 @@ ${
         `<div><div class="muted" style="font-size:12px">有效剧集</div><div class="mono">${Number(snap.row_count || 0)} 部</div></div>` +
         `<div><div class="muted" style="font-size:12px">采集机器</div><div class="mono">${e(snap.machine || "-")}</div></div>` +
         `<div><div class="muted" style="font-size:12px">来源</div><div>${e(snap.source || "-")}</div></div></div>`
-      : '<p class="muted">还没有采集到爆款列表。请在有桌面的维护电脑上运行 <span class="mono">wangpai-hitlist.exe</span>，首次运行会打开浏览器，登录企业微信后会自动采集并上传，之后每 30 分钟自动运行。</p>'
+      : '<p class="muted">还没有采集到爆款列表。请更新选剧程序到最新版，在「爆款参考」区域点「登录并同步」，首次登录企业微信后会自动采集并上传，之后每 30 分钟自动同步。</p>'
   }
 </div>
 ${
@@ -1977,12 +1977,13 @@ ${
 <div class="card">
   <h3>采集器使用说明</h3>
   <ul class="bullets">
-    <li>把 <span class="mono">wangpai-hitlist.exe</span> 与选剧程序放在同一目录（共享 <span class="mono">config.json</span> 里的机器 Token）。</li>
-    <li>首次运行会打开企业微信文档登录页，登录一次后会自动提取表格并上传，之后每 30 分钟采集一次。</li>
-    <li>如果登录态过期，采集器会自动弹出浏览器等待重新登录；期间服务端继续使用上一次有效快照。</li>
+    <li>更新选剧程序到最新版，在自动选剧区域下方的「爆款参考」里点「登录并同步」，首次登录企业微信即可。</li>
+    <li>之后选剧程序每 30 分钟自动采集并上传，不需要单独运行采集器；选剧前会优先使用刚同步的快照。</li>
+    <li>如果登录态过期，后台会自动弹出浏览器等待重新登录，选剧继续使用上一次有效快照，不阻塞。</li>
     <li>选剧时精确命中或高相似命中的爆款剧会优先拉取，剩余名额再按原规则补足。</li>
+    <li>独立版 <span class="mono">wangpai-hitlist.exe</span> 仅作为应急备用保留。</li>
   </ul>
-  <div class="actions"><a class="btn" href="/hitlist">刷新</a><a class="btn" href="/download/wangpai-hitlist.exe">下载 wangpai-hitlist.exe</a></div>
+  <div class="actions"><a class="btn" href="/hitlist">刷新</a><a class="btn" href="/download/wangpai-hitlist.exe">下载独立应急版</a></div>
 </div>`;
   return page("爆款参考", "/hitlist", body, user);
 }
@@ -2023,10 +2024,10 @@ export function viewDownload(): string {
     <a class="btn primary" href="/download/wangpai-publish.exe">下载 wangpai-publish.exe</a>
   </div>
   <div class="card">
-    <h2>爆款参考采集器</h2>
-    <p class="muted">与选剧程序放在同一目录运行，首次打开浏览器登录企业微信后，每 30 分钟自动读取官方爆款短剧列表并上传服务端。</p>
-    <p class="muted">选剧程序会自动优先选择命中爆款列表的剧，无需人工干预。</p>
-    <a class="btn" href="/download/wangpai-hitlist.exe">下载 wangpai-hitlist.exe</a>
+    <h2>爆款参考采集器（已内置到选剧程序）</h2>
+    <p class="muted">新版选剧程序已内置爆款参考同步：在「爆款参考」区域点一次「登录并同步」后，每 30 分钟自动采集并上传。</p>
+    <p class="muted">独立版仅作为应急备用工具，正常无需单独运行。</p>
+    <a class="btn" href="/download/wangpai-hitlist.exe">下载独立应急版 wangpai-hitlist.exe</a>
   </div>
 </div>
 <div class="card">

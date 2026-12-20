@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-20.9"
+CLIENT_VERSION = "2026-12-20.10"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -1054,6 +1054,8 @@ def load_config() -> dict:
         "auto_select_cps_min": 50,
         "auto_select_exclude": "DramaBox,GoodShort",
         "auto_select_interval_min": 30,
+        "auto_hitlist_enabled": True,
+        "hitlist_interval_min": 30,
         "agent_slots": 3,
         "agent_headless": True,
     }
@@ -2658,6 +2660,11 @@ class App:
         self._auto_login_warned = False
         self._log_clear_block_until = 0.0
         self._upload_rows: dict[str, dict] = {}
+        self._hitlist_running = False
+        self._hitlist_login_waiting = False
+        self._hitlist_last_sync = 0.0
+        self._hitlist_last_result = ""
+        self._hitlist_login_prompt_at = 0.0
         LOG_DIR.mkdir(parents=True, exist_ok=True)
 
         root.title(f"海外短剧分发 · {ROLE_LABELS[self.role]}")
@@ -2680,6 +2687,7 @@ class App:
             threading.Thread(target=self._agent_loop, daemon=True).start()
         if self.role == "pull":
             threading.Thread(target=self._auto_select_loop, daemon=True).start()
+            threading.Thread(target=self._hitlist_loop, daemon=True).start()
         threading.Thread(target=self._log_upload_loop, daemon=True).start()
 
     # ---------- UI
@@ -2824,6 +2832,32 @@ class App:
         ttk.Label(auto, textvariable=self.auto_progress_var, foreground="#2f6f4f").pack(
             anchor="w", padx=10, pady=(0, 6)
         )
+
+        hitlist = ttk.LabelFrame(
+            tab, text="爆款参考（王牌官方爆款短剧列表；选剧时优先命中爆款的剧）"
+        )
+        hitlist.pack(fill="x", padx=8, pady=4)
+        hit_row = ttk.Frame(hitlist)
+        hit_row.pack(fill="x", padx=8, pady=(6, 2))
+        self.hitlist_enabled_var = tk.BooleanVar(
+            value=bool(self.cfg.get("auto_hitlist_enabled", True))
+        )
+        ttk.Checkbutton(
+            hit_row, text="每 30 分钟自动同步", variable=self.hitlist_enabled_var
+        ).pack(side="left", padx=(0, 10))
+        self.btn_hitlist_sync = ttk.Button(
+            hit_row, text="立即同步爆款", command=lambda: self._start_hitlist_sync(True)
+        )
+        self.btn_hitlist_sync.pack(side="left", padx=4)
+        self.btn_hitlist_login = ttk.Button(
+            hit_row, text="登录并同步", command=lambda: self._start_hitlist_sync(True, True)
+        )
+        self.btn_hitlist_login.pack(side="left", padx=4)
+        self.hitlist_status_var = tk.StringVar(value="爆款参考：尚未同步")
+        ttk.Label(
+            hitlist, textvariable=self.hitlist_status_var, foreground="#2f6f4f"
+        ).pack(anchor="w", padx=10, pady=(0, 6))
+        self._refresh_hitlist_label()
 
         promo = ttk.LabelFrame(tab, text="推广列表（双击行加入剧 ID；视频库在所有账号间共享）")
         promo.pack(fill="both", expand=True, padx=8, pady=4)
@@ -5516,6 +5550,8 @@ class App:
                 cfg["auto_select_interval_min"] = max(5, min(1440, int(float(self.auto_interval_var.get() or 30))))
             except Exception:
                 cfg["auto_select_interval_min"] = 30
+            if hasattr(self, "hitlist_enabled_var"):
+                cfg["auto_hitlist_enabled"] = bool(self.hitlist_enabled_var.get())
         try:
             save_config(cfg)
             self.cfg = cfg
@@ -8118,9 +8154,179 @@ class App:
             f"排除剧场：{excl} · 语言不限"
         )
 
+    def _refresh_hitlist_label(self) -> None:
+        if not hasattr(self, "hitlist_status_var"):
+            return
+        if self._hitlist_running:
+            if self._hitlist_login_waiting:
+                text = "爆款参考：等待企业微信登录（浏览器窗口）…"
+            else:
+                text = "爆款参考：正在采集…"
+        else:
+            snap = {}
+            rows = []
+            try:
+                if HITLIST_CACHE_PATH.is_file():
+                    cached = json.loads(HITLIST_CACHE_PATH.read_text(encoding="utf-8"))
+                    snap = cached.get("snapshot") or {}
+                    rows = cached.get("rows") or []
+            except Exception:
+                pass
+            if snap:
+                text = f"爆款参考：最近同步 {snap.get('fetched_at') or '-'} · {len(rows)} 部"
+            elif self._hitlist_last_sync:
+                text = "爆款参考：已同步"
+            else:
+                text = "爆款参考：尚未同步（首次请点『登录并同步』）"
+            if self._hitlist_last_result == "sync_error":
+                text += " · 最近同步失败"
+        try:
+            self.hitlist_status_var.set(text)
+        except Exception:
+            pass
+
+    def _hitlist_loop(self) -> None:
+        time.sleep(8)
+        last_try = 0.0
+        while True:
+            try:
+                interval_min = max(5, int(float(self.cfg.get("hitlist_interval_min") or 30)))
+                if (
+                    bool(self.cfg.get("auto_hitlist_enabled", True))
+                    and time.time() - last_try >= interval_min * 60
+                ):
+                    last_try = time.time()
+                    self.ui(lambda: self._start_hitlist_sync(False))
+            except Exception as exc:
+                self.log(f"[爆款参考] 调度异常：{exc}")
+            time.sleep(15)
+
+    def _start_hitlist_sync(self, interactive: bool = False, force_headed: bool = False) -> None:
+        if self.role != "pull":
+            return
+        if self._hitlist_running:
+            self.log("[爆款参考] 正在同步中，请稍候")
+            return
+        self._hitlist_running = True
+        self._hitlist_login_waiting = False
+        self._refresh_hitlist_label()
+        threading.Thread(
+            target=self._hitlist_sync_worker,
+            args=(interactive, force_headed),
+            daemon=True,
+        ).start()
+
+    def _hitlist_sync_worker(self, interactive: bool = False, force_headed: bool = False) -> None:
+        import hitlist_collector as hc
+
+        cfg = load_config()
+        base_url = str(cfg.get("base_url") or DEFAULT_BASE).rstrip("/")
+        url = str(cfg.get("hitlist_url") or hc.DEFAULT_HITLIST_URL).strip()
+        token = ""
+        ok = False
+        try:
+            token = self._client_token()
+            result = None
+            if force_headed:
+                from playwright.sync_api import sync_playwright
+
+                if not ensure_chromium(self.log):
+                    raise RuntimeError("Playwright Chromium 未就绪，请先点『修复浏览器』")
+                with sync_playwright() as p:
+                    self._hitlist_login_waiting = True
+                    self.ui(self._refresh_hitlist_label)
+                    try:
+                        result = hc._launch_collect(
+                            p, url, headless=False, interactive=True, debug=False
+                        )
+                    finally:
+                        self._hitlist_login_waiting = False
+                        self.ui(self._refresh_hitlist_label)
+            else:
+                try:
+                    result = hc.collect_once(interactive=interactive, debug=False, url=url)
+                except Exception as exc:
+                    msg = str(exc)
+                    login_issue = "登录" in msg or "login" in msg.lower()
+                    if interactive or not login_issue:
+                        raise
+                    # 自动模式登录失效：不阻塞选剧，后台弹出浏览器等待重新登录（最多 6 小时弹一次）
+                    if time.time() - self._hitlist_login_prompt_at < 6 * 3600:
+                        raise RuntimeError("企业微信登录已失效，请点『登录并同步』重新登录") from exc
+                    self._hitlist_login_prompt_at = time.time()
+                    self._hitlist_login_waiting = True
+                    self.ui(self._refresh_hitlist_label)
+                    self.log(
+                        "[爆款参考] 企业微信登录失效，已打开浏览器等待重新登录；"
+                        "选剧继续使用上次快照，不阻塞选剧。"
+                    )
+                    try:
+                        result = hc.collect_once(interactive=True, debug=False, url=url)
+                    finally:
+                        self._hitlist_login_waiting = False
+                        self.ui(self._refresh_hitlist_label)
+            if not result:
+                raise RuntimeError("未提取到爆款表格数据")
+            rows = result.get("rows") or []
+            headers = result.get("headers") or []
+            payload = {
+                "source": "wecom_smartsheet",
+                "doc_url": url,
+                "fetched_at": hc.now_text(),
+                "columns": headers,
+                "rows": rows,
+            }
+            resp = hc._post_ingest(base_url, token, payload)
+            self.log(
+                f"[爆款参考] 同步成功：{len(rows)} 行 × {len(headers)} 列，策略={result.get('strategy')}；"
+                + (
+                    "内容无变化，已刷新采集时间"
+                    if resp.get("unchanged")
+                    else f"快照 #{resp.get('snapshot_id') or '-'}"
+                )
+            )
+            try:
+                latest = self._api_request("GET", "/api/hitlist/latest", token=token, timeout=20)
+                if isinstance(latest, dict) and latest.get("ok"):
+                    HITLIST_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+                    HITLIST_CACHE_PATH.write_text(
+                        json.dumps(latest, ensure_ascii=False), encoding="utf-8"
+                    )
+            except Exception as cache_exc:
+                self.log(f"[爆款参考] 更新本地缓存失败，下次选剧会从服务端拉取：{cache_exc}")
+            self._hitlist_last_sync = time.time()
+            self._hitlist_last_result = "sync_ok"
+            ok = True
+        except Exception as exc:
+            self._hitlist_last_result = "sync_error"
+            self.log(f"[爆款参考] 同步失败：{exc}")
+            if token:
+                try:
+                    hc._post_ingest(
+                        base_url,
+                        token,
+                        {
+                            "source": "wecom_smartsheet",
+                            "doc_url": url,
+                            "fetched_at": hc.now_text(),
+                            "status": "error",
+                            "error": str(exc)[:350],
+                        },
+                        timeout=20,
+                    )
+                except Exception:
+                    pass
+        finally:
+            self._hitlist_running = False
+            self._hitlist_login_waiting = False
+            self.ui(self._refresh_hitlist_label)
+            if ok:
+                self.log("[爆款参考] 自动选剧将优先使用最新快照")
+
     def save_auto_select_settings(self) -> None:
         self.save_settings()
         self._refresh_auto_select_label()
+        self._refresh_hitlist_label()
 
     def start_auto_select_manual(self) -> None:
         if self.busy:
@@ -8149,6 +8355,16 @@ class App:
             time.sleep(max(5, interval) * 60)
 
     def _auto_select_worker(self, manual: bool = False) -> None:
+        # 后台正在无登录采集爆款时最多等 20 秒，让本轮选剧优先用刚采集的快照
+        if not manual:
+            deadline = time.time() + 20
+            while (
+                self._hitlist_running
+                and not self._hitlist_login_waiting
+                and time.time() < deadline
+            ):
+                self.set_status("等待爆款参考同步…")
+                time.sleep(0.5)
         cfg = load_config()
         try:
             quota = max(1, min(100, int(float(str(cfg.get("auto_select_daily") or 10)))))
