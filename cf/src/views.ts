@@ -48,6 +48,7 @@ export interface Env {
 const NAV: Array<[string, string]> = [
   ["/", "看板"],
   ["/accounts", "主页账号"],
+  ["/hitlist", "爆款参考"],
   ["/account-plans", "运营计划"],
   ["/page-jobs", "主页创建"],
   ["/episodes", "剧集素材"],
@@ -1859,6 +1860,133 @@ export async function packageText(db: D1Database, userId: number): Promise<strin
   return lines.join("\n");
 }
 
+// ---------------------------------------------------------------- 爆款短剧参考
+export async function viewHitlist(env: Env, user: User): Promise<string> {
+  const db = env.DB;
+  const snap = await db
+    .prepare(
+      "SELECT id, source, doc_url, fetched_at, row_count, machine, created_at" +
+        " FROM hit_snapshots WHERE user_id=? AND status='ok' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(user.id)
+    .first<{
+      id: number;
+      source: string;
+      doc_url: string;
+      fetched_at: string;
+      row_count: number;
+      machine: string;
+      created_at: string;
+    }>();
+  const lastErr = await db
+    .prepare("SELECT error, created_at FROM hit_snapshots WHERE user_id=? AND status='error' ORDER BY id DESC LIMIT 1")
+    .bind(user.id)
+    .first<{ error: string; created_at: string }>();
+  const snaps = await db
+    .prepare(
+      "SELECT id, status, fetched_at, row_count, error, created_at FROM hit_snapshots" +
+        " WHERE user_id=? ORDER BY id DESC LIMIT 10",
+    )
+    .bind(user.id)
+    .all<{
+      id: number;
+      status: string;
+      fetched_at: string;
+      row_count: number;
+      error: string;
+      created_at: string;
+    }>();
+  const rows = snap
+    ? await db
+        .prepare(
+          "SELECT row_no, title, platform, rank_no, hot, episodes, release_date, tags FROM hit_dramas" +
+            " WHERE user_id=? AND snapshot_id=?" +
+            " ORDER BY CASE WHEN rank_no>0 THEN rank_no ELSE 1000000+row_no END, hot DESC LIMIT 100",
+        )
+        .bind(user.id, snap.id)
+        .all<{
+          row_no: number;
+          title: string;
+          platform: string;
+          rank_no: number;
+          hot: number;
+          episodes: number;
+          release_date: string;
+          tags: string;
+        }>()
+    : { results: [] };
+  const fmtHot = (n: number): string => {
+    const v = Number(n || 0);
+    if (v >= 1e8) return `${(v / 1e8).toFixed(1)}亿`;
+    if (v >= 1e4) return `${(v / 1e4).toFixed(1)}万`;
+    return v ? String(Math.round(v)) : "-";
+  };
+  const rowHtml = rows.results
+    .map((r, i) => {
+      const rank = Number(r.rank_no || 0) > 0 ? `#${r.rank_no}` : String(i + 1);
+      return (
+        `<tr><td class="mono">${e(rank)}</td>` +
+        `<td><strong>${e(r.title)}</strong></td>` +
+        `<td>${e(r.platform || "-")}</td>` +
+        `<td class="mono">${e(fmtHot(r.hot))}</td>` +
+        `<td class="mono">${r.episodes ? e(String(r.episodes)) : "-"}</td>` +
+        `<td>${e(r.release_date || "-")}</td>` +
+        `<td>${e(r.tags || "-")}</td></tr>`
+      );
+    })
+    .join("");
+  const snapHtml = snaps.results
+    .map(
+      (s) =>
+        `<tr><td class="mono">#${s.id}</td><td>${s.status === "ok" ? '<span class="badge ok">成功</span>' : '<span class="badge fail">失败</span>'}</td>` +
+        `<td>${e(s.fetched_at || s.created_at || "-")}</td><td class="mono">${Number(s.row_count || 0)}</td>` +
+        `<td>${e((s.error || "").slice(0, 120) || "-")}</td></tr>`,
+    )
+    .join("");
+  const body = `
+<h1>爆款参考</h1>
+<div class="sub">本机采集器每 30 分钟读取一次王牌官方爆款短剧列表并上传；选剧程序会自动优先选择匹配到的爆款剧。</div>
+${
+  lastErr
+    ? `<div class="miss" style="margin-bottom:14px">最近一次采集异常：${e(lastErr.error)}（${e(lastErr.created_at || "")}）</div>`
+    : ""
+}
+<div class="card">
+  <h2>最新快照</h2>
+  ${
+    snap
+      ? `<div class="grid2" style="grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:14px">` +
+        `<div><div class="muted" style="font-size:12px">采集时间</div><div class="mono">${e(snap.fetched_at || "-")}</div></div>` +
+        `<div><div class="muted" style="font-size:12px">有效剧集</div><div class="mono">${Number(snap.row_count || 0)} 部</div></div>` +
+        `<div><div class="muted" style="font-size:12px">采集机器</div><div class="mono">${e(snap.machine || "-")}</div></div>` +
+        `<div><div class="muted" style="font-size:12px">来源</div><div>${e(snap.source || "-")}</div></div></div>`
+      : '<p class="muted">还没有采集到爆款列表。请在有桌面的维护电脑上运行 <span class="mono">wangpai-hitlist.exe</span>，首次运行会打开浏览器，登录企业微信后会自动采集并上传，之后每 30 分钟自动运行。</p>'
+  }
+</div>
+${
+  snap
+    ? `<div class="card nopad"><table><thead><tr><th>排名</th><th>剧名</th><th>平台/剧场</th><th>热度</th><th>集数</th><th>上线日期</th><th>标签</th></tr></thead>` +
+      `<tbody>${rowHtml || '<tr><td colspan="7" class="muted">暂无数据</td></tr>'}</tbody></table></div>`
+    : ""
+}
+${
+  snaps.results.length
+    ? `<div class="card nopad"><h2 style="padding:12px 10px 0">采集记录</h2><table><thead><tr><th>快照</th><th>状态</th><th>采集时间</th><th>行数</th><th>错误</th></tr></thead><tbody>${snapHtml}</tbody></table></div>`
+    : ""
+}
+<div class="card">
+  <h3>采集器使用说明</h3>
+  <ul class="bullets">
+    <li>把 <span class="mono">wangpai-hitlist.exe</span> 与选剧程序放在同一目录（共享 <span class="mono">config.json</span> 里的机器 Token）。</li>
+    <li>首次运行会打开企业微信文档登录页，登录一次后会自动提取表格并上传，之后每 30 分钟采集一次。</li>
+    <li>如果登录态过期，采集器会自动弹出浏览器等待重新登录；期间服务端继续使用上一次有效快照。</li>
+    <li>选剧时精确命中或高相似命中的爆款剧会优先拉取，剩余名额再按原规则补足。</li>
+  </ul>
+  <div class="actions"><a class="btn" href="/hitlist">刷新</a><a class="btn" href="/download/wangpai-hitlist.exe">下载 wangpai-hitlist.exe</a></div>
+</div>`;
+  return page("爆款参考", "/hitlist", body, user);
+}
+
 export function viewDownload(): string {
   const body = `
 <div class="hero">
@@ -1893,6 +2021,12 @@ export function viewDownload(): string {
     <p class="muted">本地视频库、FB 主页管理、发布计划、自动领取服务端任务并发布。</p>
     <p class="muted">发布策略与防封号规则由服务端统一下发，状态上报常开，运行日志先上传后清屏。</p>
     <a class="btn primary" href="/download/wangpai-publish.exe">下载 wangpai-publish.exe</a>
+  </div>
+  <div class="card">
+    <h2>爆款参考采集器</h2>
+    <p class="muted">与选剧程序放在同一目录运行，首次打开浏览器登录企业微信后，每 30 分钟自动读取官方爆款短剧列表并上传服务端。</p>
+    <p class="muted">选剧程序会自动优先选择命中爆款列表的剧，无需人工干预。</p>
+    <a class="btn" href="/download/wangpai-hitlist.exe">下载 wangpai-hitlist.exe</a>
   </div>
 </div>
 <div class="card">

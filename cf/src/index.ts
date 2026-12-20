@@ -44,6 +44,7 @@ import {
   verifyPassword,
 } from "./auth";
 import { generateAiPlans } from "./planner";
+import { fnv1a, normalizeHitRows } from "./hitlist";
 import { decryptCred, encryptCred } from "./creds";
 import {
   PROVISION_CAP,
@@ -78,6 +79,7 @@ import {
   viewDownload,
   viewEpisodeDetail,
   viewEpisodes,
+  viewHitlist,
   viewLogin,
   viewLogs,
   viewManual,
@@ -1489,6 +1491,210 @@ app.post("/api/agent/deletions/ack", async (c) => {
   return c.json({ ok: true, cursor: safe });
 });
 
+/** 本机采集器上传爆款短剧参考列表快照；内容未变化时只刷新采集时间。 */
+app.post("/api/hitlist/ingest", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请使用机器凭证上传爆款参考数据" }, 401);
+  const db = c.env.DB;
+  const raw = (await c.req.json().catch(() => null)) as
+    | {
+        status?: string;
+        source?: string;
+        doc_url?: string;
+        fetched_at?: string;
+        columns?: unknown;
+        rows?: unknown;
+        error?: string;
+      }
+    | null;
+  if (!raw || typeof raw !== "object") return c.json({ error: "请求体不是有效 JSON" }, 400);
+  const source = String(raw.source ?? "wecom_smartsheet").slice(0, 80);
+  const docUrl = String(raw.doc_url ?? "").slice(0, 500);
+  const fetchedAt = (String(raw.fetched_at ?? "").trim() || nowTs()).slice(0, 40);
+  const machine = client.machine || "";
+
+  if (raw.status === "error") {
+    const errText = String(raw.error ?? "采集失败").slice(0, 400);
+    await db
+      .prepare(
+        "INSERT INTO hit_snapshots(user_id,source,doc_url,fetched_at,row_count,checksum,status,error,machine,created_at)" +
+          " VALUES(?,?,?,?,0,'','error',?,?,?)",
+      )
+      .bind(user.id, source, docUrl, fetchedAt, errText, machine, nowTs())
+      .run();
+    return c.json({ ok: true, status: "error" });
+  }
+
+  if (!Array.isArray(raw.rows) || raw.rows.length === 0) {
+    return c.json({ error: "rows 不能为空" }, 400);
+  }
+  if (raw.rows.length > 5000) return c.json({ error: "单次最多 5000 行" }, 400);
+  const columns = Array.isArray(raw.columns)
+    ? raw.columns.map((x) => String(x ?? "").trim()).filter(Boolean).slice(0, 80)
+    : [];
+  const normalized = normalizeHitRows(
+    columns,
+    raw.rows.filter((r): r is Record<string, unknown> => Boolean(r) && typeof r === "object" && !Array.isArray(r)),
+  );
+  if (!normalized.rows.length) {
+    return c.json({ error: "没有识别到有效剧名，请检查采集的列名和数据" }, 400);
+  }
+  const checksum = fnv1a(
+    JSON.stringify(
+      normalized.rows.map((r) => [
+        r.title,
+        r.alt_titles,
+        r.platform,
+        r.rank_no,
+        r.hot,
+        r.episodes,
+        r.release_date,
+        r.tags,
+      ]),
+    ),
+  );
+  const latest = await db
+    .prepare(
+      "SELECT id, checksum, row_count FROM hit_snapshots WHERE user_id=? AND status='ok' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(user.id)
+    .first<{ id: number; checksum: string; row_count: number }>();
+  if (latest && latest.checksum === checksum) {
+    await db
+      .prepare("UPDATE hit_snapshots SET fetched_at=?, doc_url=?, source=?, machine=? WHERE user_id=? AND id=?")
+      .bind(fetchedAt, docUrl, source, machine, user.id, latest.id)
+      .run();
+    return c.json({
+      ok: true,
+      unchanged: true,
+      snapshot_id: latest.id,
+      row_count: Number(latest.row_count ?? 0),
+    });
+  }
+
+  const created = await db
+    .prepare(
+      "INSERT INTO hit_snapshots(user_id,source,doc_url,fetched_at,row_count,checksum,status,error,machine,created_at)" +
+        " VALUES(?,?,?,?,?,?,'ok','',?,?)",
+    )
+    .bind(user.id, source, docUrl, fetchedAt, normalized.rows.length, checksum, machine, nowTs())
+    .run();
+  const snapshotId = Number(created.meta.last_row_id ?? 0);
+  for (let i = 0; i < normalized.rows.length; i += 50) {
+    const chunk = normalized.rows.slice(i, i + 50);
+    const stmts = chunk.map((r) =>
+      db
+        .prepare(
+          "INSERT INTO hit_dramas(user_id,snapshot_id,row_no,title,norm_title,series_key,alt_titles,platform," +
+            "rank_no,hot,episodes,release_date,tags,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(
+          user.id,
+          snapshotId,
+          r.row_no,
+          r.title,
+          r.norm_title,
+          r.series_key,
+          r.alt_titles,
+          r.platform,
+          r.rank_no,
+          r.hot,
+          r.episodes,
+          r.release_date,
+          r.tags,
+          r.raw_json,
+        ),
+    );
+    await db.batch(stmts);
+  }
+  // 只保留最近 40 个快照，控制数据库体积
+  const oldSnaps = await db
+    .prepare("SELECT id FROM hit_snapshots WHERE user_id=? ORDER BY id DESC LIMIT 200 OFFSET 40")
+    .bind(user.id)
+    .all<{ id: number }>();
+  for (const old of oldSnaps.results) {
+    await db.prepare("DELETE FROM hit_dramas WHERE user_id=? AND snapshot_id=?").bind(user.id, old.id).run();
+    await db.prepare("DELETE FROM hit_snapshots WHERE user_id=? AND id=?").bind(user.id, old.id).run();
+  }
+  return c.json({
+    ok: true,
+    unchanged: false,
+    snapshot_id: snapshotId,
+    row_count: normalized.rows.length,
+    skipped: normalized.skipped,
+    checksum,
+  });
+});
+
+/** 选剧程序拉取最新爆款参考快照。 */
+app.get("/api/hitlist/latest", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请升级客户端，改用机器凭证拉取爆款参考" }, 401);
+  await touchClient(c, client);
+  const db = c.env.DB;
+  const snap = await db
+    .prepare(
+      "SELECT id, source, doc_url, fetched_at, row_count, checksum, machine, created_at" +
+        " FROM hit_snapshots WHERE user_id=? AND status='ok' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(user.id)
+    .first<{
+      id: number;
+      source: string;
+      doc_url: string;
+      fetched_at: string;
+      row_count: number;
+      checksum: string;
+      machine: string;
+      created_at: string;
+    }>();
+  const lastErr = await db
+    .prepare("SELECT error, created_at FROM hit_snapshots WHERE user_id=? AND status='error' ORDER BY id DESC LIMIT 1")
+    .bind(user.id)
+    .first<{ error: string; created_at: string }>();
+  if (!snap) {
+    return c.json({ ok: true, snapshot: null, rows: [], last_error: lastErr ?? null });
+  }
+  const rows = await db
+    .prepare(
+      "SELECT row_no,title,norm_title,series_key,alt_titles,platform,rank_no,hot,episodes,release_date,tags" +
+        " FROM hit_dramas WHERE user_id=? AND snapshot_id=?" +
+        " ORDER BY CASE WHEN rank_no>0 THEN rank_no ELSE 1000000+row_no END, hot DESC LIMIT 1000",
+    )
+    .bind(user.id, snap.id)
+    .all<{
+      row_no: number;
+      title: string;
+      norm_title: string;
+      series_key: string;
+      alt_titles: string;
+      platform: string;
+      rank_no: number;
+      hot: number;
+      episodes: number;
+      release_date: string;
+      tags: string;
+    }>();
+  const items = rows.results.map((r) => {
+    let alts: string[] = [];
+    try {
+      const parsed = JSON.parse(r.alt_titles || "[]");
+      if (Array.isArray(parsed)) alts = parsed.map((x) => String(x)).filter(Boolean);
+    } catch {
+      alts = [];
+    }
+    return { ...r, alt_titles: alts };
+  });
+  return c.json({ ok: true, snapshot: snap, rows: items, last_error: lastErr ?? null });
+});
+
+app.get("/hitlist", async (c) => {
+  const user = c.get("user");
+  return c.html(await viewHitlist(c.env, user));
+});
+
 /**
  * 客户端领取发布任务。
  * 只返回本机账号名下待发布 / 失败可重试 / 租约过期的帖子，领取后置为 processing 并加 30 分钟租约。
@@ -2240,6 +2446,9 @@ app.get("/download/wangpai-publish.exe", (c) =>
 );
 app.get("/download/wangpai-pull.exe", (c) =>
   exeResponse(c, "downloads/wangpai-pull.exe", "wangpai-pull.exe"),
+);
+app.get("/download/wangpai-hitlist.exe", (c) =>
+  exeResponse(c, "downloads/wangpai-hitlist.exe", "wangpai-hitlist.exe"),
 );
 app.get("/download", (c) => c.html(viewDownload()));
 

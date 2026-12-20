@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-20.8"
+CLIENT_VERSION = "2026-12-20.9"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -59,6 +59,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 LOCAL_DB = BASE_DIR / ".state" / "wangpai.db"
 POLICY_PATH = BASE_DIR / ".state" / "policy.json"
 AUTO_SELECT_STATE_PATH = BASE_DIR / ".state" / "auto_select.json"
+HITLIST_CACHE_PATH = BASE_DIR / ".state" / "hitlist.json"
 LOG_DIR = BASE_DIR / ".state" / "logs"
 LOG_PENDING = LOG_DIR / "pending.jsonl"
 LOG_UI_MAX_LINES = 2000
@@ -786,6 +787,126 @@ def _series_key(title: str) -> str:
     s = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", s)
     s = re.sub(r"\d+$", "", s)
     return s
+
+
+# ---------------------------------------------------------------- 爆款参考匹配
+def _norm_hit_title(text: str) -> str:
+    import unicodedata
+    s = unicodedata.normalize("NFKC", str(text or "")).lower()
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", s)
+
+
+def _hit_series_key(title: str) -> str:
+    import unicodedata
+    s = unicodedata.normalize("NFKC", str(title or "")).lower()
+    s = re.sub(r"\bseason\s*\d+\b", "", s)
+    s = re.sub(r"第\s*\d+\s*[季部]", "", s)
+    s = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", s)
+    s = re.sub(r"\d+$", "", s)
+    return s
+
+
+def _title_season(text: str) -> int:
+    import unicodedata
+    s = unicodedata.normalize("NFKC", str(text or "")).lower()
+    m = re.search(r"\bseason\s*(\d+)\b", s) or re.search(r"第\s*(\d+)\s*[季部]", s)
+    return int(m.group(1)) if m else 0
+
+
+def _build_hit_index(rows: list) -> dict:
+    exact: dict = {}
+    series: dict = {}
+    all_keys: list = []
+    max_hot = 0.0
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        title = str(row.get("title") or "").strip()
+        names = [title] + [str(x) for x in (row.get("alt_titles") or []) if str(x).strip()]
+        normed = []
+        for name in names:
+            n = _norm_hit_title(name)
+            if not n:
+                continue
+            normed.append((n, _title_season(name)))
+            exact.setdefault(n, row)
+        sk = str(row.get("series_key") or "").strip() or _hit_series_key(title)
+        if sk:
+            series.setdefault(sk, row)
+        for n, season in normed:
+            all_keys.append((n, season, row))
+        try:
+            max_hot = max(max_hot, float(row.get("hot") or 0))
+        except Exception:
+            pass
+    return {"exact": exact, "series": series, "all": all_keys, "max_hot": max_hot}
+
+
+def _match_hit_row(title: str, alias: str, index: dict) -> tuple[float, dict | None]:
+    from difflib import SequenceMatcher
+
+    best_conf, best_row = 0.0, None
+    for raw in (title, alias):
+        if not raw:
+            continue
+        norm = _norm_hit_title(raw)
+        if not norm:
+            continue
+        row = index["exact"].get(norm)
+        if row is not None:
+            return 1.0, row
+        season = _title_season(raw)
+        sk = _hit_series_key(raw)
+        if sk:
+            row = index["series"].get(sk)
+            if row is not None:
+                hs = _title_season(str(row.get("title") or ""))
+                if not (season and hs and season != hs):
+                    conf = 0.94 if (season == hs) else 0.9
+                    if conf > best_conf:
+                        best_conf, best_row = conf, row
+        for hnorm, hseason, hrow in index["all"]:
+            if season and hseason and season != hseason:
+                continue
+            max_len = max(len(norm), len(hnorm))
+            if abs(len(norm) - len(hnorm)) > max(4, int(max_len * 0.25)):
+                continue
+            if len(norm) >= 8 and len(hnorm) >= 8 and (norm in hnorm or hnorm in norm):
+                sim = 0.9
+            else:
+                sim = SequenceMatcher(None, norm, hnorm).ratio()
+            if sim >= 0.84:
+                conf = min(0.88, sim * 0.95)
+                if conf > best_conf:
+                    best_conf, best_row = conf, hrow
+    if best_row is None:
+        return 0.0, None
+    return best_conf, best_row
+
+
+def _hit_priority(row: dict, confidence: float, max_hot: float, total_rows: int) -> float:
+    rank = 0
+    try:
+        rank = int(row.get("rank_no") or 0)
+    except Exception:
+        rank = 0
+    rank_part = 300.0 * max(0.0, 1.0 - (rank - 1) / max(1, total_rows)) if rank > 0 else 60.0
+    hot = 0.0
+    try:
+        hot = float(row.get("hot") or 0)
+    except Exception:
+        hot = 0.0
+    hot_part = 0.0
+    if hot > 0 and max_hot > 0:
+        import math
+        hot_part = 250.0 * min(1.0, math.log10(1.0 + hot) / math.log10(1.0 + max_hot))
+    eps_part = 0.0
+    try:
+        if int(row.get("episodes") or 0) >= 3:
+            eps_part = 20.0
+    except Exception:
+        pass
+    return confidence * 1000.0 + rank_part + hot_part + eps_part
 
 
 def _load_auto_select_state() -> dict:
@@ -8065,6 +8186,42 @@ class App:
             self.log("[自动选剧] 推广列表为空，本轮跳过")
             return
 
+        # 拉取爆款参考列表（失败时降级用本地缓存）
+        hit_rows: list = []
+        hit_snap: dict = {}
+        try:
+            hit_resp = self._api_request("GET", "/api/hitlist/latest", token=self._client_token())
+            if not isinstance(hit_resp, dict) or not hit_resp.get("ok"):
+                raise RuntimeError(str((hit_resp or {}).get("error") or "返回无效"))
+            hit_rows = hit_resp.get("rows") or []
+            hit_snap = hit_resp.get("snapshot") or {}
+            try:
+                HITLIST_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+                HITLIST_CACHE_PATH.write_text(
+                    json.dumps(hit_resp, ensure_ascii=False), encoding="utf-8"
+                )
+            except Exception:
+                pass
+            if hit_snap:
+                self.log(
+                    f"[自动选剧] 爆款参考已同步：{hit_snap.get('fetched_at') or '-'}，共 {len(hit_rows)} 部"
+                )
+            else:
+                self.log("[自动选剧] 爆款参考：服务端暂无快照，按原规则选剧")
+        except Exception as exc:
+            cached = {}
+            try:
+                if HITLIST_CACHE_PATH.is_file():
+                    cached = json.loads(HITLIST_CACHE_PATH.read_text(encoding="utf-8"))
+            except Exception:
+                cached = {}
+            hit_rows = cached.get("rows") or []
+            hit_snap = cached.get("snapshot") or {}
+            self.log(
+                f"[自动选剧] 爆款参考拉取失败，改用本地缓存（{len(hit_rows)} 部）：{exc}"
+            )
+        hit_index = _build_hit_index(hit_rows)
+
         existing_ids: set = set()
         existing_keys: set = set()
         try:
@@ -8128,19 +8285,30 @@ class App:
             if skey and (skey in existing_keys or skey in batch_keys):
                 skipped_dup += 1
                 continue
-            score = (
+            base_score = (
                 rate * 100
                 + float(item.get("new") or 0) * 10
                 + float(item.get("popular") or 0) * 50
                 + float(item.get("top_num") or 0) * 10
             )
             try:
-                score += (int(tid) % 100000) / 1e6
+                base_score += (int(tid) % 100000) / 1e6
             except Exception:
                 pass
+            hit_conf, hit_row = (0.0, None)
+            if hit_rows:
+                hit_conf, hit_row = _match_hit_row(
+                    title, str(item.get("alias") or ""), hit_index
+                )
+            if hit_row is not None:
+                hp = _hit_priority(hit_row, hit_conf, hit_index["max_hot"], len(hit_rows))
+                # 命中爆款的剧整体优先，命中内部按置信度/排名/热度排序
+                score = 1_000_000 + hp * 1000 + min(base_score, 999) * 0.05
+            else:
+                score = base_score
             if skey:
                 batch_keys.add(skey)
-            candidates.append((score, item, thread, rate, title))
+            candidates.append((score, item, thread, rate, title, hit_conf, hit_row))
 
         self.log(
             f"[自动选剧] 列表 {len(tasks)} 条，排除剧场 {skipped_theater} 条、"
@@ -8150,13 +8318,23 @@ class App:
             return
         candidates.sort(key=lambda x: x[0], reverse=True)
         picked = candidates[:remaining]
-        for idx, (score, item, theater, rate, title) in enumerate(picked, 1):
+        hit_candidates = sum(1 for c in candidates if c[6] is not None)
+        if hit_rows:
+            self.log(f"[自动选剧] 爆款参考匹配到候选 {hit_candidates} 部，优先选取")
+        for idx, (score, item, theater, rate, title, hit_conf, hit_row) in enumerate(picked, 1):
             tid = str(item.get("id") or "")
             self.set_status(f"自动选剧 {idx}/{len(picked)}：{title[:16]}")
+            if hit_row is not None:
+                hit_note = (
+                    f"爆款=是（{hit_row.get('title') or '-'} 置信={hit_conf:.2f} "
+                    f"排名={hit_row.get('rank_no') or '-'} 热度={hit_row.get('hot') or '-'}）"
+                )
+            else:
+                hit_note = "爆款=否"
             self.log(
                 f"[自动选剧] {idx}/{len(picked)} 选中 #{tid}《{title}》"
                 f"剧场={theater or '-'} 语言={item.get('language') or '-'} "
-                f"分成={rate:g}% 分数={score:.1f}"
+                f"分成={rate:g}% 分数={score:.1f} {hit_note}"
             )
             try:
                 self._pull_one(tid, False, theater=theater, fallback_title=title)
