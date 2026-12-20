@@ -48,10 +48,13 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-20.10"
+CLIENT_VERSION = "2026-12-21.1"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
-FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
+FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
+BROWSER_ENVS_DIR = BASE_DIR / ".state" / "browser_envs"  # 全局环境编号目录 env_000123
+ENV_LOCKS_DIR = BASE_DIR / ".state" / "env_locks"
+ENV_META_FILE = "env_meta.json"
 PAGE_CREATE_STATE = BASE_DIR / ".state" / "page_creation.json"
 PROFILE_CACHE = BASE_DIR / ".state" / "profile.json"
 DOWNLOAD_DIR = BASE_DIR / "downloads"
@@ -1235,8 +1238,8 @@ _FP_JS_TEMPLATE = r"""(function(){
 })();"""
 
 
-def fb_fingerprint(key) -> dict:
-    """根据账号 key（优先主页 URL / 账号 ID）生成稳定的独立指纹。"""
+def _legacy_fb_fingerprint(key) -> dict:
+    """旧版本地指纹算法：仅用于旧环境首次迁移时冻结原指纹，不能随意修改。"""
     if isinstance(key, dict):
         raw = str(key.get("page_url") or "").strip().lower()
         if not raw:
@@ -1264,9 +1267,28 @@ def fb_fingerprint(key) -> dict:
     }
 
 
-def fb_launch_options(key, headless: bool = False) -> tuple:
+def fb_fingerprint(key) -> dict:
+    """优先使用服务端下发并冻结在账号/环境里的指纹；未分配环境时退回旧算法。"""
+    if isinstance(key, dict):
+        for field in ("env_fingerprint", "fingerprint_json"):
+            raw = key.get(field)
+            if not raw:
+                continue
+            try:
+                fp = json.loads(raw) if isinstance(raw, str) else raw
+                if isinstance(fp, dict) and fp.get("ua") and fp.get("tz"):
+                    return fp
+            except Exception:
+                pass
+    return _legacy_fb_fingerprint(key)
+
+
+def fb_launch_options(key, headless: bool = False, fp: dict | None = None) -> tuple:
     """返回 Playwright launch_persistent_context 的指纹参数和 init script。"""
-    fp = fb_fingerprint(key)
+    if not isinstance(fp, dict) or not fp.get("ua"):
+        fp = fb_fingerprint(key)
+    fp = dict(fp)
+    fp.setdefault("languages", [fp.get("locale") or "en-US", "en"])
     opts = {
         "headless": headless,
         "user_agent": fp["ua"],
@@ -1275,8 +1297,10 @@ def fb_launch_options(key, headless: bool = False) -> tuple:
         "locale": fp["locale"],
         "timezone_id": fp["tz"],
         "device_scale_factor": 1,
-        "color_scheme": fp["color_scheme"],
-        "extra_http_headers": {"Accept-Language": "en-US,en;q=0.9"},
+        "color_scheme": fp.get("color_scheme") or "light",
+        "extra_http_headers": {
+            "Accept-Language": f"{fp['locale']},en;q=0.9",
+        },
         "args": ["--disable-blink-features=AutomationControlled"],
     }
     script = _FP_JS_TEMPLATE.replace("__FP__", json.dumps(fp, ensure_ascii=False))
@@ -1284,13 +1308,50 @@ def fb_launch_options(key, headless: bool = False) -> tuple:
 
 
 def launch_fb_context(p, env_dir, key, headless: bool = False):
-    """以账号专属指纹启动 FB 持久化浏览器环境（同一环境内不同账号也相互隔离）。"""
-    opts, script = fb_launch_options(key, headless=headless)
-    ctx = launch_persistent_chromium(p, env_dir, log=APP_LOG, **opts)
+    """以环境唯一指纹启动 FB 持久化浏览器；受管环境启动前先申请全平台租约。"""
+    env_dir = Path(env_dir)
+    meta = read_env_meta(env_dir)
+    fp = meta.get("fingerprint_json") if isinstance(meta, dict) else None
+    lease = _acquire_env_lease(env_dir)
+    try:
+        opts, script = fb_launch_options(key, headless=headless, fp=fp)
+        ctx = launch_persistent_chromium(p, env_dir, log=APP_LOG, **opts)
+    except Exception:
+        if lease:
+            lease.release()
+        raise
     try:
         ctx.add_init_script(script)
     except Exception:
         pass
+    if lease:
+        state = {"released": False}
+
+        def _release_ctx():
+            if state["released"]:
+                return
+            state["released"] = True
+            try:
+                lease.release()
+            except Exception as exc:
+                APP_LOG(f"[环境] 释放租约失败 {lease.env_id}：{exc}")
+
+        try:
+            ctx.on("close", lambda *_: _release_ctx())
+        except Exception:
+            pass
+        try:
+            orig_close = ctx.close
+
+            def _close_wrapped(*args, **kwargs):
+                try:
+                    return orig_close(*args, **kwargs)
+                finally:
+                    _release_ctx()
+
+            ctx.close = _close_wrapped
+        except Exception:
+            pass
     return ctx
 
 
@@ -1309,17 +1370,88 @@ def _profile_dir_value(path: Path) -> str:
         return str(path)
 
 
-def account_profile_path(account) -> Path:
-    """账号的浏览器环境目录；没有登记时用 .state/fb_profiles/a<id>。"""
+def _acct_value(account, key: str, default=""):
     try:
-        raw = (account.get("profile_dir") or "") if isinstance(account, dict) else (account["profile_dir"] or "")
+        if account is None:
+            return default
+        if hasattr(account, "get"):
+            v = account.get(key, default)
+        else:
+            v = account[key]
+        return default if v is None else v
     except Exception:
-        raw = ""
-    raw = str(raw).strip()
+        return default
+
+
+def _env_platform(local_platform: str) -> str:
+    p = str(local_platform or "").strip()
+    if p == "facebook_profile":
+        return "facebook_profile"
+    if p in ("facebook", "facebook_page"):
+        return "facebook_page"
+    return p or "facebook_profile"
+
+
+def _load_local_account(account_id: int) -> dict | None:
+    if not account_id:
+        return None
+    conn = local_db()
+    try:
+        row = conn.execute("SELECT * FROM accounts WHERE id=?", (int(account_id),)).fetchone()
+        return dict(row) if row else None
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
+def _hydrate_account(account) -> dict:
+    """把 sqlite Row 或只带部分字段的 dict 补全为完整账号行（含全局环境字段）。"""
+    if isinstance(account, dict):
+        data = dict(account)
+    elif hasattr(account, "keys"):
+        data = {k: account[k] for k in account.keys()}
+    else:
+        data = dict(account or {})
+    aid = int(data.get("id") or 0)
+    if aid:
+        row = _load_local_account(aid)
+        if row:
+            merged = row
+            for k, v in data.items():
+                if v not in (None, "") or k not in merged:
+                    merged[k] = v
+            # 环境归属字段以本地库为准，避免旧调用方传入的空字段覆盖
+            for k in ("env_id", "env_fingerprint", "env_fingerprint_version", "server_account_id"):
+                rv = row.get(k)
+                if rv not in (None, ""):
+                    merged[k] = rv
+            data = merged
+    return data
+
+
+def _raw_profile_path(account) -> Path:
+    """旧版目录逻辑：profile_dir 优先，否则 .state/fb_profiles/a<id>。"""
+    raw = str(_acct_value(account, "profile_dir") or "").strip()
     if raw:
         path = Path(raw)
         return path if path.is_absolute() else BASE_DIR / path
-    return FB_PROFILES_DIR / f"a{int(account['id'])}"
+    return FB_PROFILES_DIR / f"a{int(_acct_value(account, 'id') or 0)}"
+
+
+def account_profile_path(account) -> Path:
+    """账号的浏览器环境目录：优先 .state/browser_envs/<env_id>，兼容旧 profile_dir。"""
+    env_id = str(_acct_value(account, "env_id") or "").strip()
+    rawp = _raw_profile_path(account)
+    if env_id:
+        target = BROWSER_ENVS_DIR / env_id
+        if target.exists():
+            return target
+        # 迁移尚未完成：旧目录还在时继续用旧目录，避免丢登录态
+        if rawp.exists() and rawp.resolve() != target.resolve():
+            return rawp
+        return target
+    return rawp
 
 
 def account_profile_label(account) -> str:
@@ -1333,21 +1465,586 @@ def account_profile_label(account) -> str:
     return path.name
 
 
+def read_env_meta(env_dir) -> dict | None:
+    try:
+        meta_path = Path(env_dir) / ENV_META_FILE
+        if not meta_path.is_file():
+            return None
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def write_env_meta(env_dir, env: dict) -> None:
+    """把服务端下发的 env_id/指纹写入环境目录，迁移目录时自动随之移动。"""
+    if not isinstance(env, dict) or not env.get("env_id"):
+        return
+    fp = env.get("fingerprint_json")
+    if isinstance(fp, str):
+        try:
+            fp = json.loads(fp)
+        except Exception:
+            fp = {}
+    try:
+        path = Path(env_dir)
+        path.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "env_id": str(env.get("env_id") or ""),
+            "fingerprint_version": int(env.get("fingerprint_version") or 1),
+            "fingerprint_json": fp if isinstance(fp, dict) else {},
+            "platform": str(env.get("platform") or ""),
+            "timezone": str(env.get("timezone") or ""),
+            "egress_region": str(env.get("egress_region") or ""),
+            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        tmp = path / f"{ENV_META_FILE}.tmp"
+        tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path / ENV_META_FILE)
+    except Exception:
+        pass
+
+
+def _env_api(method: str, path: str, payload: dict | None = None, timeout: int = 15) -> dict:
+    """模块级环境接口（给所有浏览器启动路径使用，不依赖 App 实例）。"""
+    cfg = load_config()
+    base_url = str(cfg.get("base_url") or DEFAULT_BASE).rstrip("/")
+    token = str(cfg.get("client_token") or "").strip()
+    if not token:
+        raise RuntimeError("机器凭证未初始化")
+    data = None
+    if method.upper() != "GET":
+        data = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        base_url + path,
+        data=data,
+        method=method.upper(),
+        headers={
+            "Content-Type": "application/json",
+            "X-Api-Token": token,
+            "User-Agent": f"WangpaiClient/{CLIENT_VERSION}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            text = resp.read().decode("utf-8", errors="replace")
+            body = json.loads(text) if text else {}
+            if resp.status >= 400 or (isinstance(body, dict) and body.get("error")):
+                raise RuntimeError(str((body or {}).get("error") or f"HTTP {resp.status}"))
+            return body if isinstance(body, dict) else {}
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+            body = json.loads(raw) if raw else {}
+        except Exception:
+            body = {}
+        msg = str((body or {}).get("error") or f"HTTP {exc.code}")
+        holder = str((body or {}).get("lease_machine") or "").strip()
+        if holder:
+            msg += f"（占用机器：{holder}）"
+        raise RuntimeError(msg) from exc
+
+
+def _save_local_account_env(
+    account_id: int,
+    env: dict,
+    server_account_id: int | None = None,
+    profile_dir: str | None = None,
+) -> None:
+    if not account_id or not isinstance(env, dict) or not env.get("env_id"):
+        return
+    fp = env.get("fingerprint_json")
+    if not isinstance(fp, str):
+        fp = json.dumps(fp or {}, ensure_ascii=False)
+    sid = int(server_account_id or 0) or None
+    conn = local_db()
+    try:
+        conn.execute(
+            "UPDATE accounts SET env_id=?, env_fingerprint=?, env_fingerprint_version=?," +
+            " server_account_id=COALESCE(?, server_account_id)," +
+            " profile_dir=COALESCE(?, profile_dir) WHERE id=?",
+            (
+                str(env.get("env_id") or ""),
+                fp,
+                int(env.get("fingerprint_version") or 1),
+                sid,
+                profile_dir,
+                int(account_id),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _env_from_local_row(row: dict) -> dict | None:
+    env_id = str(row.get("env_id") or "").strip()
+    raw = str(row.get("env_fingerprint") or "").strip()
+    if not env_id or not raw:
+        return None
+    try:
+        fp = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(fp, dict) or not fp.get("ua"):
+        return None
+    return {
+        "env_id": env_id,
+        "fingerprint_version": int(row.get("env_fingerprint_version") or 1),
+        "fingerprint_json": fp,
+        "platform": _env_platform(str(row.get("platform") or "")),
+        "account_id": int(row.get("server_account_id") or 0) or None,
+        "timezone": str(fp.get("tz") or ""),
+        "egress_region": "",
+    }
+
+
+def _copy_browser_profile(src: Path, dst: Path) -> None:
+    """复制 Chromium 持久化环境（排除缓存、锁和旧环境元数据）。"""
+    src = Path(src)
+    dst = Path(dst)
+    if dst.exists():
+        return
+    if not src.exists():
+        raise RuntimeError(f"源浏览器环境不存在：{src}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f"{dst.name}.tmp{int(time.time())}")
+    if tmp.exists():
+        shutil.rmtree(tmp, ignore_errors=True)
+    ignore = shutil.ignore_patterns(
+        "Singleton*", "lockfile", "*.log", ENV_META_FILE,
+        "Cache", "Code Cache", "GPUCache", "ShaderCache", "GrShaderCache", "Crashpad",
+    )
+    shutil.copytree(src, tmp, ignore=ignore)
+    tmp.rename(dst)
+
+
+def _shared_profile_count(path: Path) -> int:
+    try:
+        target = path.resolve()
+    except Exception:
+        target = path
+    count = 0
+    for acct in list_accounts_local():
+        try:
+            old = _raw_profile_path(acct)
+            if old.resolve() == target:
+                count += 1
+        except Exception:
+            continue
+    return count
+
+
+def _move_legacy_browser_dir(old: Path, target: Path, log=APP_LOG) -> None:
+    """旧 .state/fb_profiles/aN → .state/browser_envs/env_xxx；共享目录复制不破坏其他账号。"""
+    old = Path(old)
+    target = Path(target)
+    if old.resolve() == target.resolve() or not old.exists() or target.exists():
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shared = _shared_profile_count(old) > 1
+    if shared:
+        _copy_browser_profile(old, target)
+        log(f"[环境] 旧环境被多个账号共用，已复制独立副本：{old.name} → {target.name}")
+        return
+    try:
+        old.rename(target)
+        log(f"[环境] 旧环境目录已迁移：{old.name} → {target.name}")
+    except Exception:
+        _copy_browser_profile(old, target)
+        shutil.rmtree(old, ignore_errors=True)
+        log(f"[环境] 旧环境目录已复制迁移：{old.name} → {target.name}")
+
+
+def ensure_account_env(account, log=APP_LOG) -> dict | None:
+    """确保本地账号拿到服务端全局 env_id 与指纹；旧账号首次迁移冻结原指纹并改名目录。"""
+    acct = _hydrate_account(account)
+    aid = int(acct.get("id") or 0)
+    if not aid:
+        return None
+    local_platform = str(acct.get("platform") or "")
+    if local_platform not in ("facebook", "facebook_page", "facebook_profile"):
+        return None
+    env = _env_from_local_row(acct)
+    if env:
+        target = BROWSER_ENVS_DIR / env["env_id"]
+        old = _raw_profile_path(acct)
+        try:
+            if old.exists() and old.resolve() != target.resolve() and not target.exists():
+                _move_legacy_browser_dir(old, target, log=log)
+            if target.exists():
+                write_env_meta(target, env)
+                _save_local_account_env(
+                    aid, env, profile_dir=_profile_dir_value(target)
+                )
+        except Exception as exc:
+            log(f"[环境] 补迁账号 #{aid} 环境失败：{exc}")
+        return env
+    old_path = _raw_profile_path(acct)
+    old_exists = old_path.exists()
+    raw_profile = str(acct.get("profile_dir") or "").strip()
+    legacy_fp = None
+    if old_exists or raw_profile:
+        try:
+            legacy_fp = _legacy_fb_fingerprint(acct)
+        except Exception:
+            legacy_fp = None
+    cfg = load_config()
+    payload: dict = {
+        "platform": _env_platform(local_platform),
+        "egress_region": str(cfg.get("egress_region") or "").strip(),
+    }
+    if legacy_fp:
+        payload["legacy_fingerprint"] = legacy_fp
+    sid = int(acct.get("server_account_id") or 0)
+    if sid > 0:
+        payload["account_id"] = sid
+    try:
+        resp = _env_api("POST", "/api/agent/envs/ensure", payload)
+        env = resp.get("env") or {}
+        env_id = str(env.get("env_id") or "").strip()
+        fp = env.get("fingerprint_json")
+        if isinstance(fp, str):
+            fp = json.loads(fp)
+        if not env_id or not isinstance(fp, dict) or not fp.get("ua"):
+            raise RuntimeError("服务端未返回有效的环境编号或指纹")
+        env["fingerprint_json"] = fp
+        target = BROWSER_ENVS_DIR / env_id
+        if old_exists and old_path.resolve() != target.resolve():
+            _move_legacy_browser_dir(old_path, target, log=log)
+        dir_value = None
+        if target.exists():
+            write_env_meta(target, env)
+            dir_value = _profile_dir_value(target)
+        _save_local_account_env(aid, env, profile_dir=dir_value)
+        return env
+    except Exception as exc:
+        log(f"[环境] 账号 #{aid} 获取全局环境失败，暂用旧环境：{exc}")
+        return None
+
+
 def ensure_account_profile(account: dict, create: bool = True) -> Path:
-    """确保账号有独立浏览器环境，并把目录写回数据库。"""
-    path = account_profile_path(account)
+    """确保账号有独立浏览器环境（全局 env_id 目录）并把目录写回数据库。"""
+    acct = _hydrate_account(account)
+    env = None
+    if int(acct.get("id") or 0) and str(acct.get("platform") or "") in (
+        "facebook", "facebook_page", "facebook_profile"
+    ):
+        env = ensure_account_env(acct)
+        if env:
+            acct["env_id"] = env["env_id"]
+            acct["env_fingerprint"] = json.dumps(env.get("fingerprint_json") or {}, ensure_ascii=False)
+            acct["env_fingerprint_version"] = int(env.get("fingerprint_version") or 1)
+            if env.get("account_id"):
+                acct["server_account_id"] = env.get("account_id")
+    path = account_profile_path(acct)
     if create:
         path.mkdir(parents=True, exist_ok=True)
+        if env and path.resolve() == (BROWSER_ENVS_DIR / env["env_id"]).resolve():
+            write_env_meta(path, env)
     value = _profile_dir_value(path)
-    if str(account.get("profile_dir") or "").strip() != value:
+    if str(acct.get("profile_dir") or "").strip() != value:
         conn = local_db()
         try:
-            conn.execute("UPDATE accounts SET profile_dir=? WHERE id=?", (value, account["id"]))
+            conn.execute("UPDATE accounts SET profile_dir=? WHERE id=?", (value, acct["id"]))
             conn.commit()
         finally:
             conn.close()
-        account["profile_dir"] = value
+        acct["profile_dir"] = value
+    if isinstance(account, dict):
+        for key in (
+            "profile_dir", "env_id", "env_fingerprint",
+            "env_fingerprint_version", "server_account_id",
+        ):
+            if key in acct:
+                account[key] = acct[key]
     return path
+
+
+def create_new_browser_env(platform: str = "facebook_profile", log=APP_LOG) -> dict | None:
+    """给尚未登记的新账号申请全新全局环境（服务端生成指纹并返回 env_id）。"""
+    try:
+        cfg = load_config()
+        resp = _env_api(
+            "POST",
+            "/api/agent/envs/ensure",
+            {
+                "platform": _env_platform(platform),
+                "egress_region": str(cfg.get("egress_region") or "").strip(),
+            },
+        )
+        env = resp.get("env") or {}
+        env_id = str(env.get("env_id") or "").strip()
+        fp = env.get("fingerprint_json")
+        if isinstance(fp, str):
+            fp = json.loads(fp)
+        if not env_id or not isinstance(fp, dict) or not fp.get("ua"):
+            raise RuntimeError("服务端未返回有效的环境编号或指纹")
+        env["fingerprint_json"] = fp
+        target = BROWSER_ENVS_DIR / env_id
+        target.mkdir(parents=True, exist_ok=True)
+        write_env_meta(target, env)
+        return env
+    except Exception as exc:
+        log(f"[环境] 申请新浏览器环境失败，暂用旧环境：{exc}")
+        return None
+
+
+def adopt_server_env(
+    account_id: int,
+    env: dict | None,
+    server_account_id: int | None = None,
+    source_dir: Path | None = None,
+    log=APP_LOG,
+) -> Path | None:
+    """把服务端返回的环境绑定到本地账号，必要时复制现有/来源 profile 并写 meta。"""
+    aid = int(account_id or 0)
+    if not aid or not isinstance(env, dict) or not env.get("env_id"):
+        return None
+    env_id = str(env.get("env_id") or "").strip()
+    fp = env.get("fingerprint_json")
+    if isinstance(fp, str):
+        try:
+            fp = json.loads(fp)
+        except Exception:
+            fp = None
+    if not isinstance(fp, dict):
+        row = _load_local_account(aid)
+        if row:
+            env = dict(env)
+            env["fingerprint_json"] = json.loads(row.get("env_fingerprint") or "{}")
+    if not isinstance(env.get("fingerprint_json"), dict):
+        log(f"[环境] 账号 #{aid} 服务端环境 {env_id} 指纹无效，已忽略")
+        return None
+    target = BROWSER_ENVS_DIR / env_id
+    row = _load_local_account(aid)
+    prev = account_profile_path(row) if row else None
+    try:
+        if not target.exists():
+            src = Path(source_dir) if source_dir else None
+            if src and src.exists() and src.resolve() != target.resolve():
+                _copy_browser_profile(src, target)
+            elif (
+                prev and prev.exists() and prev.resolve() != target.resolve()
+                and prev.name != f"a{aid}"
+            ):
+                _copy_browser_profile(prev, target)
+        dir_value = None
+        if target.exists():
+            write_env_meta(target, env)
+            dir_value = _profile_dir_value(target)
+        _save_local_account_env(aid, env, server_account_id=server_account_id, profile_dir=dir_value)
+        return target if target.exists() else None
+    except Exception as exc:
+        log(f"[环境] 绑定账号 #{aid} 环境 {env_id} 失败：{exc}")
+        return None
+
+
+def setup_page_browser_env(
+    page_account_id: int,
+    source_env_dir: Path,
+    env_data: dict | None = None,
+    log=APP_LOG,
+) -> Path | None:
+    """为公共主页准备独立环境：优先用服务端新建的 env_id，并从个人号环境复制登录态。"""
+    aid = int(page_account_id or 0)
+    if not aid:
+        return None
+    source = Path(source_env_dir) if source_env_dir else None
+    if isinstance(env_data, dict) and env_data.get("env_id"):
+        return adopt_server_env(aid, env_data, source_dir=source, log=log)
+    row = _load_local_account(aid)
+    if not row:
+        return None
+    env = ensure_account_env(row, log=log)
+    if not env:
+        target = FB_PROFILES_DIR / f"a{aid}"
+        try:
+            if not target.exists() and source and source.exists():
+                _copy_browser_profile(source, target)
+            set_account_profile_dir(aid, _profile_dir_value(target))
+        except Exception as exc:
+            log(f"[环境] 复制主页旧环境失败：{exc}")
+        return target
+    target = BROWSER_ENVS_DIR / str(env["env_id"])
+    try:
+        if not target.exists() and source and source.exists():
+            _copy_browser_profile(source, target)
+        if target.exists():
+            write_env_meta(target, env)
+            _save_local_account_env(aid, env, profile_dir=_profile_dir_value(target))
+        return target
+    except Exception as exc:
+        log(f"[环境] 准备主页环境 {target.name} 失败：{exc}")
+        return target
+
+
+# ---------------------------------------------------------------- 环境租约（同一 env 同时仅一台机器）
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    try:
+        if os.name == "nt":
+            import ctypes
+            handle = ctypes.windll.kernel32.OpenProcess(0x00100000, False, int(pid))
+            if not handle:
+                return False
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return True
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+class EnvLease:
+    def __init__(self, env_id: str, machine: str, lease_token: str, lock_path: Path):
+        self.env_id = env_id
+        self.machine = machine
+        self.lease_token = lease_token
+        self.lock_path = lock_path
+        self.refcount = 1
+        self.released = False
+        self.stop = threading.Event()
+        self.thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        def loop():
+            while not self.stop.wait(60):
+                try:
+                    _env_api(
+                        "POST",
+                        f"/api/agent/envs/{urllib.parse.quote(self.env_id)}/heartbeat",
+                        {"lease_token": self.lease_token},
+                        timeout=10,
+                    )
+                    try:
+                        os.utime(self.lock_path, None)
+                        info = json.loads(self.lock_path.read_text(encoding="utf-8"))
+                        info["ts"] = time.time()
+                        info["lease_token"] = self.lease_token
+                        self.lock_path.write_text(json.dumps(info), encoding="utf-8")
+                    except Exception:
+                        pass
+                except Exception as exc:
+                    APP_LOG(f"[环境] 租约续期失败 {self.env_id}：{exc}")
+
+        self.thread = threading.Thread(target=loop, daemon=True)
+        self.thread.start()
+
+    def release(self) -> None:
+        with _ENV_LEASE_LOCK:
+            if self.released:
+                return
+            self.refcount -= 1
+            if self.refcount > 0:
+                return
+            self.released = True
+            _ACTIVE_ENV_LEASES.pop(self.env_id, None)
+            self.stop.set()
+        try:
+            _env_api(
+                "POST",
+                f"/api/agent/envs/{urllib.parse.quote(self.env_id)}/release",
+                {"lease_token": self.lease_token},
+                timeout=10,
+            )
+        except Exception as exc:
+            APP_LOG(f"[环境] 释放租约失败 {self.env_id}：{exc}")
+        try:
+            if self.lock_path.exists():
+                info = json.loads(self.lock_path.read_text(encoding="utf-8"))
+                if int(info.get("pid") or 0) == os.getpid():
+                    self.lock_path.unlink()
+        except Exception:
+            try:
+                self.lock_path.unlink()
+            except Exception:
+                pass
+
+
+_ACTIVE_ENV_LEASES: dict[str, EnvLease] = {}
+_ENV_LEASE_LOCK = threading.Lock()
+_ENV_ID_RE = re.compile(r"^env_\d{6,}$")
+
+
+def _acquire_env_lease(env_dir, log=APP_LOG) -> EnvLease | None:
+    """受管 env 目录启动浏览器前申请租约：本机文件锁 + 服务端跨机器租约。"""
+    env_dir = Path(env_dir)
+    env_id = env_dir.name
+    if not _ENV_ID_RE.match(env_id):
+        return None
+    cfg = load_config()
+    token = str(cfg.get("client_token") or "").strip()
+    if not token:
+        return None
+    meta = read_env_meta(env_dir)
+    if not meta or str(meta.get("env_id") or "") != env_id:
+        return None
+    machine = str(cfg.get("machine_name") or cfg.get("machine") or MACHINE_NAME).strip() or MACHINE_NAME
+    with _ENV_LEASE_LOCK:
+        existing = _ACTIVE_ENV_LEASES.get(env_id)
+        if existing and not existing.released:
+            existing.refcount += 1
+            return existing
+        ENV_LOCKS_DIR.mkdir(parents=True, exist_ok=True)
+        lock_path = ENV_LOCKS_DIR / f"{env_id}.lock"
+        if lock_path.exists():
+            try:
+                info = json.loads(lock_path.read_text(encoding="utf-8"))
+            except Exception:
+                info = {}
+            pid = int(info.get("pid") or 0)
+            try:
+                fresh = time.time() - lock_path.stat().st_mtime < 180
+            except Exception:
+                fresh = False
+            if pid and pid != os.getpid() and fresh and _pid_alive(pid):
+                raise RuntimeError(f"浏览器环境 {env_id} 正在本机被其他进程使用")
+            try:
+                lock_path.unlink()
+            except Exception:
+                pass
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, json.dumps({"pid": os.getpid(), "ts": time.time()}).encode("utf-8"))
+            os.close(fd)
+        except FileExistsError as exc:
+            raise RuntimeError(f"浏览器环境 {env_id} 正在本机被其他进程使用") from exc
+        try:
+            resp = _env_api(
+                "POST",
+                f"/api/agent/envs/{urllib.parse.quote(env_id)}/lease",
+                {},
+                timeout=12,
+            )
+            lease_token = str(resp.get("lease_token") or "")
+            if not lease_token:
+                raise RuntimeError("服务端未返回环境租约")
+        except Exception:
+            try:
+                lock_path.unlink()
+            except Exception:
+                pass
+            raise
+        try:
+            lock_path.write_text(
+                json.dumps({
+                    "pid": os.getpid(),
+                    "ts": time.time(),
+                    "lease_token": lease_token,
+                }),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        lease = EnvLease(env_id, machine, lease_token, lock_path)
+        _ACTIVE_ENV_LEASES[env_id] = lease
+        lease.start()
+        log(f"[环境] 已获取租约 {env_id}（机器 {machine}）")
+        return lease
 
 
 def set_account_profile_dir(account_id: int, path: Path) -> None:
@@ -1410,6 +2107,14 @@ def _migrate_local_db(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE accounts ADD COLUMN check_note TEXT")
     if "profile_dir" not in acc_cols:
         conn.execute("ALTER TABLE accounts ADD COLUMN profile_dir TEXT")
+    for col, typ in (
+        ("env_id", "TEXT"),
+        ("server_account_id", "INTEGER"),
+        ("env_fingerprint", "TEXT"),
+        ("env_fingerprint_version", "INTEGER"),
+    ):
+        if col not in acc_cols:
+            conn.execute(f"ALTER TABLE accounts ADD COLUMN {col} {typ}")
     # 旧版只有一个登录环境，归给最早的 FB 个人主页账号，老用户无需重新登录
     legacy_rel = _profile_dir_value(FB_STATE_DIR)
     used = conn.execute(
@@ -2678,6 +3383,10 @@ class App:
         self.refresh_local_info()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         root.after(1500, self._check_update)
+        try:
+            self._migrate_browser_envs_startup()
+        except Exception as exc:
+            self.log(f"[环境] 启动迁移异常：{exc}")
         if self.role == "publish":
             root.after(6000, self._auto_speedtest)
             self._load_policy_cache()
@@ -2689,6 +3398,38 @@ class App:
             threading.Thread(target=self._auto_select_loop, daemon=True).start()
             threading.Thread(target=self._hitlist_loop, daemon=True).start()
         threading.Thread(target=self._log_upload_loop, daemon=True).start()
+
+    def _migrate_browser_envs_startup(self) -> None:
+        """升级后首次启动：给旧 FB 账号补全局 env_id，冻结旧指纹并把 aN 目录迁移到 browser_envs。"""
+        cfg = load_config()
+        if not str(cfg.get("client_token") or "").strip():
+            return
+        accounts = [
+            a for a in list_accounts_local()
+            if str(a.get("platform") or "") in ("facebook", "facebook_page", "facebook_profile")
+            and str(a.get("status") or "") != "ignored"
+            and not _is_avatar_url(str(a.get("page_url") or ""))
+        ]
+        migrated = 0
+        failed = 0
+        for acct in accounts:
+            has_env = bool(str(acct.get("env_id") or "").strip())
+            has_dir = account_profile_path(acct).exists() or bool(str(acct.get("profile_dir") or "").strip())
+            if not has_env and not has_dir:
+                continue
+            try:
+                env = ensure_account_env(acct, log=self.log)
+                if env and (BROWSER_ENVS_DIR / str(env["env_id"])).exists():
+                    migrated += 1
+                elif not env:
+                    failed += 1
+            except Exception as exc:
+                failed += 1
+                self.log(f"[环境] 账号「{acct.get('name') or acct.get('id')}」迁移失败：{exc}")
+        if migrated:
+            self.log(f"[环境] 启动迁移完成：{migrated} 个账号已使用全局环境编号")
+        if failed:
+            self.log(f"[环境] 有 {failed} 个账号暂未完成迁移，将在下次启动或使用前重试")
 
     # ---------- UI
     def _build_ui(self) -> None:
@@ -4059,16 +4800,31 @@ class App:
             if str(acct.get("status") or "") == "ignored" or _is_avatar_url(url):
                 skipped += 1
                 continue
+            acct_full = _hydrate_account(acct)
+            try:
+                env_prepared = ensure_account_env(acct_full, log=self.log)
+                if env_prepared:
+                    acct_full["env_id"] = env_prepared["env_id"]
+                    acct_full["env_fingerprint"] = json.dumps(
+                        env_prepared.get("fingerprint_json") or {}, ensure_ascii=False
+                    )
+                    acct_full["env_fingerprint_version"] = int(
+                        env_prepared.get("fingerprint_version") or 1
+                    )
+            except Exception as exc:
+                self.log(f"[环境] 同步前准备账号环境失败：{exc}")
             payload = {
-                "platform": acct.get("platform") or "facebook_profile",
-                "name": acct.get("name") or "",
-                "handle": acct.get("handle") or "",
+                "platform": acct_full.get("platform") or "facebook_profile",
+                "name": acct_full.get("name") or "",
+                "handle": acct_full.get("handle") or "",
                 "page_url": url,
-                "external_id": acct.get("external_id") or "",
+                "external_id": acct_full.get("external_id") or "",
             }
+            if str(acct_full.get("env_id") or "").strip():
+                payload["env_id"] = str(acct_full.get("env_id") or "").strip()
             if (payload["platform"] in ("facebook", "facebook_page")
-                    and owners_by_dir.get(str(acct.get("profile_dir") or ""))):
-                payload["source_account_url"] = owners_by_dir[str(acct.get("profile_dir") or "")]
+                    and owners_by_dir.get(str(acct_full.get("profile_dir") or ""))):
+                payload["source_account_url"] = owners_by_dir[str(acct_full.get("profile_dir") or "")]
             try:
                 resp = self._api_request("POST", "/api/accounts/upsert", payload, token=token)
                 if isinstance(resp, dict) and resp.get("deleted"):
@@ -4079,11 +4835,28 @@ class App:
                         f"{acct.get('name') or url}"
                     )
                     continue
-                server_name = str(((resp or {}).get("account") or {}).get("name") or "").strip()
+                server_account = (resp or {}).get("account") or {}
+                server_name = str(server_account.get("name") or "").strip()
                 local_name = str(acct.get("name") or "").strip()
                 if server_name and server_name != local_name:
                     update_account_name_local(int(acct.get("id") or 0), server_name)
                     self.log(f"[工作流] 账号名称已修正：{local_name or '-'} → {server_name}")
+                server_env = (resp or {}).get("env")
+                server_id = int(server_account.get("id") or 0) or None
+                acct_id = int(acct_full.get("id") or 0)
+                if isinstance(server_env, dict) and server_env.get("env_id") and acct_id:
+                    # 以服务端环境为准（若服务端已有同账号环境，本地会切换到该全局 env_id）
+                    adopt_server_env(acct_id, server_env, server_account_id=server_id, log=self.log)
+                elif acct_id and server_id:
+                    conn = local_db()
+                    try:
+                        conn.execute(
+                            "UPDATE accounts SET server_account_id=? WHERE id=?",
+                            (server_id, acct_id),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
                 urls.append(url)
             except Exception as exc:
                 self.log(f"[工作流] 主页同步失败 {acct.get('name') or url}：{exc}")
@@ -4145,14 +4918,30 @@ class App:
             if tmp.exists():
                 shutil.rmtree(tmp, ignore_errors=True)
             ignore = shutil.ignore_patterns(
-                "Singleton*", "lockfile", "*.log",
+                "Singleton*", "lockfile", "*.log", ENV_META_FILE,
                 "Cache", "Code Cache", "GPUCache", "ShaderCache", "GrShaderCache", "Crashpad",
             )
             shutil.copytree(src, tmp, ignore=ignore)
             tmp.rename(dst)
 
     def _prepare_agent_profiles(self) -> None:
-        """确保每个公共主页使用独立浏览器环境（独立指纹），不与个人号共用同一目录。"""
+        """确保每个账号使用全局 env_id 独立环境；旧环境先迁移，无法迁移时再按旧逻辑拆分。"""
+        accounts = [
+            a for a in list_accounts_local()
+            if str(a.get("platform") or "") in ("facebook", "facebook_page", "facebook_profile")
+            and str(a.get("status") or "") != "ignored"
+            and not _is_avatar_url(str(a.get("page_url") or ""))
+        ]
+        for acct in accounts:
+            try:
+                env = ensure_account_env(acct, log=self.log)
+                if not env:
+                    continue
+                target = BROWSER_ENVS_DIR / str(env["env_id"])
+                if target.exists() and not (target / ENV_META_FILE).exists():
+                    write_env_meta(target, env)
+            except Exception as exc:
+                self.log(f"[环境] 账号「{acct.get('name') or acct.get('id')}」环境准备失败：{exc}")
         accounts = [
             a for a in list_accounts_local()
             if str(a.get("platform") or "") in ("facebook", "facebook_page", "facebook_profile")
@@ -4468,7 +5257,7 @@ class App:
         }
         err: dict = {}
         try:
-            ids = self._import_one_account(rec, err)
+            ids = self._import_one_account(rec, err, env_data=item.get("env"))
         except Exception as exc:
             ids = None
             err["kind"] = "other"
@@ -4788,16 +5577,18 @@ class App:
                                   note=f"客户端异常：{exc}")
 
     def _report_page_job(self, job_id: int, status: str, token: str,
-                         page_url: str = "", note: str = "") -> None:
+                         page_url: str = "", note: str = "") -> dict:
         if not job_id:
-            return
+            return {}
         try:
-            self._api_request(
+            res = self._api_request(
                 "POST", f"/api/agent/page-jobs/{job_id}/result",
                 {"status": status, "page_url": page_url, "note": note}, token=token,
             )
+            return res if isinstance(res, dict) else {}
         except Exception as exc:
             self.log(f"[建页] 回报任务 {job_id} 失败：{exc}")
+            return {}
 
     def _agent_create_page(self, job: dict, token: str) -> None:
         """为指定个人号创建公共主页；触发验证时先上报，再留 15 分钟等人工完成。"""
@@ -4962,19 +5753,42 @@ class App:
 
         if result and result.get("url"):
             page_url = str(result["url"])
+            reported = False
             try:
                 res = upsert_account_local(
                     "facebook_page", result.get("name") or name, page_url, "",
                     str(result.get("id") or ""),
                 )
                 if res.get("id"):
-                    page_env = FB_PROFILES_DIR / f"a{int(res['id'])}"
-                    try:
-                        self._clone_profile_dir(Path(env_dir), page_env)
-                        set_account_profile_dir(int(res["id"]), _profile_dir_value(page_env))
-                    except Exception as exc:
-                        self.log(f"[建页] 创建独立主页环境失败，沿用共享环境：{exc}")
-                        set_account_profile_dir(int(res["id"]), env_dir)
+                    local_page_id = int(res["id"])
+                    # 先回传建页结果让服务端创建全局环境，再按 env_id 复制个人号登录态
+                    report_res = self._report_page_job(job_id, "created", token, page_url=page_url)
+                    reported = True
+                    server_env = report_res.get("env") if isinstance(report_res, dict) else None
+                    server_acc_id = int((report_res or {}).get("account_id") or 0) or None
+                    page_env = None
+                    if isinstance(server_env, dict) and server_env.get("env_id"):
+                        page_env = adopt_server_env(
+                            local_page_id,
+                            server_env,
+                            server_account_id=server_acc_id,
+                            source_dir=Path(env_dir),
+                            log=self.log,
+                        )
+                    if not page_env:
+                        page_env = setup_page_browser_env(
+                            local_page_id, Path(env_dir), log=self.log
+                        )
+                    if page_env:
+                        self.log(f"[建页] 主页全局环境：{local_page_id} → {page_env.name}")
+                    else:
+                        legacy_env = FB_PROFILES_DIR / f"a{local_page_id}"
+                        try:
+                            self._clone_profile_dir(Path(env_dir), legacy_env)
+                            set_account_profile_dir(local_page_id, _profile_dir_value(legacy_env))
+                        except Exception as exc:
+                            self.log(f"[建页] 创建独立主页环境失败，沿用共享环境：{exc}")
+                            set_account_profile_dir(local_page_id, env_dir)
                 PAGE_CREATE_STATE.parent.mkdir(parents=True, exist_ok=True)
                 PAGE_CREATE_STATE.write_text(
                     json.dumps({
@@ -4988,7 +5802,8 @@ class App:
                 self.ui(self.refresh_all)
             except Exception as exc:
                 self.log(f"[建页] 本地登记失败：{exc}")
-            self._report_page_job(job_id, "created", token, page_url=page_url)
+            if not reported:
+                self._report_page_job(job_id, "created", token, page_url=page_url)
             self.log(f"[建页] 完成：{result.get('name') or name} → {page_url}")
         else:
             self._report_page_job(job_id, "failed", token, note=error or "建页未完成")
@@ -6279,7 +7094,8 @@ class App:
         self.ui(self.refresh_accounts)
         self.log(f"[导入] 完成：成功 {ok_count} 条，失败 {fail_count} 条")
 
-    def _import_one_account(self, rec: dict, error_out: dict | None = None) -> list[int] | None:
+    def _import_one_account(self, rec: dict, error_out: dict | None = None,
+                            env_data: dict | None = None) -> list[int] | None:
         def _fail(kind: str, reason: str) -> None:
             if error_out is not None:
                 error_out["kind"] = kind
@@ -6298,6 +7114,13 @@ class App:
             str(rec.get("cookie") or ""), state="pending",
             note="已写入本地，待校验登录态",
         )
+        if isinstance(env_data, dict) and env_data.get("env_id"):
+            adopt_server_env(
+                acct_id, env_data,
+                server_account_id=int(acct.get("server_account_id") or 0) or None,
+                log=self.log,
+            )
+            acct = _hydrate_account({"id": acct_id})
         env_dir = ensure_account_profile(acct)
         ok, reason = verify_imported_cookie(env_dir, acct, uid, str(rec.get("cookie") or ""), self.log)
         if not ok:
@@ -6371,6 +7194,7 @@ class App:
     def _fb_login_flow(self, target: dict | None = None) -> None:
         from playwright.sync_api import sync_playwright
 
+        new_env = None
         if target:
             env_dir = ensure_account_profile(target)
             self.log(
@@ -6378,10 +7202,17 @@ class App:
                 f"的独立浏览器环境：{env_dir}"
             )
         else:
-            FB_PROFILES_DIR.mkdir(parents=True, exist_ok=True)
-            env_dir = FB_PROFILES_DIR / f"new_{int(time.time())}"
-            env_dir.mkdir(parents=True, exist_ok=True)
-            self.log(f"[FB] 新建独立浏览器环境：{env_dir}")
+            new_env = create_new_browser_env("facebook_profile", log=self.log)
+            if new_env:
+                env_dir = BROWSER_ENVS_DIR / str(new_env["env_id"])
+                env_dir.mkdir(parents=True, exist_ok=True)
+                write_env_meta(env_dir, new_env)
+                self.log(f"[FB] 新建全局浏览器环境：{env_dir.name}")
+            else:
+                FB_PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+                env_dir = FB_PROFILES_DIR / f"new_{int(time.time())}"
+                env_dir.mkdir(parents=True, exist_ok=True)
+                self.log(f"[FB] 新建独立浏览器环境（旧模式兜底）：{env_dir}")
         self.log("[FB] 正在打开浏览器…")
         if not self._ensure_chromium_ui():
             return
@@ -6515,23 +7346,24 @@ class App:
                 if pid and pid not in page_ids and pid != personal_id:
                     page_ids.append(pid)
             all_ids = ([personal_id] if personal_id else []) + page_ids
-            final_dir = FB_PROFILES_DIR / f"a{personal_id or (page_ids[0] if page_ids else 0)}"
-            if env_dir != final_dir and not final_dir.exists():
-                try:
-                    env_dir.rename(final_dir)
-                    env_dir = final_dir
-                except Exception as exc:
-                    self.log(f"[FB] 环境目录改名失败，继续使用 {env_dir}：{exc}")
-            # 个人号使用当前登录环境；每个公共主页复制为独立环境（独立指纹），不再共用
             if personal_id:
-                set_account_profile_dir(personal_id, env_dir)
+                if new_env:
+                    adopt_server_env(personal_id, new_env, log=self.log)
+                    env_dir = BROWSER_ENVS_DIR / str(new_env["env_id"])
+                else:
+                    final_dir = FB_PROFILES_DIR / f"a{personal_id or (page_ids[0] if page_ids else 0)}"
+                    if env_dir != final_dir and not final_dir.exists():
+                        try:
+                            env_dir.rename(final_dir)
+                            env_dir = final_dir
+                        except Exception as exc:
+                            self.log(f"[FB] 环境目录改名失败，继续使用 {env_dir}：{exc}")
+                    set_account_profile_dir(personal_id, env_dir)
             for pid in page_ids:
-                page_env = FB_PROFILES_DIR / f"a{pid}"
                 try:
-                    if not page_env.exists():
-                        self._clone_profile_dir(Path(env_dir), page_env)
-                    set_account_profile_dir(pid, _profile_dir_value(page_env))
-                    self.log(f"[FB] 主页独立环境：{pid} → {page_env.name}")
+                    page_env = setup_page_browser_env(pid, Path(env_dir), log=self.log)
+                    if page_env:
+                        self.log(f"[FB] 主页全局环境：{pid} → {page_env.name}")
                 except Exception as exc:
                     self.log(f"[FB] 主页独立环境创建失败，暂时共用个人号环境：{exc}")
                     set_account_profile_dir(pid, env_dir)
@@ -6785,10 +7617,12 @@ class App:
                 "facebook_page", created_name, page_url, "", page_id
             )
             if res.get("id"):
-                page_env = FB_PROFILES_DIR / f"a{int(res['id'])}"
                 try:
-                    self._clone_profile_dir(Path(env), page_env)
-                    set_account_profile_dir(int(res["id"]), _profile_dir_value(page_env))
+                    page_env = setup_page_browser_env(
+                        int(res["id"]), Path(env), log=self.log
+                    )
+                    if page_env:
+                        self.log(f"[FB] 新主页全局环境：{res['id']} → {page_env.name}")
                 except Exception as exc:
                     self.log(f"[FB] 创建独立主页环境失败，沿用共享环境：{exc}")
                     set_account_profile_dir(int(res["id"]), env)

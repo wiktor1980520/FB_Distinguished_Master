@@ -968,6 +968,21 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
   const credMap = new Map<number, CredentialRowView>(
     credRows.results.map((row) => [row.account_id, row]),
   );
+  const envRows = await env.DB.prepare(
+    "SELECT account_id, env_id, status, machine_id, lease_machine, lease_until, fingerprint_json" +
+      " FROM browser_envs WHERE user_id=? AND account_id IS NOT NULL",
+  )
+    .bind(user.id)
+    .all<{
+      account_id: number;
+      env_id: string;
+      status: string;
+      machine_id: string;
+      lease_machine: string;
+      lease_until: string;
+      fingerprint_json: string;
+    }>();
+  const envMap = new Map(envRows.results.map((row) => [row.account_id, row]));
   const machineRows = await env.DB.prepare(
     "SELECT machine FROM clients WHERE user_id=? ORDER BY machine",
   )
@@ -987,6 +1002,16 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
       const assigned = (r.assigned_machine || "").trim();
       const machineShown =
         r.platform === "facebook_profile" ? assigned || r.machine || "" : r.machine || "";
+      const envRow = envMap.get(r.id);
+      const envCell = envRow
+        ? `<div class="mono" style="color:var(--gold);font-size:11px">${e(envRow.env_id)}</div>` +
+          (envRow.lease_machine
+            ? `<div class="muted" style="font-size:11px">租用中：${e(envRow.lease_machine)}</div>`
+            : "") +
+          (envRow.status === "retired"
+            ? '<div class="muted" style="font-size:11px">环境已退役</div>'
+            : "")
+        : '<div class="muted" style="font-size:11px">环境待分配</div>';
       let authCell: string;
       if (r.platform === "facebook_profile") {
         if (cred) {
@@ -1047,7 +1072,7 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
       return (
         `<tr><td>${platformBadge(r.platform)}</td><td><strong>${e(r.name)}</strong>` +
         `<div class="muted mono">${e(r.handle ?? "")}</div></td>` +
-        `<td class="mono">${e(machineShown || "-")}</td>` +
+        `<td class="mono">${e(machineShown || "-")}${envCell}</td>` +
         `<td>${authCell}</td>` +
         `<td class="mono muted" style="max-width:200px">${e(r.page_url ?? "")}</td>` +
         `<td>${r.published}</td><td>${r.clicks}</td>` +
@@ -1063,7 +1088,7 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
 ${banner()}
 <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:4px">
   <h1>主页账号</h1>
-  <div class="actions"><a class="btn primary" href="/accounts/import">导入 FB 账号</a></div>
+  <div class="actions"><a class="btn" href="/envs">浏览器环境</a><a class="btn primary" href="/accounts/import">导入 FB 账号</a></div>
 </div>
 <div class="sub">服务端导入的 FB 账号会加密保存并自动下发给在线客户端校验 Cookie、登记主页；校验失败或登录异常会转为「待人工处理」并停止分发。公共主页仍由绑定机器的客户端浏览器自动发布；个人账号只用于创建公共主页，不参与发布。每个账号 1 条独立短链，点击自动归因。</div>
 ${msg ? `<div class="banner"><div><strong>${e(msg)}</strong></div></div>` : ""}
@@ -1073,6 +1098,114 @@ ${msg ? `<div class="banner"><div><strong>${e(msg)}</strong></div></div>` : ""}
 </div>
 `;
   return page("主页账号", "/accounts", body, user);
+}
+
+/** 全局浏览器环境列表：env_id、账号、绑定机器、租约与指纹摘要。 */
+export async function viewEnvs(env: Env, user: User, msg = ""): Promise<string> {
+  const rows = await env.DB.prepare(
+    "SELECT e.*, a.name AS account_name, a.page_url AS account_page_url, a.platform AS account_platform" +
+      " FROM browser_envs e LEFT JOIN accounts a ON a.id=e.account_id AND a.user_id=e.user_id" +
+      " WHERE e.user_id=? ORDER BY e.id DESC",
+  )
+    .bind(user.id)
+    .all<{
+      env_id: string;
+      user_id: number;
+      account_id: number | null;
+      platform: string;
+      machine_id: string;
+      status: string;
+      fingerprint_version: number;
+      fingerprint_json: string;
+      egress_region: string;
+      timezone: string;
+      lease_machine: string;
+      lease_token: string;
+      lease_until: string;
+      last_used_at: string;
+      account_name: string | null;
+      account_page_url: string | null;
+      account_platform: string | null;
+    }>();
+  const platformLabel = (p: string): string => {
+    if (p === "facebook_profile") return "FB 个人号";
+    if (p === "facebook_page") return "FB 公共主页";
+    if (p === "instagram") return "Instagram";
+    if (p === "youtube") return "YouTube";
+    if (p === "pinterest") return "Pinterest";
+    return p || "-";
+  };
+  const stateCls: Record<string, string> = {
+    active: "active",
+    pending_migration: "pending",
+    retired: "disabled",
+  };
+  const stateLabel: Record<string, string> = {
+    active: "启用",
+    pending_migration: "等待旧指纹",
+    retired: "已停用",
+  };
+  const sum = (raw: string) => {
+    try {
+      const fp = JSON.parse(raw || "{}") as Record<string, unknown>;
+      const ua = String(fp.ua ?? "");
+      const ver = ua.match(/Chrome\/[\d.]+/)?.[0] ?? "";
+      const screen = `${fp.sw ?? "-"}×${fp.sh ?? "-"}`;
+      return {
+        title: `${fp.tz ?? "-"} · ${fp.locale ?? "-"} · ${screen} · ${ver}`,
+        ua,
+        extra: `${fp.glVendor ?? ""} / ${fp.glRenderer ?? ""}`,
+      };
+    } catch {
+      return { title: "-", ua: "", extra: "" };
+    }
+  };
+  const trs = rows.results
+    .map((r) => {
+      const fp = sum(r.fingerprint_json);
+      const lease = r.lease_machine
+        ? `${r.lease_machine}<div class="muted" style="font-size:11px">至 ${e(fmtOrDash(r.lease_until))}</div>`
+        : '<span class="muted">空闲</span>';
+      const account = r.account_id
+        ? `<strong>${e(r.account_name || "(已删除账号)")}</strong>` +
+          `<div class="mono muted" style="font-size:11px">#${r.account_id} · ${e(platformLabel(r.platform))}</div>` +
+          (r.account_page_url
+            ? `<div class="muted mono" style="font-size:11px;max-width:260px;overflow-wrap:anywhere">${e(r.account_page_url)}</div>`
+            : "")
+        : '<span class="muted">未绑定账号</span>';
+      const releaseForm = r.lease_machine
+        ? `<form method="post" action="/envs/${encodeURIComponent(r.env_id)}/release" style="display:inline">` +
+          '<button class="btn sm" type="submit">释放租约</button></form>'
+        : "";
+      return (
+        `<tr><td class="mono" style="color:var(--gold)">${e(r.env_id)}</td>` +
+        `<td>${e(platformLabel(r.platform))}</td>` +
+        `<td>${account}</td>` +
+        `<td class="mono">${e(r.machine_id || "-")}</td>` +
+        `<td><span class="badge ${stateCls[r.status] ?? "disabled"}">${e(stateLabel[r.status] ?? r.status)}</span></td>` +
+        `<td>${lease}</td>` +
+        `<td><div style="font-size:12px">${e(fp.title)}</div>` +
+        `<div class="muted mono" style="font-size:11px;max-width:260px;overflow-wrap:anywhere">${e(fp.ua)}</div>` +
+        `<div class="muted" style="font-size:11px;max-width:260px;overflow-wrap:anywhere">${e(fp.extra)}</div>` +
+        `<div class="muted" style="font-size:11px">指纹 v${r.fingerprint_version} · 出口 ${e(r.egress_region || "-")}</div></td>` +
+        `<td class="mono muted" style="font-size:12px">${e(fmtOrDash(r.last_used_at))}</td>` +
+        `<td><div class="actions">${releaseForm}</div></td></tr>`
+      );
+    })
+    .join("");
+  const body = `
+<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:4px">
+  <h1>浏览器环境</h1>
+  <div class="actions"><a class="btn" href="/accounts">返回主页账号</a></div>
+</div>
+<div class="sub">全平台统一环境编号：一账号一环境一指纹。客户端按 <span class="mono">.state/browser_envs/&lt;env_id&gt;</span> 存放本地环境；同一环境同一时间只允许一台机器租用。旧账号升级后首次同步会冻结原来的指纹参数，不会突然更换指纹。</div>
+${msg ? `<div class="banner"><div><strong>${e(msg)}</strong></div></div>` : ""}
+<div class="card nopad">
+<table><thead><tr><th>环境编号</th><th>平台</th><th>账号</th><th>绑定机器</th><th>状态</th><th>租约</th><th>指纹摘要</th><th>最后使用</th><th>操作</th></tr></thead>
+<tbody>${trs || '<tr><td colspan="9" class="muted">还没有浏览器环境。客户端同步账号、导入下发账号或创建主页后会自动分配全局环境。</td></tr>'}</tbody></table>
+</div>
+`;
+  return page("浏览器环境", "/accounts", body, user);
 }
 
 /** 服务端导入 FB 账号页面：上传表格或粘贴账号行，自动分配给在线机器。 */

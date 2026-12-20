@@ -44,6 +44,18 @@ import {
   verifyPassword,
 } from "./auth";
 import { generateAiPlans } from "./planner";
+import {
+  BrowserEnv,
+  acquireEnvLease,
+  bindBrowserEnv,
+  ensureBrowserEnv,
+  envPlatformOf,
+  envPublic,
+  forceReleaseEnvLease,
+  heartbeatEnvLease,
+  releaseEnvLease,
+  retireAccountEnvs,
+} from "./envs";
 import { fnv1a, normalizeHitRows } from "./hitlist";
 import { decryptCred, encryptCred } from "./creds";
 import {
@@ -77,6 +89,7 @@ import {
   viewAudit,
   viewDashboard,
   viewDownload,
+  viewEnvs,
   viewEpisodeDetail,
   viewEpisodes,
   viewHitlist,
@@ -108,6 +121,19 @@ async function touchClient(c: Ctx, client: ClientCred): Promise<void> {
 }
 
 const originOf = (c: Ctx) => new URL(c.req.url).origin;
+
+/** 出口地区：客户端显式指定优先，其次 Cloudflare 边缘国家，最后默认美东。 */
+function requestRegion(c: Ctx): string {
+  const explicit = (c.req.header("x-egress-region") ?? "").trim();
+  if (explicit) return explicit;
+  try {
+    const cf = (c.req.raw as unknown as { cf?: { country?: string } }).cf;
+    if (cf?.country) return cf.country;
+  } catch {
+    // ignore
+  }
+  return (c.req.header("cf-ipcountry") ?? "").trim();
+}
 
 interface AlertSettings {
   webhook: string;
@@ -807,6 +833,9 @@ app.post("/api/accounts/upsert", async (c) => {
     page_url?: string;
     external_id?: string;
     source_account_url?: string;
+    env_id?: string;
+    legacy_fingerprint?: unknown;
+    egress_region?: string;
   };
   // 服务端管理 Facebook 主页（Graph API）与个人主页（客户端浏览器发布）
   const rawPlatform = (body.platform ?? "").trim();
@@ -981,7 +1010,37 @@ app.post("/api/accounts/upsert", async (c) => {
     }
     await ensureAccountPlans(db, user.id);
   }
-  return c.json({ ok: true, created: !existing, account });
+
+  // 全局浏览器环境：优先绑定客户端申请的 env_id，否则按账号获取/创建（旧账号首次同步时冻结旧指纹）
+  let env: BrowserEnv | null = null;
+  if (account) {
+    const envPlatform = envPlatformOf(platform);
+    const machine = c.get("client")?.machine ?? "";
+    const region = (body.egress_region ?? "").trim() || requestRegion(c);
+    if ((body.env_id ?? "").trim()) {
+      env = await bindBrowserEnv(
+        db,
+        user.id,
+        (body.env_id ?? "").trim(),
+        account.id,
+        envPlatform,
+        machine,
+        { legacyFingerprint: body.legacy_fingerprint, egressRegion: region },
+      );
+    }
+    if (!env) {
+      env = await ensureBrowserEnv(db, user.id, account.id, envPlatform, machine, {
+        legacyFingerprint: body.legacy_fingerprint,
+        egressRegion: region,
+      });
+    }
+  }
+  return c.json({
+    ok: true,
+    created: !existing,
+    account,
+    env: env ? envPublic(env) : null,
+  });
 });
 
 // ---------------------------------------------------------------- 云端下发任务（Phase 1）
@@ -1025,6 +1084,105 @@ app.post("/api/agent/bind", async (c) => {
     bound.push(row.id);
   }
   return c.json({ ok: true, machine, bound: bound.length, account_ids: bound });
+});
+
+/** 申请或复用账号的全局浏览器环境（一账号一环境）。 */
+app.post("/api/agent/envs/ensure", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请使用机器凭证申请浏览器环境" }, 401);
+  await touchClient(c, client);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    platform?: string;
+    account_id?: number;
+    env_id?: string;
+    legacy_fingerprint?: unknown;
+    egress_region?: string;
+  };
+  const db = c.env.DB;
+  const rawPlatform = (body.platform ?? "facebook_profile").trim() || "facebook_profile";
+  const platform = envPlatformOf(rawPlatform);
+  const accountId = Number(body.account_id || 0);
+  const region = (body.egress_region ?? "").trim() || requestRegion(c);
+  let env: BrowserEnv | null = null;
+  if (accountId) {
+    const acc = await db
+      .prepare("SELECT id FROM accounts WHERE user_id=? AND id=?")
+      .bind(user.id, accountId)
+      .first<{ id: number }>();
+    if (!acc) return c.json({ error: "账号不存在" }, 404);
+    env = await ensureBrowserEnv(db, user.id, accountId, platform, client.machine, {
+      legacyFingerprint: body.legacy_fingerprint,
+      egressRegion: region,
+    });
+  } else {
+    env = await ensureBrowserEnv(db, user.id, null, platform, client.machine, {
+      legacyFingerprint: body.legacy_fingerprint,
+      egressRegion: region,
+    });
+  }
+  return c.json({ ok: true, env: envPublic(env) });
+});
+
+/** 申请环境租约（同一环境同一时间只允许一台机器使用）。 */
+app.post("/api/agent/envs/:env_id/lease", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请使用机器凭证申请环境租约" }, 401);
+  await touchClient(c, client);
+  const envId = c.req.param("env_id");
+  const res = await acquireEnvLease(c.env.DB, user.id, envId, client.machine);
+  if (!res.ok) {
+    return c.json(
+      {
+        ok: false,
+        error: res.error ?? "环境正被占用",
+        lease_machine: res.env?.lease_machine ?? "",
+        lease_until: res.env?.lease_until ?? "",
+      },
+      (res.status ?? 409) as 404 | 409,
+    );
+  }
+  return c.json({
+    ok: true,
+    env_id: envId,
+    machine_id: client.machine,
+    lease_token: res.env?.lease_token ?? "",
+    lease_until: res.env?.lease_until ?? "",
+  });
+});
+
+/** 环境租约续期。 */
+app.post("/api/agent/envs/:env_id/heartbeat", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请使用机器凭证续租" }, 401);
+  const body = (await c.req.json().catch(() => ({}))) as { lease_token?: string };
+  const res = await heartbeatEnvLease(
+    c.env.DB,
+    user.id,
+    c.req.param("env_id"),
+    client.machine,
+    (body.lease_token ?? "").trim(),
+  );
+  if (!res.ok) return c.json({ ok: false, error: res.error ?? "租约已失效" }, (res.status ?? 409) as 404 | 409);
+  return c.json({ ok: true, lease_until: res.env?.lease_until ?? "" });
+});
+
+/** 释放环境租约。 */
+app.post("/api/agent/envs/:env_id/release", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请使用机器凭证释放租约" }, 401);
+  const body = (await c.req.json().catch(() => ({}))) as { lease_token?: string };
+  const res = await releaseEnvLease(
+    c.env.DB,
+    user.id,
+    c.req.param("env_id"),
+    client.machine,
+    (body.lease_token ?? "").trim(),
+  );
+  return c.json({ ok: res.ok, error: res.ok ? "" : res.error ?? "租约不存在或已失效" });
 });
 
 // ---------------------------------------------------------------- 服务端导入账号自动下发
@@ -1137,6 +1295,10 @@ app.get("/api/agent/provision", async (c) => {
     twofa: string;
     cookie: string;
     name: string;
+    env_id: string;
+    fingerprint_version: number;
+    fingerprint_json: unknown;
+    env: unknown;
   }> = [];
   for (const cand of candidates.results) {
     const res = await db
@@ -1182,6 +1344,15 @@ app.get("/api/agent/provision", async (c) => {
         decryptCred(c.env, cred.cookie_enc),
       ]);
       if (!cookie) throw new Error("Cookie 为空");
+      const env = await ensureBrowserEnv(
+        db,
+        user.id,
+        cand.id,
+        "facebook_profile",
+        machine,
+        { egressRegion: requestRegion(c) },
+      );
+      const envInfo = envPublic(env);
       items.push({
         id: cand.id,
         uid: cred.fb_uid,
@@ -1190,6 +1361,10 @@ app.get("/api/agent/provision", async (c) => {
         twofa,
         cookie,
         name: acc?.name || "",
+        env_id: envInfo.env_id,
+        fingerprint_version: envInfo.fingerprint_version,
+        fingerprint_json: envInfo.fingerprint_json,
+        env: envInfo,
       });
       await audit(
         c,
@@ -1300,8 +1475,11 @@ app.post("/api/agent/provision/:id/result", async (c) => {
       )
       .bind(now, user.id, id)
       .run();
+    const env = await ensureBrowserEnv(db, user.id, id, "facebook_profile", machine, {
+      egressRegion: requestRegion(c),
+    });
     await audit(c, "account_provisioned", `account:${id}`, `${name} ${pageUrl} @ ${machine}`);
-    return c.json({ ok: true, status: "active" });
+    return c.json({ ok: true, status: "active", env: envPublic(env) });
   }
   const kind = clipText(body.error_kind, 32) || "other";
   const message = clipText(body.error, 300) || "账号校验失败";
@@ -2149,8 +2327,23 @@ app.post("/api/agent/page-jobs/:id/result", async (c) => {
       .prepare("UPDATE page_jobs SET status='created', page_url=?, error='', updated_at=? WHERE id=?")
       .bind(account.page_url ?? "", nowTs(), id)
       .run();
+    const createdMachine =
+      c.get("client")?.machine ?? (account.machine || account.assigned_machine || "");
+    const env = await ensureBrowserEnv(
+      db,
+      user.id,
+      account.id,
+      envPlatformOf(account.platform),
+      createdMachine,
+      { egressRegion: requestRegion(c) },
+    );
     await audit(c, "page_job_created", `account:${account.id}`, `${job.name} ${account.page_url ?? ""}`);
-    return c.json({ ok: true, account_id: account.id, warmup_until: account.warmup_until ?? "" });
+    return c.json({
+      ok: true,
+      account_id: account.id,
+      warmup_until: account.warmup_until ?? "",
+      env: envPublic(env),
+    });
   }
 
   if (status === "verify_required") {
@@ -2542,6 +2735,19 @@ app.get("/", async (c) => {
 app.get("/accounts", async (c) =>
   c.html(await viewAccounts(c.env, c.get("user"), c.req.query("msg") ?? "")),
 );
+
+app.get("/envs", async (c) =>
+  c.html(await viewEnvs(c.env, c.get("user"), c.req.query("msg") ?? "")),
+);
+
+/** 管理后台强制释放环境租约（机器异常退出/换机时使用）。 */
+app.post("/envs/:env_id/release", async (c) => {
+  const user = c.get("user");
+  const envId = c.req.param("env_id");
+  const ok = await forceReleaseEnvLease(c.env.DB, user.id, envId);
+  if (ok) await audit(c, "env_release", envId, "管理后台强制释放租约");
+  return c.redirect(`/envs?msg=${encodeURIComponent(ok ? `已释放 ${envId} 的租约` : "环境不存在")}`, 303);
+});
 
 /** 服务端导入 FB 账号：上传表格或粘贴账号行，凭证加密保存并自动分配机器。 */
 app.get("/accounts/import", async (c) =>
@@ -3417,6 +3623,7 @@ app.post("/accounts/:id/delete", async (c) => {
     .prepare("DELETE FROM clicks WHERE user_id=? AND link_id IN (SELECT id FROM links WHERE account_id=? AND user_id=?)")
     .bind(user.id, id, user.id)
     .run();
+  await retireAccountEnvs(db, user.id, id);
   await db.prepare("DELETE FROM fb_credentials WHERE user_id=? AND account_id=?").bind(user.id, id).run();
   await db.prepare("DELETE FROM links WHERE user_id=? AND account_id=?").bind(user.id, id).run();
   await db.prepare("DELETE FROM posts WHERE user_id=? AND account_id=?").bind(user.id, id).run();
