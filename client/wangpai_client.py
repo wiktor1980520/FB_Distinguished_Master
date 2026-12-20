@@ -12,6 +12,8 @@
   python wangpai_client.py
 """
 import hashlib
+import base64
+import ctypes
 import json
 import os
 import queue
@@ -32,7 +34,7 @@ import urllib.request
 import uuid
 import webbrowser
 from pathlib import Path
-from tkinter import messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 BASE_DIR = (
     Path(sys.executable).resolve().parent
@@ -46,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-20.3"
+CLIENT_VERSION = "2026-12-20.4"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -69,7 +71,9 @@ PLATFORM_LABELS = {
 ACCOUNT_STATUS_LABELS = {
     "active": "正常",
     "invalid": "不可用",
+    "pending": "待校验",
     "login_required": "登录失效",
+    "checkpoint": "需验证",
 }
 POST_STATUS_LABELS = {
     "draft": "待发布",
@@ -986,6 +990,17 @@ CREATE TABLE IF NOT EXISTS posts(
   UNIQUE(episode_id, account_id, part)
 );
 CREATE INDEX IF NOT EXISTS idx_posts_status ON posts(status);
+CREATE TABLE IF NOT EXISTS fb_credentials(
+  account_id INTEGER PRIMARY KEY,
+  uid TEXT UNIQUE,
+  email TEXT,
+  password_enc TEXT,
+  twofa_enc TEXT,
+  cookie_enc TEXT,
+  cookie_updated_at TEXT,
+  verify_state TEXT,
+  verify_note TEXT
+);
 """
 
 
@@ -1330,6 +1345,345 @@ def upsert_account_local(platform: str, name: str, page_url: str = "",
     return {"id": acct_id, "action": action}
 
 
+def _dpapi_protect(text: str) -> str:
+    """用 Windows DPAPI 加密本地敏感字段；非 Windows 环境退化为 Base64 便于开发调试。"""
+    raw = (text or "").encode("utf-8")
+    if os.name != "nt":
+        return "b64:" + base64.b64encode(raw).decode("ascii")
+    try:
+        from ctypes import wintypes
+
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [
+                ("cbData", wintypes.DWORD),
+                ("pbData", ctypes.POINTER(ctypes.c_char)),
+            ]
+
+        buf = ctypes.create_string_buffer(raw, len(raw))
+        in_blob = DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+        out_blob = DATA_BLOB()
+        ok = ctypes.windll.crypt32.CryptProtectData(
+            ctypes.byref(in_blob), "wangpai-fb", None, None, None, 0, ctypes.byref(out_blob)
+        )
+        if not ok:
+            raise RuntimeError("DPAPI 加密失败")
+        try:
+            data = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        finally:
+            ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+        return "dpapi:" + base64.b64encode(data).decode("ascii")
+    except Exception:
+        return "b64:" + base64.b64encode(raw).decode("ascii")
+
+
+def _dpapi_unprotect(text: str) -> str:
+    """解密 DPAPI 字段（仅本机本用户可用）。"""
+    value = (text or "").strip()
+    if not value:
+        return ""
+    if value.startswith("b64:"):
+        return base64.b64decode(value[4:]).decode("utf-8", errors="replace")
+    if not value.startswith("dpapi:"):
+        return value
+    if os.name != "nt":
+        return ""
+    from ctypes import wintypes
+
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [
+            ("cbData", wintypes.DWORD),
+            ("pbData", ctypes.POINTER(ctypes.c_char)),
+        ]
+
+    raw = base64.b64decode(value[6:])
+    buf = ctypes.create_string_buffer(raw, len(raw))
+    in_blob = DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    out_blob = DATA_BLOB()
+    ok = ctypes.windll.crypt32.CryptUnprotectData(
+        ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)
+    )
+    if not ok:
+        return ""
+    try:
+        data = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+    return data.decode("utf-8", errors="replace")
+
+
+def save_fb_credentials(account_id: int, uid: str, email: str, password: str,
+                        twofa: str, cookie: str, state: str = "pending",
+                        note: str = "") -> None:
+    """把导入的账号凭证加密保存到本地库，绝不上传服务端。"""
+    conn = local_db()
+    try:
+        conn.execute(
+            "INSERT INTO fb_credentials(account_id,uid,email,password_enc,twofa_enc,cookie_enc,"
+            "cookie_updated_at,verify_state,verify_note) VALUES(?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(account_id) DO UPDATE SET uid=excluded.uid,email=excluded.email,"
+            "password_enc=excluded.password_enc,twofa_enc=excluded.twofa_enc,"
+            "cookie_enc=excluded.cookie_enc,cookie_updated_at=excluded.cookie_updated_at,"
+            "verify_state=excluded.verify_state,verify_note=excluded.verify_note",
+            (
+                int(account_id), uid, email or "",
+                _dpapi_protect(password), _dpapi_protect(twofa), _dpapi_protect(cookie),
+                now_text(), state, (note or "")[:300],
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def update_fb_credential_state(account_id: int, state: str, note: str = "") -> None:
+    conn = local_db()
+    try:
+        conn.execute(
+            "UPDATE fb_credentials SET verify_state=?, verify_note=? WHERE account_id=?",
+            (state, (note or "")[:300], int(account_id)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def find_account_by_fb_uid(uid: str) -> dict | None:
+    """按 Facebook uid 找已导入的本地个人号，保证重复导入幂等。"""
+    uid = (uid or "").strip()
+    if not uid:
+        return None
+    conn = local_db()
+    try:
+        row = conn.execute(
+            "SELECT * FROM accounts WHERE platform='facebook_profile'"
+            " AND (external_id=? OR page_url LIKE ?) ORDER BY id LIMIT 1",
+            (uid, f"%id={uid}%"),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def upsert_imported_account_local(uid: str, email: str) -> dict:
+    """导入个人号：已存在则复用，未存在先以待校验状态登记。"""
+    existing = find_account_by_fb_uid(uid)
+    page_url = f"https://www.facebook.com/profile.php?id={uid}"
+    fallback_name = (email or "").split("@")[0].strip() or f"FB账号{uid[-6:]}"
+    if existing:
+        conn = local_db()
+        try:
+            if email:
+                conn.execute(
+                    "UPDATE accounts SET handle=? WHERE id=? AND (handle IS NULL OR handle='')",
+                    (email, existing["id"]),
+                )
+                conn.commit()
+            existing["handle"] = existing.get("handle") or email or ""
+        finally:
+            conn.close()
+        return existing
+    conn = local_db()
+    try:
+        cur = conn.execute(
+            "INSERT INTO accounts(platform,name,handle,page_url,external_id,status,created_at)"
+            " VALUES('facebook_profile',?,?,?,?,'pending',?)",
+            (fallback_name, email or "", page_url, uid, now_text()),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM accounts WHERE id=?", (cur.lastrowid,)).fetchone()
+        return dict(row)
+    finally:
+        conn.close()
+
+
+def _split_account_row(text: str) -> list[str]:
+    """拆分一行账号数据：优先按 |，其次按 Tab。"""
+    line = str(text or "").strip()
+    if "|" in line:
+        return [p.strip() for p in line.split("|")]
+    if "\t" in line:
+        return [p.strip() for p in line.split("\t")]
+    return [line]
+
+
+def _read_account_export_rows(path: Path) -> list[tuple[int, str]]:
+    """读取导出的账号表格（支持 .xls/.xlsx/.csv/.txt），返回 [(行号, 文本)]。"""
+    suffix = path.suffix.lower()
+    rows: list[tuple[int, str]] = []
+    if suffix == ".xls":
+        try:
+            import xlrd  # type: ignore
+        except Exception as exc:
+            raise RuntimeError(f"缺少 xls 解析组件 xlrd：{exc}")
+        book = xlrd.open_workbook(str(path))
+        for sheet in book.sheets():
+            for r in range(sheet.nrows):
+                for c in range(sheet.ncols):
+                    val = sheet.cell_value(r, c)
+                    if isinstance(val, str) and val.strip():
+                        rows.append((r + 1, val.strip()))
+    elif suffix == ".xlsx":
+        try:
+            import openpyxl  # type: ignore
+        except Exception as exc:
+            raise RuntimeError(f"缺少 xlsx 解析组件 openpyxl：{exc}")
+        wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
+        for ws in wb.worksheets:
+            for idx, row in enumerate(ws.iter_rows(values_only=True), 1):
+                for val in row:
+                    if isinstance(val, str) and val.strip():
+                        rows.append((idx, val.strip()))
+        try:
+            wb.close()
+        except Exception:
+            pass
+    else:
+        raw = path.read_bytes()
+        text = ""
+        for enc in ("utf-8-sig", "utf-8", "gbk", "utf-16"):
+            try:
+                text = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if not text:
+            text = raw.decode("utf-8", errors="ignore")
+        for idx, line in enumerate(text.splitlines(), 1):
+            if "|" in line or "\t" in line:
+                rows.append((idx, line.strip()))
+            elif line.strip():
+                rows.append((idx, line.strip()))
+    return rows
+
+
+def parse_account_export(path: Path, log=print) -> tuple[list, list]:
+    """解析并校验账号表格；返回 (有效记录列表, 错误列表)。日志只输出 uid 尾号。"""
+    records: list = []
+    errors: list = []
+    seen: set = set()
+    raw_rows = _read_account_export_rows(path)
+    for line_no, raw in raw_rows:
+        parts = _split_account_row(raw)
+        if not parts or not parts[0]:
+            continue
+        if len(parts) < 6:
+            # 表头或无效行
+            if line_no == 1 or "uid" in raw.lower() or "账号" in raw:
+                continue
+            errors.append({"line": line_no, "reason": f"字段数不足（{len(parts)}/6）"})
+            continue
+        if len(parts) > 6:
+            parts = parts[:6]
+        uid, password, twofa, cookie, token, email = parts
+        tail = uid[-4:] if uid else "----"
+        if not re.fullmatch(r"\d{5,20}", uid):
+            errors.append({"line": line_no, "reason": f"uid 格式不正确（尾号 {tail}）"})
+            continue
+        if not password:
+            errors.append({"line": line_no, "reason": f"密码为空（尾号 {tail}）"})
+            continue
+        cookie = cookie.strip()
+        if f"c_user={uid}" not in cookie or not re.search(r"(?:^|;\s*)xs=", cookie):
+            errors.append({"line": line_no, "reason": f"Cookie 缺少 c_user/xs 或与 uid 不一致（尾号 {tail}）"})
+            continue
+        if uid in seen:
+            errors.append({"line": line_no, "reason": f"uid 重复（尾号 {tail}）"})
+            continue
+        seen.add(uid)
+        warnings: list[str] = []
+        if not re.fullmatch(r"[A-Z2-7]{16,64}=*", twofa or "", re.I):
+            warnings.append("2FA 密钥格式异常，已保留原文，登录失效时可能需要人工确认")
+        elif len(twofa) != 32:
+            warnings.append(f"2FA 密钥长度为 {len(twofa)}（常见为 32 位）")
+        if "@" not in (email or ""):
+            warnings.append("邮箱格式不完整")
+        records.append({
+            "line": line_no,
+            "uid": uid,
+            "password": password,
+            "twofa": twofa,
+            "cookie": cookie,
+            "token": token,
+            "email": email,
+            "warnings": warnings,
+        })
+    return records, errors
+
+
+def _cookies_from_header(cookie_str: str, uid: str) -> list[dict]:
+    """把 Facebook Cookie 字符串转成 Playwright Cookie 数组。
+
+    原始字符串没有过期时间，必须补一个未来的 expires，
+    否则会被当会话 Cookie，持久化浏览器关闭后登录态就丢。
+    """
+    expires = time.time() + 30 * 86400
+    cookies: list[dict] = []
+    for part in (cookie_str or "").split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        name = name.strip()
+        if not name or name.startswith("$"):
+            continue
+        cookies.append({
+            "name": name,
+            "value": value.strip(),
+            "domain": ".facebook.com",
+            "path": "/",
+            "secure": True,
+            "httpOnly": name in ("xs", "fr", "datr"),
+            "expires": expires,
+        })
+    return cookies
+
+
+def verify_imported_cookie(env_dir: Path, fp_key, uid: str, cookie: str,
+                           log=print) -> tuple[bool, str]:
+    """把 Cookie 注入独立浏览器环境并校验登录态。"""
+    from playwright.sync_api import sync_playwright
+
+    if not ensure_chromium(log):
+        return False, "Chromium 未就绪，请先点「修复浏览器」"
+    cookies = _cookies_from_header(cookie, uid)
+    if not cookies:
+        return False, "Cookie 解析失败"
+    try:
+        with sync_playwright() as p:
+            ctx = launch_fb_context(p, env_dir, fp_key, headless=True)
+            try:
+                ctx.add_cookies(cookies)
+                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                page.goto("https://www.facebook.com/me", wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(4000)
+                url = (page.url or "").lower()
+                try:
+                    title = (page.title() or "").lower()
+                except Exception:
+                    title = ""
+                try:
+                    jar = ctx.cookies("https://www.facebook.com")
+                    got = {c.get("name"): c.get("value") for c in jar}
+                except Exception:
+                    got = {}
+                if got.get("c_user") != str(uid):
+                    if any(k in url for k in ("checkpoint", "two_step", "recover", "login")):
+                        return False, "Cookie 已失效或触发 Facebook 安全验证"
+                    return False, "Cookie 中 c_user 与 uid 不一致或未生效"
+                if any(k in url for k in ("/login", "checkpoint", "two_step", "/recover")):
+                    return False, "Cookie 已过期，需要重新登录验证"
+                if any(k in title for k in ("log into facebook", "登入 facebook", "登录 facebook", "登錄")):
+                    return False, "Cookie 已过期，页面要求重新登录"
+                return True, ""
+            finally:
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+    except Exception as exc:
+        return False, f"校验异常：{str(exc).splitlines()[0][:150]}"
+
+
 def _to_float(value, default: float) -> float:
     try:
         return float(value)
@@ -1623,6 +1977,7 @@ def delete_account_local(account_id: int) -> None:
     conn = local_db()
     try:
         conn.execute("DELETE FROM posts WHERE account_id=?", (account_id,))
+        conn.execute("DELETE FROM fb_credentials WHERE account_id=?", (account_id,))
         conn.execute("DELETE FROM accounts WHERE id=?", (account_id,))
         conn.commit()
     finally:
@@ -2382,6 +2737,10 @@ class App:
             bar, text="FB 登录 / 登记主页", command=self.start_fb_login
         )
         self.btn_fb_login.pack(side="left", padx=4)
+        self.btn_fb_import = ttk.Button(
+            bar, text="批量导入账号", command=self.start_batch_import_accounts
+        )
+        self.btn_fb_import.pack(side="left", padx=4)
         self.btn_fb_page = ttk.Button(bar, text="创建 FB 主页", command=self.start_create_page)
         self.btn_fb_page.pack(side="left", padx=4)
         self.btn_account_add = ttk.Button(bar, text="新增主页", command=self.start_add_account)
@@ -5246,6 +5605,7 @@ class App:
         state = "disabled" if busy else "normal"
         # 两种模式的页签不同，只操作当前模式实际创建过的按钮
         for name in ("btn_login", "btn_pull", "btn_list", "btn_fb_login",
+                     "btn_fb_import",
                      "btn_fb_page", "btn_gen", "btn_fb_pub",
                      "btn_video_refresh", "btn_video_del", "btn_video_del_ep",
                      "btn_video_open", "btn_account_add", "btn_account_del",
@@ -5358,6 +5718,137 @@ class App:
         self.status_var.set("正在保存登录态")
 
     # ---------- Facebook 个人主页（浏览器自动化）
+    def start_batch_import_accounts(self) -> None:
+        """选择买来的账号表格（xls/xlsx/csv/txt），逐个校验 Cookie 后导入。"""
+        if self.busy:
+            return
+        if self._agent_active_slots() > 0:
+            messagebox.showinfo("请先暂停", "当前有工作流任务正在执行，请先暂停自动执行后再导入账号。")
+            return
+        path = filedialog.askopenfilename(
+            title="选择要导入的 FB 账号表格",
+            filetypes=[("账号表格", "*.xls *.xlsx *.csv *.txt"), ("所有文件", "*.*")],
+        )
+        if not path:
+            return
+        self._run("批量导入 FB 账号", lambda: self._batch_import_accounts(Path(path)))
+
+    def _batch_import_accounts(self, path: Path) -> None:
+        self.log(f"[导入] 开始读取账号表格：{path.name}")
+        try:
+            records, errors = parse_account_export(path, self.log)
+        except Exception as exc:
+            self.log(f"[导入] 读取表格失败：{exc}")
+            return
+        self.log(f"[导入] 解析完成：有效记录 {len(records)} 条，异常行 {len(errors)} 条")
+        for err in errors[:10]:
+            self.log(f"[导入] 第 {err['line']} 行跳过：{err['reason']}")
+        if len(errors) > 10:
+            self.log(f"[导入] 另有 {len(errors) - 10} 条异常行未逐条显示")
+        for rec in records:
+            for warn in rec.get("warnings") or []:
+                self.log(f"[导入] 第 {rec['line']} 行（uid 尾号 {rec['uid'][-4:]}）提示：{warn}")
+        if not records:
+            self.log("[导入] 没有可导入的记录")
+            return
+        if not self._ensure_chromium_ui():
+            return
+        verified_rows: list[dict] = []
+        ok_count = fail_count = 0
+        for idx, rec in enumerate(records, 1):
+            tail = rec["uid"][-4:]
+            self.log(f"[导入] ({idx}/{len(records)}) 校验账号 uid 尾号 {tail}…")
+            try:
+                ids = self._import_one_account(rec)
+            except Exception as exc:
+                self.log(f"[导入] uid 尾号 {tail} 导入异常：{str(exc).splitlines()[0][:180]}")
+                ids = None
+            if ids:
+                ok_count += 1
+                all_rows = {int(a["id"]): a for a in list_accounts_local()}
+                for aid in ids:
+                    row = all_rows.get(int(aid))
+                    if row and row not in verified_rows:
+                        verified_rows.append(row)
+                self.log(f"[导入] uid 尾号 {tail} 校验通过，本地账号已登记")
+            else:
+                fail_count += 1
+            self.ui(self.refresh_accounts)
+        if verified_rows:
+            try:
+                submitted, bound = self._sync_accounts_to_server(verified_rows)
+                self.log(
+                    f"[导入] 已同步服务端：提交 {submitted} 个账号，绑定本机 {bound} 个"
+                )
+            except Exception as exc:
+                self.log(f"[导入] 同步服务端失败（本地已保留）：{exc}")
+            try:
+                # 同步时公共主页暂与个人号共用环境，确保服务端识别来源；之后再拆成独立环境
+                self._prepare_agent_profiles()
+            except Exception as exc:
+                self.log(f"[导入] 拆分主页独立环境失败：{exc}")
+        self.ui(self.refresh_accounts)
+        self.log(f"[导入] 完成：成功 {ok_count} 条，失败 {fail_count} 条")
+
+    def _import_one_account(self, rec: dict) -> list[int] | None:
+        uid = str(rec.get("uid") or "")
+        tail = uid[-4:]
+        acct = upsert_imported_account_local(uid, str(rec.get("email") or ""))
+        acct_id = int(acct.get("id") or 0)
+        if not acct_id:
+            return None
+        save_fb_credentials(
+            acct_id, uid, str(rec.get("email") or ""),
+            str(rec.get("password") or ""), str(rec.get("twofa") or ""),
+            str(rec.get("cookie") or ""), state="pending",
+            note="已写入本地，待校验登录态",
+        )
+        env_dir = ensure_account_profile(acct)
+        ok, reason = verify_imported_cookie(env_dir, acct, uid, str(rec.get("cookie") or ""), self.log)
+        if not ok:
+            status = "checkpoint" if ("验证" in reason or "checkpoint" in reason.lower()) else "login_required"
+            set_account_status(acct_id, status, reason)
+            update_fb_credential_state(acct_id, "failed", reason)
+            self.log(f"[导入] uid 尾号 {tail} 校验失败：{reason}")
+            return None
+        try:
+            info = read_fb_profile(env_dir, self.log, fp_key=acct)
+        except Exception as exc:
+            reason = f"读取个人资料失败：{str(exc).splitlines()[0][:120]}"
+            set_account_status(acct_id, "login_required", reason)
+            update_fb_credential_state(acct_id, "failed", reason)
+            self.log(f"[导入] uid 尾号 {tail} {reason}")
+            return None
+        name = account_display_name(str(info.get("name") or "").strip(), str(info.get("url") or ""))
+        page_url = str(info.get("url") or "").strip()
+        if not page_url or "login" in page_url.lower():
+            page_url = str(acct.get("page_url") or f"https://www.facebook.com/profile.php?id={uid}")
+        update_account_login(acct_id, name, page_url, str(rec.get("email") or info.get("handle") or ""))
+        update_fb_credential_state(acct_id, "active", "")
+        self.log(f"[导入] uid 尾号 {tail} 校验通过：{name}")
+        ids = [acct_id]
+        pages = info.get("pages") or []
+        seen_urls: set = set()
+        for entry in pages:
+            if not isinstance(entry, dict) or not entry.get("url"):
+                continue
+            entry_url = normalize_fb_url(str(entry.get("url") or ""))
+            if not entry_url or entry_url.lower() in seen_urls:
+                continue
+            seen_urls.add(entry_url.lower())
+            entry_name = _clean_fb_name(str(entry.get("name") or "").strip())
+            if not entry_name or _is_bogus_fb_name(entry_name):
+                entry_name = account_display_name("", entry_url)
+            res = upsert_account_local("facebook_page", entry_name, entry_url, "")
+            pid = int(res.get("id") or 0)
+            if pid and pid != acct_id:
+                # 先指向个人号环境，便于服务端按环境识别来源；同步后会拆成独立环境
+                set_account_profile_dir(pid, env_dir)
+                if pid not in ids:
+                    ids.append(pid)
+                self.log(f"[导入] 检测到已有公共主页：{entry_name}（本地 ID {pid}）")
+        return ids
+
     def start_fb_login(self) -> None:
         if self.busy:
             return
