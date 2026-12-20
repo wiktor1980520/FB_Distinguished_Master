@@ -26,6 +26,7 @@ import {
 } from "./data";
 
 import type { User } from "./auth";
+import { hitSeriesKey, normalizeHitKey } from "./hitlist";
 
 export interface Env {
   DB: D1Database;
@@ -48,7 +49,6 @@ export interface Env {
 const NAV: Array<[string, string]> = [
   ["/", "看板"],
   ["/accounts", "主页账号"],
-  ["/hitlist", "爆款参考"],
   ["/account-plans", "运营计划"],
   ["/page-jobs", "主页创建"],
   ["/episodes", "剧集素材"],
@@ -161,6 +161,8 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
 .miss{color:#ff9a9a}
 .hr{height:1px;background:var(--line);margin:14px 0}
 .tag{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:6px;padding:1px 7px}
+.hitmark{display:inline-block;margin-left:4px;padding:0 6px;border-radius:999px;font-size:10px;font-weight:700;line-height:16px;color:#1a1206;background:linear-gradient(135deg,#ffd36e,#e9b95c);vertical-align:1px;white-space:nowrap}
+.hitpill{color:#1a1206 !important;background:linear-gradient(135deg,#ffd36e,#e9b95c);border-color:transparent !important;font-weight:700}
 .tiles{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .tile{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px}
 .tile .k{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px}
@@ -1274,10 +1276,97 @@ function posterBlock(ep: Episode, userId: number): string {
   );
 }
 
+interface HitMatchInfo {
+  title: string;
+  rank_no: number;
+  hot: number;
+  snapshot_at: string;
+  season: number;
+}
+
+const hitSeasonOf = (text: string): number => {
+  const s = String(text || "").normalize("NFKC").toLowerCase();
+  const m = s.match(/\bseason\s*(\d+)\b/) || s.match(/第\s*(\d+)\s*[季部]/);
+  return m ? Number(m[1]) : 0;
+};
+
+/** 读取最新爆款快照，生成按剧名/别名/系列匹配的索引。 */
+async function loadHitMatcher(env: Env, userId: number) {
+  const snap = await env.DB.prepare(
+    "SELECT id, fetched_at FROM hit_snapshots WHERE user_id=? AND status='ok' ORDER BY id DESC LIMIT 1",
+  )
+    .bind(userId)
+    .first<{ id: number; fetched_at: string }>();
+  const exact = new Map<string, HitMatchInfo>();
+  const series = new Map<string, HitMatchInfo>();
+  let count = 0;
+  if (snap) {
+    const hits = await env.DB.prepare(
+      "SELECT title, norm_title, series_key, alt_titles, rank_no, hot FROM hit_dramas" +
+        " WHERE user_id=? AND snapshot_id=?",
+    )
+      .bind(userId, snap.id)
+      .all<{
+        title: string;
+        norm_title: string;
+        series_key: string;
+        alt_titles: string;
+        rank_no: number;
+        hot: number;
+      }>();
+    count = hits.results.length;
+    for (const h of hits.results) {
+      const info: HitMatchInfo = {
+        title: h.title,
+        rank_no: Number(h.rank_no || 0),
+        hot: Number(h.hot || 0),
+        snapshot_at: snap.fetched_at || "",
+        season: hitSeasonOf(h.title),
+      };
+      const names = [h.title];
+      try {
+        const alts = JSON.parse(h.alt_titles || "[]");
+        if (Array.isArray(alts)) names.push(...alts.map((x) => String(x)));
+      } catch {
+        // ignore
+      }
+      for (const name of names) {
+        const key = normalizeHitKey(name);
+        if (key && !exact.has(key)) exact.set(key, info);
+      }
+      const sk = h.series_key || hitSeriesKey(h.title);
+      if (sk && !series.has(sk)) series.set(sk, info);
+    }
+  }
+  const match = (title: string): HitMatchInfo | null => {
+    const nk = normalizeHitKey(title);
+    if (nk) {
+      const hit = exact.get(nk);
+      if (hit) return hit;
+    }
+    const sk = hitSeriesKey(title);
+    if (!sk) return null;
+    const hit = series.get(sk);
+    if (!hit) return null;
+    const season = hitSeasonOf(title);
+    if (season && hit.season && season !== hit.season) return null;
+    return hit;
+  };
+  return { snap, count, match };
+}
+
+const fmtHitHot = (n: number): string => {
+  const v = Number(n || 0);
+  if (v >= 1e8) return `${(v / 1e8).toFixed(1)}亿`;
+  if (v >= 1e4) return `${(v / 1e4).toFixed(1)}万`;
+  return v ? String(Math.round(v)) : "";
+};
+
 export async function viewEpisodes(env: Env, origin: string, user: User): Promise<string> {
   const eps = await env.DB.prepare("SELECT * FROM episodes WHERE user_id=? ORDER BY id DESC")
     .bind(user.id)
     .all<Episode>();
+  const hitData = await loadHitMatcher(env, user.id);
   const linkCounts = await env.DB.prepare(
     "SELECT episode_id AS id, COUNT(*) AS n FROM links WHERE user_id=? GROUP BY episode_id",
   )
@@ -1301,11 +1390,19 @@ export async function viewEpisodes(env: Env, origin: string, user: User): Promis
       const parts = videoCountFor(ep);
       const lang = ep.language || detectLanguage(ep.title, ep.promo_copy ?? "");
       const offline = ep.status === "offline";
+      const hit = hitData.match(ep.title);
+      const hitMark = hit
+        ? `<span class="hitmark" title="${e(
+            `官方爆款${hit.rank_no > 0 ? ` · 排名 #${hit.rank_no}` : ""}${
+              hit.hot > 0 ? ` · 热度 ${fmtHitHot(hit.hot)}` : ""
+            }${hit.snapshot_at ? ` · 同步 ${hit.snapshot_at}` : ""}`,
+          )}">爆款${hit.rank_no > 0 ? ` #${e(String(hit.rank_no))}` : ""}</span>`
+        : "";
       return (
         `<a class="dramacard" data-ep href="/episodes/${ep.id}" data-q="${e(q)}"${offline ? ' style="opacity:.66"' : ""}>` +
         posterBlock(ep, user.id) +
         '<div class="body">' +
-        `<div class="name">${e(ep.title)}${offline ? ' <span class="tag" style="color:var(--red);border-color:var(--red)">已下线</span>' : ""}</div>` +
+        `<div class="name">${e(ep.title)}${hitMark}${offline ? ' <span class="tag" style="color:var(--red);border-color:var(--red)">已下线</span>' : ""}</div>` +
         `<div class="sub">ID ${e(ep.external_id || "-")}${lang ? ` · ${e(lang)}` : ""}${ep.series_name ? ` · ${e(ep.series_name)}` : ""}</div>` +
         '<div class="foot">' +
         `<span><b>${parts}</b> 集</span>` +
@@ -1323,6 +1420,11 @@ ${banner()}
 <div class="searchbar">
   <input id="epq" placeholder="搜索剧名 / 剧 ID / 上游" autocomplete="off">
   <span class="tag">共 ${eps.results.length} 部剧</span>
+  ${
+    hitData.count
+      ? `<span class="tag" style="color:var(--gold);border-color:#4a3a1c">官方爆款标记 · ${hitData.count} 部 · 同步 ${e(hitData.snap?.fetched_at || "-")}</span>`
+      : ""
+  }
 </div>
 <div class="dramagrid">${cards}</div>
 <div id="epempty" class="card" style="display:none"><span class="muted">没有匹配的剧，换个关键词试试。</span></div>
@@ -1396,6 +1498,8 @@ export async function viewEpisodeDetail(
 
   const assetDir = assetFolder(ep, user.id);
   const offline = ep.status === "offline";
+  const hitData = await loadHitMatcher(env, user.id);
+  const hit = hitData.match(ep.title);
   const links = await env.DB.prepare(
     "SELECT l.*, a.platform, a.name, (SELECT COUNT(*) FROM clicks k WHERE k.link_id=l.id) AS clicks" +
       " FROM links l LEFT JOIN accounts a ON l.account_id=a.id WHERE l.user_id=? AND l.episode_id=? ORDER BY l.id",
@@ -1459,6 +1563,7 @@ export async function viewEpisodeDetail(
     <h1>${e(ep.title)}</h1>
     <div class="sub" style="margin-bottom:0">${e(ep.series_name || "未填写系列 / 来源")}</div>
     <div class="pills">
+      ${hit ? `<span class="pill hitpill">官方爆款${hit.rank_no > 0 ? ` #${e(String(hit.rank_no))}` : ""}${hit.hot > 0 ? ` · 热度 ${e(fmtHitHot(hit.hot))}` : ""}</span>` : ""}
       <span class="pill" style="color:${offline ? "var(--red)" : "var(--green)"};border-color:${offline ? "var(--red)" : "var(--green)"}">${offline ? "已下线" : "发布中"}</span>
       <span class="pill">剧 ID ${e(ep.external_id || "-")}</span>
       <span class="pill">语言 ${e(lang || "未识别")}</span>
