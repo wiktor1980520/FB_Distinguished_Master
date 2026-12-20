@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-20.5"
+CLIENT_VERSION = "2026-12-20.6"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -1638,9 +1638,52 @@ def _cookies_from_header(cookie_str: str, uid: str) -> list[dict]:
     return cookies
 
 
+_FB_CHECKPOINT_WORDS = (
+    "confirm your identity", "we need to confirm", "security check",
+    "help us confirm", "enter your password", "checkpoint",
+    "確認你的身分", "确认你的身份", "我們需要確認", "我们需要确认",
+    "帳號已鎖定", "账号已锁定",
+)
+_FB_LOGIN_PAGE_WORDS = (
+    "log into facebook", "登入 facebook", "登录 facebook", "登錄 facebook",
+    "create new account", "建立新帳號", "创建新账户",
+)
+
+
+def _fb_page_login_issue(page, ctx, uid: str) -> tuple[bool, str]:
+    """检查当前页面登录态；返回 (是否异常, 异常类型 checkpoint/login_required)。"""
+    low_url = (page.url or "").strip().lower()
+    if any(k in low_url for k in ("/checkpoint", "two_step", "/recover")):
+        return True, "checkpoint"
+    if any(k in low_url for k in ("/login", "login.php", "/reg/", "r.php")):
+        return True, "login_required"
+    try:
+        jar = ctx.cookies("https://www.facebook.com")
+        got = {c.get("name"): c.get("value") for c in jar}
+    except Exception:
+        got = {}
+    if got.get("c_user") != str(uid):
+        return True, "login_required"
+    try:
+        title = (page.title() or "").lower()
+    except Exception:
+        title = ""
+    if any(k in title for k in ("log into facebook", "登入 facebook", "登录 facebook", "登錄 facebook", "security check")):
+        return True, "login_required"
+    try:
+        body = (page.locator("body").inner_text(timeout=3000) or "")[:4000].lower()
+    except Exception:
+        body = ""
+    if any(k in body for k in _FB_CHECKPOINT_WORDS):
+        return True, "checkpoint"
+    if any(k in body for k in _FB_LOGIN_PAGE_WORDS):
+        return True, "login_required"
+    return False, ""
+
+
 def verify_imported_cookie(env_dir: Path, fp_key, uid: str, cookie: str,
                            log=print) -> tuple[bool, str]:
-    """把 Cookie 注入独立浏览器环境并校验登录态。"""
+    """把 Cookie 注入独立浏览器环境并校验登录态（直接访问该 uid 的个人主页，拦截登录/安全验证页）。"""
     from playwright.sync_api import sync_playwright
 
     if not ensure_chromium(log):
@@ -1654,26 +1697,24 @@ def verify_imported_cookie(env_dir: Path, fp_key, uid: str, cookie: str,
             try:
                 ctx.add_cookies(cookies)
                 page = ctx.pages[0] if ctx.pages else ctx.new_page()
-                page.goto("https://www.facebook.com/me", wait_until="domcontentloaded", timeout=60000)
-                page.wait_for_timeout(4000)
-                url = (page.url or "").lower()
-                try:
-                    title = (page.title() or "").lower()
-                except Exception:
-                    title = ""
-                try:
-                    jar = ctx.cookies("https://www.facebook.com")
-                    got = {c.get("name"): c.get("value") for c in jar}
-                except Exception:
-                    got = {}
-                if got.get("c_user") != str(uid):
-                    if any(k in url for k in ("checkpoint", "two_step", "recover", "login")):
-                        return False, "Cookie 已失效或触发 Facebook 安全验证"
-                    return False, "Cookie 中 c_user 与 uid 不一致或未生效"
-                if any(k in url for k in ("/login", "checkpoint", "two_step", "/recover")):
-                    return False, "Cookie 已过期，需要重新登录验证"
-                if any(k in title for k in ("log into facebook", "登入 facebook", "登录 facebook", "登錄")):
-                    return False, "Cookie 已过期，页面要求重新登录"
+                page.goto(
+                    f"https://www.facebook.com/profile.php?id={uid}",
+                    wait_until="domcontentloaded",
+                    timeout=60000,
+                )
+                page.wait_for_timeout(5000)
+                issue, kind = _fb_page_login_issue(page, ctx, uid)
+                if issue:
+                    # 给懒加载/延迟跳转留一点时间复核
+                    page.wait_for_timeout(2500)
+                    issue, kind = _fb_page_login_issue(page, ctx, uid)
+                if not issue:
+                    page.wait_for_timeout(1500)
+                    issue, kind = _fb_page_login_issue(page, ctx, uid)
+                if issue:
+                    if kind == "checkpoint":
+                        return False, "账号触发 Facebook 安全验证（checkpoint），需人工处理"
+                    return False, "Cookie 已过期或未生效，需要重新登录验证"
                 return True, ""
             finally:
                 try:
@@ -5939,8 +5980,22 @@ class App:
             return None
         name = account_display_name(str(info.get("name") or "").strip(), str(info.get("url") or ""))
         page_url = str(info.get("url") or "").strip()
-        if not page_url or "login" in page_url.lower():
-            page_url = str(acct.get("page_url") or f"https://www.facebook.com/profile.php?id={uid}")
+        low_url = page_url.lower()
+        bad_url = (not page_url) or any(
+            k in low_url for k in ("/checkpoint", "/login", "login.php", "two_step", "/recover", "/reg/")
+        )
+        if bad_url:
+            kind = "checkpoint" if ("checkpoint" in low_url or "two_step" in low_url) else "login_required"
+            reason = (
+                "账号触发 Facebook 安全验证（checkpoint），需人工处理"
+                if kind == "checkpoint"
+                else "登录态校验未通过：跳转到登录/验证页面"
+            )
+            set_account_status(acct_id, kind, reason)
+            update_fb_credential_state(acct_id, "failed", reason)
+            _fail(kind, reason)
+            self.log(f"[导入] uid 尾号 {tail} 校验未通过：{reason}")
+            return None
         update_account_login(acct_id, name, page_url, str(rec.get("email") or info.get("handle") or ""))
         update_fb_credential_state(acct_id, "active", "")
         self.log(f"[导入] uid 尾号 {tail} 校验通过：{name}")

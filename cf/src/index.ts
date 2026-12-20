@@ -369,6 +369,21 @@ function normalizeProfileUrl(raw: string): string {
   }
 }
 
+/** 登录/安全验证页等异常链接不能当作 FB 个人主页或公共主页保存。 */
+function isBadFbUrl(raw: string): boolean {
+  const text = (raw || "").trim();
+  if (!text) return true;
+  try {
+    const u = new URL(text);
+    if (!/(^|\.)facebook\.com$/i.test(u.hostname)) return true;
+    const path = u.pathname.replace(/\/+$/, "");
+    if (!path) return true;
+    return /^\/(checkpoint|login|login\.php|two[_-]?step|recover|reg|r\.php)(\/|$)/i.test(path);
+  } catch {
+    return true;
+  }
+}
+
 const FB_BOGUS_NAMES = new Set([
   "管理專頁", "管理主页", "管理粉絲專頁", "管理粉丝专页",
   "manage pages", "manage page", "pages", "facebook", "home",
@@ -808,6 +823,13 @@ app.post("/api/accounts/upsert", async (c) => {
   if (FB_AVATAR_URL.test((body.page_url ?? "").trim())) {
     return c.json({ ok: true, skipped: true, error: "头像/相册链接不是公共主页" });
   }
+  if (pageUrl && isBadFbUrl(pageUrl)) {
+    return c.json({
+      ok: true,
+      skipped: true,
+      error: "登录态异常（checkpoint/login），不是有效的 FB 主页链接",
+    });
+  }
   if (!name && !pageUrl) return c.json({ error: "缺少主页名称或 URL" }, 400);
 
   const db = c.env.DB;
@@ -1177,8 +1199,34 @@ app.post("/api/agent/provision/:id/result", async (c) => {
   }
   const now = nowTs();
   if (body.ok) {
+    const rawPageUrl = (body.page_url ?? "").trim();
+    const pageUrl = normalizeProfileUrl(rawPageUrl);
+    if (isBadFbUrl(pageUrl)) {
+      const message = "登录态校验未通过：个人主页链接为登录/安全验证页（checkpoint/login）";
+      await db
+        .prepare(
+          "UPDATE accounts SET status='manual', last_error=?, manual_note=?, provision_lease_until=''" +
+            " WHERE user_id=? AND id=?",
+        )
+        .bind(message, `待人工处理：${message}`, user.id, id)
+        .run();
+      await db
+        .prepare(
+          "UPDATE fb_credentials SET verify_state='failed', verify_note=?, updated_at=?" +
+            " WHERE user_id=? AND account_id=?",
+        )
+        .bind(message, now, user.id, id)
+        .run();
+      await audit(c, "account_manual", `account:${id}`, message);
+      await sendAlert(
+        c.env,
+        user.id,
+        "fail",
+        `【账号待人工处理】账号 #${id}（${acc.name}）${message}，原始链接：${clipText(rawPageUrl, 150)}`,
+      );
+      return c.json({ ok: true, status: "manual" });
+    }
     const name = cleanFbAccountName(body.name ?? "");
-    const pageUrl = normalizeProfileUrl(body.page_url ?? "");
     const handle = clipText(body.handle, 200);
     await db
       .prepare(
