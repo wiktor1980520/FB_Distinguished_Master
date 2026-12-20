@@ -958,6 +958,16 @@ app.get("/api/agent/jobs", async (c) => {
   const lease = tsPlusMinutes(30);
   const db = c.env.DB;
 
+  // 客户端异常退出会遗留「发布中」占位，租约过期 2 小时仍无人回传则自动标记失败
+  await db
+    .prepare(
+      "UPDATE posts SET status='failed', error='客户端异常中断，已自动恢复' " +
+        "WHERE user_id=? AND status='processing' AND lease_until<>'' " +
+        "AND datetime(lease_until) < datetime(?, '-120 minutes')",
+    )
+    .bind(user.id, now)
+    .run();
+
   const skipIds = (c.req.query("skip_accounts") ?? "")
     .split(",")
     .map((x) => Number(x.trim()))

@@ -46,7 +46,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-20.2"
+CLIENT_VERSION = "2026-12-20.3"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -594,6 +594,20 @@ def ensure_chromium(log=print, force: bool = False) -> bool:
         log(f"[环境] 已存在的 Chromium 目录：{'、'.join(names) or '无'}")
     log("[环境] 请检查网络/代理能否访问 Playwright 下载源，或关闭杀毒软件后点「修复浏览器」重试。")
     return False
+
+
+def page_reel_compose_url(page_url: str) -> str:
+    """由主页地址推导 Reels 建立页地址；标签页找不到入口时直接进入该页面。"""
+    text = (page_url or "").strip()
+    if not text:
+        return ""
+    found = re.search(r"[?&]id=(\d+)", text)
+    if found:
+        return f"https://www.facebook.com/reels/create/?page_id={found.group(1)}"
+    found = re.search(r"facebook\.com/(?!profile\.php)([A-Za-z0-9._-]+)", text)
+    if found:
+        return f"https://www.facebook.com/reels/create/?page_username={found.group(1)}"
+    return ""
 
 
 def find_ffmpeg() -> str | None:
@@ -6733,19 +6747,36 @@ class App:
         return None
 
     def _reveal_reel_entry(self, page):
-        """Reels 标签页内容在首屏下方懒加载时，滚动页面后再找建立入口。"""
+        """Reels 标签页内容在首屏下方懒加载时，滚动页面后再找建立入口。
+
+        慢网络下首屏往往只渲染出左侧栏，需要多滚动几屏并等待内容加载。
+        """
         btn = self._find_reel_entry(page)
         if btn is not None:
             return btn
-        for _ in range(3):
+        # 先尝试点击「Reels / 連續短片」标签，确保停在 Reels 内容区
+        try:
+            tab = page.get_by_role("link", name=re.compile(r"Reels|連續短片|短片", re.I))
+            for i in range(min(tab.count(), 5)):
+                item = tab.nth(i)
+                if item.is_visible():
+                    item.click(timeout=8000)
+                    page.wait_for_timeout(3000)
+                    break
+        except Exception:
+            pass
+        btn = self._find_reel_entry(page)
+        if btn is not None:
+            return btn
+        for _ in range(6):
             try:
-                page.mouse.wheel(0, 700)
+                page.mouse.wheel(0, 800)
             except Exception:
                 try:
-                    page.evaluate("window.scrollBy(0, 700)")
+                    page.evaluate("window.scrollBy(0, 800)")
                 except Exception:
                     break
-            page.wait_for_timeout(2000)
+            page.wait_for_timeout(2500)
             btn = self._find_reel_entry(page)
             if btn is not None:
                 return btn
@@ -6792,6 +6823,20 @@ class App:
                 page.wait_for_timeout(2000)
                 page.reload(wait_until="domcontentloaded")
                 page.wait_for_timeout(6000)
+        if dialog is None and not saw_button:
+            # 主页 Reels 标签页没有入口时，直接打开 Reels 建立页（带 page_id）
+            compose = page_reel_compose_url(account_url)
+            if compose:
+                self.log(f"[FB] Reels 标签页无入口，改用建立页直连：{compose}")
+                try:
+                    page.goto(compose, wait_until="domcontentloaded", timeout=60000)
+                except Exception as exc:
+                    self.log(f"[FB] 打开 Reels 建立页失败：{exc}")
+                for _ in range(30):
+                    page.wait_for_timeout(1500)
+                    dialog = self._find_reel_dialog(page)
+                    if dialog is not None:
+                        break
         if dialog is None:
             sample = ""
             try:
