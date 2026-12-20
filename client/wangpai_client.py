@@ -46,7 +46,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-20.1"
+CLIENT_VERSION = "2026-12-20.2"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -494,47 +494,95 @@ def _chromium_executable() -> tuple:
         return False, ""
 
 
+def _headless_shell_path(chromium_exe: str) -> str:
+    """由完整 Chromium 路径推导同版本的无头内核路径。
+
+    Playwright 1.49+ 无头启动默认使用独立的 chrome-headless-shell，
+    它与完整 Chromium 是两套文件，必须分别校验。
+    """
+    try:
+        exe = Path(chromium_exe)
+        version_dir = exe.parents[1]  # chromium-1255
+        rev = version_dir.name.rsplit("-", 1)[-1]
+        root = version_dir.parent
+        return str(
+            root
+            / f"chromium_headless_shell-{rev}"
+            / "chrome-headless-shell-win64"
+            / "chrome-headless-shell.exe"
+        )
+    except Exception:
+        return ""
+
+
+def _playwright_install(target: str, log=print) -> bool:
+    """调用 Playwright 自带 CLI 安装指定浏览器内核，返回是否成功。"""
+    try:
+        from playwright._impl._driver import compute_driver_executable, get_driver_env
+
+        node, cli = compute_driver_executable()
+        proc = subprocess.run(
+            [node, cli, "install", target],
+            env=get_driver_env(),
+            capture_output=True,
+            text=True,
+            timeout=2400,
+        )
+        output = (proc.stdout or proc.stderr or "").strip().splitlines()
+        if proc.returncode != 0:
+            log(f"[环境] {target} 下载失败（退出码 {proc.returncode}）：{output[-1] if output else '无输出'}")
+            return False
+        return True
+    except Exception as exc:
+        log(f"[环境] {target} 安装失败：{exc}")
+        return False
+
+
 def ensure_chromium(log=print, force: bool = False) -> bool:
-    """确保 Playwright Chromium 已安装且文件完整，返回是否可用。
+    """确保完整 Chromium 与无头内核都已安装且文件完整，返回是否可发布。
 
     不能只看 ms-playwright 下有没有 chromium-* 目录：旧版本残留目录、
-    下载中断或杀毒软件删除文件都会导致目录存在但 chrome.exe 缺失。
+    下载中断或杀毒软件删除文件都会导致目录存在但可执行文件缺失。
+    缺无头内核时先尝试补齐；补齐失败仍允许用完整 Chromium 跑无头模式。
     """
     global _CHROMIUM_READY
     if _CHROMIUM_READY and not force:
         return True
     ready, expected = _chromium_executable()
-    if ready and not force:
+    shell = _headless_shell_path(expected) if expected else ""
+    shell_ready = bool(shell) and Path(shell).is_file()
+
+    if ready and shell_ready and not force:
         _CHROMIUM_READY = True
         return True
 
     if expected:
         log(f"[环境] 期望的 Chromium：{expected}")
     log(f"[环境] 浏览器目录：{os.environ.get('PLAYWRIGHT_BROWSERS_PATH')}")
-    log("[环境] 未找到可用的 Chromium，正在下载（约 150MB，请保持网络畅通）…")
-    try:
-        from playwright._impl._driver import compute_driver_executable, get_driver_env
 
-        node, cli = compute_driver_executable()
-        proc = subprocess.run(
-            [node, cli, "install", "chromium"],
-            env=get_driver_env(),
-            capture_output=True,
-            text=True,
-            timeout=1800,
-        )
-        output = (proc.stdout or proc.stderr or "").strip().splitlines()
-        if proc.returncode != 0:
-            log(f"[环境] Chromium 下载失败（退出码 {proc.returncode}）：{output[-1] if output else '无输出'}")
-        else:
+    if not ready:
+        log("[环境] 未找到可用的 Chromium，正在下载（约 150MB，请保持网络畅通）…")
+        if _playwright_install("chromium", log):
             log("[环境] 下载完成，正在校验安装…")
-    except Exception as exc:
-        log(f"[环境] Chromium 安装失败：{exc}")
+    elif not shell_ready:
+        log(f"[环境] 缺少无头内核：{shell}")
+        log("[环境] 正在补齐无头内核（约 90MB，请保持网络畅通）…")
+        if _playwright_install("chromium-headless-shell", log):
+            log("[环境] 无头内核下载完成，正在校验安装…")
 
     ready, expected = _chromium_executable()
-    if ready:
+    shell = _headless_shell_path(expected) if expected else ""
+    shell_ready = bool(shell) and Path(shell).is_file()
+
+    if ready and shell_ready:
         _CHROMIUM_READY = True
-        log("[环境] Chromium 就绪")
+        log("[环境] Chromium 与无头内核均已就绪")
+        return True
+
+    if ready:
+        # 完整 Chromium 可用即可发布，无头内核缺失时启动会自动回退
+        _CHROMIUM_READY = True
+        log("[环境] 无头内核仍缺失，将改用完整 Chromium 的无头模式运行（不影响发布）")
         return True
 
     _CHROMIUM_READY = False
