@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-20.6"
+CLIENT_VERSION = "2026-12-20.7"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -2510,6 +2510,8 @@ class App:
         self._page_jobs_running = False
         self._provision_next_at = 0.0
         self._provision_running = False
+        self._deletions_next_at = 0.0
+        self._deletions_running = False
         self._video_download_lock = threading.Lock()
         self._local_db_lock = threading.Lock()
         self._profile_clone_lock = threading.Lock()
@@ -3858,6 +3860,14 @@ class App:
                 payload["source_account_url"] = owners_by_dir[str(acct.get("profile_dir") or "")]
             try:
                 resp = self._api_request("POST", "/api/accounts/upsert", payload, token=token)
+                if isinstance(resp, dict) and resp.get("deleted"):
+                    # 服务端已删除且删除指令尚未处理完：直接清理本地，避免旧账号被重新同步回来
+                    self._delete_local_account_full(int(acct.get("id") or 0))
+                    self.log(
+                        f"[工作流] 账号已在服务端删除，本机已清理："
+                        f"{acct.get('name') or url}"
+                    )
+                    continue
                 server_name = str(((resp or {}).get("account") or {}).get("name") or "").strip()
                 local_name = str(acct.get("name") or "").strip()
                 if server_name and server_name != local_name:
@@ -4097,6 +4107,12 @@ class App:
             self._provision_running = True
             self._spawn_agent_slot("provision", self._agent_provision_slot_worker)
             active += 1
+        # 服务端删除账号同步：定期拉取删除指令，自动清理本机账号、凭证和浏览器环境
+        if now >= self._deletions_next_at and not self._deletions_running and active < slots:
+            self._deletions_next_at = now + 60
+            self._deletions_running = True
+            self._spawn_agent_slot("deletions", self._agent_deletions_slot_worker)
+            active += 1
         # 互动采集占用一个槽位，避免额外浏览器挤占 4C/8G 机器内存
         if now >= self._metrics_next_at and not self._metrics_running and active < slots:
             self._metrics_next_at = now + 3600
@@ -4287,6 +4303,115 @@ class App:
             f"{fresh.get('name') or ''}（本地 ID {ids[0]}）"
         )
         self.ui(self.refresh_all)
+
+    def _agent_deletions_slot_worker(self) -> None:
+        try:
+            self._agent_process_deletions()
+        except Exception as exc:
+            self.log(f"[同步] 拉取服务端删除账号异常：{exc}")
+        finally:
+            self._deletions_running = False
+
+    @staticmethod
+    def _norm_fb_url(url: str) -> str:
+        return str(url or "").strip().lower().rstrip("/")
+
+    @staticmethod
+    def _fb_uid_from_url(url: str) -> str:
+        m = re.search(r"[?&]id=(\d+)", str(url or ""))
+        return m.group(1) if m else ""
+
+    def _match_local_deleted_accounts(self, item: dict) -> list[int]:
+        """按服务端删除墓碑匹配本机账号：个人号按 uid/链接，公共主页按链接（无链接时按名称）。"""
+        platform = str(item.get("platform") or "")
+        is_profile = platform == "facebook_profile"
+        uid = str(item.get("fb_uid") or item.get("external_id") or "").strip()
+        url = self._norm_fb_url(item.get("page_url") or "")
+        name = str(item.get("name") or "").strip().lower()
+        matched: list[int] = []
+        for row in list_accounts_local():
+            row_is_profile = str(row.get("platform") or "") == "facebook_profile"
+            if is_profile != row_is_profile:
+                continue
+            row_url = self._norm_fb_url(row.get("page_url") or "")
+            row_ext = str(row.get("external_id") or "").strip()
+            hit = False
+            if is_profile and uid:
+                if row_ext == uid or self._fb_uid_from_url(row_url) == uid:
+                    hit = True
+            if not hit and url and row_url and row_url == url:
+                hit = True
+            if not hit and not url and name and str(row.get("name") or "").strip().lower() == name:
+                hit = True
+            if hit:
+                matched.append(int(row["id"]))
+        return matched
+
+    def _delete_local_account_full(self, account_id: int) -> None:
+        """删除本机账号记录、凭证、帖子，以及不再被其他账号使用的独立浏览器环境。"""
+        all_rows = list_accounts_local()
+        row = next(
+            (a for a in all_rows if int(a.get("id") or 0) == int(account_id)), None
+        )
+        if not row:
+            return
+        target_path = account_profile_path(row)
+        used_by_other = False
+        for other in all_rows:
+            if int(other.get("id") or 0) == int(account_id):
+                continue
+            try:
+                if account_profile_path(other).resolve() == target_path.resolve():
+                    used_by_other = True
+                    break
+            except Exception:
+                pass
+        delete_account_local(int(account_id))
+        if used_by_other:
+            return
+        try:
+            resolved = target_path.resolve()
+            # 只允许删除 fb_profiles 下的独立环境，避免误删旧版共享默认环境
+            resolved.relative_to(FB_PROFILES_DIR.resolve())
+            if resolved.exists():
+                shutil.rmtree(resolved, ignore_errors=True)
+        except Exception as exc:
+            self.log(f"[同步] 清理本地浏览器环境失败（本地 ID {account_id}）：{exc}")
+
+    def _agent_process_deletions(self) -> None:
+        """拉取服务端删除指令并清理本机，处理完回报游标。"""
+        token = self._client_token()
+        res = self._api_request("GET", "/api/agent/deletions?limit=100", token=token)
+        items = res.get("items") or []
+        cursor = int(res.get("cursor") or 0)
+        if not items:
+            return
+        removed_ids: set[int] = set()
+        for item in items:
+            ids = self._match_local_deleted_accounts(item)
+            for aid in ids:
+                if aid in removed_ids:
+                    continue
+                removed_ids.add(aid)
+                try:
+                    self._delete_local_account_full(aid)
+                    label = (
+                        item.get("name")
+                        or item.get("page_url")
+                        or (f"uid 尾号 {str(item.get('fb_uid') or '')[-4:]}" if item.get("fb_uid") else "")
+                        or "-"
+                    )
+                    self.log(f"[同步] 服务端已删除账号，本机已清理：{label}（本地 ID {aid}）")
+                except Exception as exc:
+                    self.log(f"[同步] 清理本地账号失败（本地 ID {aid}）：{exc}")
+        try:
+            self._api_request(
+                "POST", "/api/agent/deletions/ack", {"cursor": cursor}, token=token
+            )
+        except Exception as exc:
+            self.log(f"[同步] 确认删除进度失败：{exc}")
+        if removed_ids:
+            self.ui(self.refresh_all)
 
     def _agent_run_once(self, cfg: dict) -> str:
         """手动领取并执行一条服务端任务；返回 none（无任务）/ ok（成功）/ fail（失败）。"""

@@ -314,6 +314,21 @@ export async function importFbAccounts(
       created += 1;
     }
     if (!accountId) continue;
+    // 重新导入视为明确恢复该账号，清掉旧的删除墓碑，避免客户端清理或拦截新账号
+    await db
+      .prepare(
+        "DELETE FROM fb_deleted_accounts WHERE user_id=? AND (fb_uid=? OR external_id=?" +
+          " OR page_url=? OR page_url LIKE ? OR page_url LIKE ?)",
+      )
+      .bind(
+        userId,
+        rec.uid,
+        rec.uid,
+        `https://www.facebook.com/profile.php?id=${rec.uid}`,
+        `%id=${rec.uid}`,
+        `%id=${rec.uid}&%`,
+      )
+      .run();
     // 清理同一 uid 绑在其他账号上的旧凭证，避免唯一索引冲突
     await db
       .prepare("DELETE FROM fb_credentials WHERE user_id=? AND fb_uid=? AND account_id<>?")

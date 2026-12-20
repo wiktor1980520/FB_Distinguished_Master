@@ -833,6 +833,51 @@ app.post("/api/accounts/upsert", async (c) => {
   if (!name && !pageUrl) return c.json({ error: "缺少主页名称或 URL" }, 400);
 
   const db = c.env.DB;
+  // 删除墓碑的身份匹配条件（个人号按 uid/链接，公共主页按链接，无链接时按名称）
+  const identConds: string[] = [];
+  const identBinds: Array<string | number> = [];
+  if (platform === "facebook_profile" && externalId) {
+    identConds.push("(fb_uid=? OR external_id=?)");
+    identBinds.push(externalId, externalId);
+    if (/^\d{5,20}$/.test(externalId)) {
+      identConds.push("(page_url LIKE ? OR page_url LIKE ?)");
+      identBinds.push(`%id=${externalId}`, `%id=${externalId}&%`);
+    }
+  }
+  if (pageUrl) {
+    identConds.push("(lower(rtrim(page_url,'/'))=lower(rtrim(?,'/')))");
+    identBinds.push(pageUrl);
+  }
+  if (platform !== "facebook_profile" && !pageUrl && name) {
+    identConds.push("(platform IN ('facebook','facebook_page') AND lower(name)=lower(?))");
+    identBinds.push(name);
+  }
+  // 删除同步：本机尚未处理的服务端删除指令，阻止本地旧账号被重新同步回服务端
+  const syncClient = c.get("client");
+  if (syncClient && identConds.length) {
+    const ack = await db
+      .prepare("SELECT last_id FROM client_deletion_acks WHERE client_id=?")
+      .bind(syncClient.id)
+      .first<{ last_id: number }>();
+    const after = Number(ack?.last_id ?? 0);
+    const hit = await db
+      .prepare(
+        "SELECT id FROM fb_deleted_accounts WHERE user_id=? AND id>? AND (" +
+          identConds.join(" OR ") +
+          ") LIMIT 1",
+      )
+      .bind(user.id, after, ...identBinds)
+      .first();
+    if (hit) {
+      return c.json({
+        ok: true,
+        skipped: true,
+        deleted: true,
+        error: "该账号已在服务端删除，本地将同步清理",
+      });
+    }
+  }
+
   const rows = await db
     .prepare("SELECT * FROM accounts WHERE user_id=? AND platform=? ORDER BY id")
     .bind(user.id, platform)
@@ -893,6 +938,13 @@ app.post("/api/accounts/upsert", async (c) => {
       .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
       .bind(user.id, Number(res.meta.last_row_id))
       .first<Account>();
+  }
+  // 账号已成功同步/重新登记：清理同一身份的历史删除墓碑，避免其他机器误删重建后的账号
+  if (account && identConds.length) {
+    await db
+      .prepare("DELETE FROM fb_deleted_accounts WHERE user_id=? AND (" + identConds.join(" OR ") + ")")
+      .bind(user.id, ...identBinds)
+      .run();
   }
 
   // 公共主页关联到创建它的个人账号（同浏览器环境），避免个人号重复自动建页
@@ -1377,6 +1429,64 @@ app.post("/api/agent/accounts/recover", async (c) => {
     `uid 尾号 ${uid.slice(-4)} 人工登录后恢复 @ ${client.machine}`,
   );
   return c.json({ ok: true, account_id: cred.account_id });
+});
+
+/** 客户端拉取服务端已删除账号的删除指令（按机器维度的确认游标增量返回）。 */
+app.get("/api/agent/deletions", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请升级客户端，改用机器凭证同步删除" }, 401);
+  await touchClient(c, client);
+  const db = c.env.DB;
+  const ack = await db
+    .prepare("SELECT last_id FROM client_deletion_acks WHERE client_id=?")
+    .bind(client.id)
+    .first<{ last_id: number }>();
+  const after = Number(ack?.last_id ?? 0);
+  const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 100) || 100, 200));
+  const rows = await db
+    .prepare(
+      "SELECT id,platform,name,page_url,external_id,fb_uid,deleted_at" +
+        " FROM fb_deleted_accounts WHERE user_id=? AND id>? ORDER BY id LIMIT ?",
+    )
+    .bind(user.id, after, limit)
+    .all<{
+      id: number;
+      platform: string;
+      name: string;
+      page_url: string;
+      external_id: string;
+      fb_uid: string;
+      deleted_at: string;
+    }>();
+  const cursor = rows.results.length
+    ? Number(rows.results[rows.results.length - 1].id)
+    : after;
+  return c.json({ ok: true, items: rows.results, cursor });
+});
+
+/** 客户端处理完删除指令后确认游标；只能确认到当前用户实际存在的墓碑范围。 */
+app.post("/api/agent/deletions/ack", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请升级客户端，改用机器凭证同步删除" }, 401);
+  await touchClient(c, client);
+  const body = (await c.req.json().catch(() => ({}))) as { cursor?: number };
+  const cursor = Math.max(0, Math.floor(Number(body.cursor ?? 0) || 0));
+  const maxRow = await c.env.DB.prepare(
+    "SELECT COALESCE(MAX(id),0) AS m FROM fb_deleted_accounts WHERE user_id=?",
+  )
+    .bind(user.id)
+    .first<{ m: number }>();
+  const safe = Math.min(cursor, Number(maxRow?.m ?? 0));
+  await c.env.DB.prepare(
+    "INSERT INTO client_deletion_acks(client_id,last_id,updated_at) VALUES(?,?,?)" +
+      " ON CONFLICT(client_id) DO UPDATE SET last_id=MAX(last_id, excluded.last_id)," +
+      " updated_at=excluded.updated_at",
+  )
+    .bind(client.id, safe, nowTs())
+    .run();
+  return c.json({ ok: true, cursor: safe });
 });
 
 /**
@@ -3067,6 +3177,33 @@ app.post("/accounts/:id/delete", async (c) => {
   const db = c.env.DB;
   const id = Number(c.req.param("id"));
   const user = c.get("user");
+  const acc = await db
+    .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<Account>();
+  const cred = await db
+    .prepare("SELECT fb_uid FROM fb_credentials WHERE user_id=? AND account_id=?")
+    .bind(user.id, id)
+    .first<{ fb_uid: string }>();
+  if (acc) {
+    // 记录删除墓碑，客户端轮询后同步清理本地账号、凭证和浏览器环境
+    await db
+      .prepare(
+        "INSERT INTO fb_deleted_accounts(user_id,account_id,platform,name,page_url,external_id,fb_uid,deleted_at)" +
+          " VALUES(?,?,?,?,?,?,?,?)",
+      )
+      .bind(
+        user.id,
+        acc.id,
+        acc.platform ?? "",
+        acc.name ?? "",
+        acc.page_url ?? "",
+        acc.external_id ?? "",
+        cred?.fb_uid ?? "",
+        nowTs(),
+      )
+      .run();
+  }
   await db
     .prepare("DELETE FROM clicks WHERE user_id=? AND link_id IN (SELECT id FROM links WHERE account_id=? AND user_id=?)")
     .bind(user.id, id, user.id)
@@ -3076,6 +3213,9 @@ app.post("/accounts/:id/delete", async (c) => {
   await db.prepare("DELETE FROM posts WHERE user_id=? AND account_id=?").bind(user.id, id).run();
   await db.prepare("DELETE FROM plans WHERE user_id=? AND account_id=?").bind(user.id, id).run();
   await db.prepare("DELETE FROM accounts WHERE user_id=? AND id=?").bind(user.id, id).run();
+  if (acc) {
+    await audit(c, "account_delete", `account:${id}`, `${acc.platform} ${acc.name || ""}`.trim());
+  }
   return c.redirect("/accounts", 303);
 });
 
