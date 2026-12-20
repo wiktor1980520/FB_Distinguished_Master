@@ -1696,6 +1696,12 @@ def ensure_account_env(account, log=APP_LOG) -> dict | None:
     }
     if legacy_fp:
         payload["legacy_fingerprint"] = legacy_fp
+    if str(acct.get("page_url") or "").strip():
+        payload["page_url"] = str(acct.get("page_url") or "").strip()
+    if str(acct.get("external_id") or "").strip():
+        payload["uid"] = str(acct.get("external_id") or "").strip()
+    if str(acct.get("name") or "").strip():
+        payload["name"] = str(acct.get("name") or "").strip()
     sid = int(acct.get("server_account_id") or 0)
     if sid > 0:
         payload["account_id"] = sid

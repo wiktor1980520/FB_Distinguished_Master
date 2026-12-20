@@ -1095,22 +1095,56 @@ app.post("/api/agent/envs/ensure", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as {
     platform?: string;
     account_id?: number;
+    page_url?: string;
+    uid?: string;
+    external_id?: string;
+    name?: string;
     env_id?: string;
     legacy_fingerprint?: unknown;
     egress_region?: string;
   };
   const db = c.env.DB;
   const rawPlatform = (body.platform ?? "facebook_profile").trim() || "facebook_profile";
-  const platform = envPlatformOf(rawPlatform);
-  const accountId = Number(body.account_id || 0);
+  let platform = envPlatformOf(rawPlatform);
+  let accountId = Number(body.account_id || 0);
   const region = (body.egress_region ?? "").trim() || requestRegion(c);
+  // 未指定 account_id 时，按客户端提供的 uid / 主页链接匹配服务端已有账号，
+  // 让旧账号首次升级时直接绑定到已有的服务端账号，而不是生成无主环境。
+  if (!accountId) {
+    const pageUrl = normalizeProfileUrl(body.page_url ?? "");
+    const uid = (body.uid ?? body.external_id ?? "").trim();
+    let found: { id: number; platform: string } | null = null;
+    if (platform === "facebook_profile" && uid) {
+      found = await db
+        .prepare(
+          "SELECT id, platform FROM accounts WHERE user_id=? AND platform='facebook_profile'" +
+            " AND (external_id=? OR page_url LIKE ? OR page_url LIKE ?) ORDER BY id LIMIT 1",
+        )
+        .bind(user.id, uid, `%id=${uid}`, `%id=${uid}&%`)
+        .first<{ id: number; platform: string }>();
+    }
+    if (!found && pageUrl) {
+      found = await db
+        .prepare(
+          "SELECT id, platform FROM accounts WHERE user_id=? AND platform IN ('facebook','facebook_page','facebook_profile')" +
+            " AND lower(rtrim(COALESCE(page_url,''),'/'))=lower(rtrim(?,'/')) ORDER BY id LIMIT 1",
+        )
+        .bind(user.id, pageUrl)
+        .first<{ id: number; platform: string }>();
+    }
+    if (found) {
+      accountId = found.id;
+      platform = envPlatformOf(found.platform);
+    }
+  }
   let env: BrowserEnv | null = null;
   if (accountId) {
     const acc = await db
-      .prepare("SELECT id FROM accounts WHERE user_id=? AND id=?")
+      .prepare("SELECT id, platform FROM accounts WHERE user_id=? AND id=?")
       .bind(user.id, accountId)
-      .first<{ id: number }>();
+      .first<{ id: number; platform: string }>();
     if (!acc) return c.json({ error: "账号不存在" }, 404);
+    platform = envPlatformOf(acc.platform);
     env = await ensureBrowserEnv(db, user.id, accountId, platform, client.machine, {
       legacyFingerprint: body.legacy_fingerprint,
       egressRegion: region,
