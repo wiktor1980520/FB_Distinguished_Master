@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-20.7"
+CLIENT_VERSION = "2026-12-20.8"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -818,6 +818,17 @@ def _save_auto_select_state(state: dict) -> None:
         AUTO_SELECT_STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
         pass
+
+
+def _auth_key_expired(media_url: str, leeway: int = 30) -> bool:
+    """上游视频链接里的 auth_key 自带过期时间戳，提前 30 秒内视为已过期。"""
+    m = re.search(r"[?&]auth_key=(\d+)-", str(media_url or ""))
+    if not m:
+        return False
+    try:
+        return int(m.group(1)) <= int(time.time()) + leeway
+    except Exception:
+        return False
 
 
 def fetch_task_list(keyword: str = "", page_no: int = 1, headed: bool = False, log=print) -> list:
@@ -3122,10 +3133,55 @@ class App:
                     time.sleep((2, 5, 15)[attempt])
         return False, last
 
+    def _drama_has_local_video(self, drama: str) -> bool:
+        """判断本地剧集目录是否存在真实视频文件，防止只有封面的 0 集剧被入库或上传。"""
+        folder = DOWNLOAD_DIR / drama
+        manifest = folder / "manifest.json"
+        if manifest.is_file():
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
+            for f in data.get("files") or []:
+                name = str(f.get("name") or "")
+                if not name:
+                    continue
+                if f.get("kind") == "episode" or Path(name).suffix.lower() in VIDEO_EXT:
+                    path = folder / name
+                    try:
+                        if path.is_file() and path.stat().st_size > 0:
+                            return True
+                    except Exception:
+                        pass
+        if folder.is_dir():
+            try:
+                for path in folder.iterdir():
+                    if path.is_file() and path.suffix.lower() in VIDEO_EXT:
+                        try:
+                            if path.stat().st_size > 0:
+                                return True
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        return False
+
     def _upload_one_episode(self, drama: str, force: bool = False) -> bool:
         items = self._episode_files_for_upload(drama)
         if not items:
             return True
+        if not self._drama_has_local_video(drama):
+            self.log(f"[{drama}] 跳过上传：本地没有视频文件（只有封面/图片），请重新拉取素材")
+            for item in items:
+                key = f"{drama}/{item['name']}"
+                rec = self._upload_rows.setdefault(
+                    key, {"drama": drama, "file": item["name"], "size": item["size"],
+                          "status": "失败", "error": ""}
+                )
+                rec["status"] = "失败"
+                rec["error"] = "缺少视频文件，已跳过"
+            self.ui(self.refresh_upload_tab)
+            return False
         meta = self._episode_upload_meta(drama)
         items.sort(key=lambda x: (0 if x["kind"] == "image" else 1, int(x.get("sort") or 0)))
         all_ok = True
@@ -8014,10 +8070,13 @@ class App:
         try:
             conn = local_db()
             try:
-                for r in conn.execute("SELECT external_id,title FROM episodes"):
+                for r in conn.execute("SELECT external_id,title,video_file FROM episodes"):
                     tid = str(r["external_id"] or "").strip()
-                    if tid:
-                        existing_ids.add(tid)
+                    vf = str(r["video_file"] or "").strip()
+                    # 只有本地确实存在视频文件才算已存在；0 集坏记录允许重新拉取
+                    if not tid or not vf or not (DOWNLOAD_DIR / tid / vf).is_file():
+                        continue
+                    existing_ids.add(tid)
                     key = _series_key(r["title"] or "")
                     if key:
                         existing_keys.add(key)
@@ -8028,7 +8087,11 @@ class App:
         try:
             if DOWNLOAD_DIR.is_dir():
                 for folder in DOWNLOAD_DIR.iterdir():
-                    if folder.is_dir() and (folder / "manifest.json").is_file():
+                    if (
+                        folder.is_dir()
+                        and (folder / "manifest.json").is_file()
+                        and self._drama_has_local_video(folder.name)
+                    ):
                         existing_ids.add(folder.name)
         except Exception:
             pass
@@ -8096,11 +8159,15 @@ class App:
                 f"分成={rate:g}% 分数={score:.1f}"
             )
             try:
-                self._pull_one(tid, False, theater=theater)
+                self._pull_one(tid, False, theater=theater, fallback_title=title)
                 self._register_local_episode(tid)
             except Exception as exc:
                 msg = str(exc)
-                state["attempted"][tid] = time.time()
+                # 下载链接过期/全部下载失败属于临时问题，约 6 小时后自动重试；其余失败 2 天后重试
+                if "下载失败" in msg or "403" in msg or "链接" in msg:
+                    state["attempted"][tid] = time.time() - 2 * 86400 + 6 * 3600
+                else:
+                    state["attempted"][tid] = time.time()
                 _save_auto_select_state(state)
                 self.log(f"[自动选剧] #{tid} 拉取失败：{msg}")
                 if "登录" in msg or "401" in msg:
@@ -8147,6 +8214,9 @@ class App:
         self._run("拉取素材", task)
 
     def _register_local_episode(self, drama: str) -> dict:
+        if not self._drama_has_local_video(drama):
+            self.log(f"[{drama}] 跳过入库：本地没有视频文件")
+            return {"id": 0, "action": "skipped", "videos": []}
         folder = DOWNLOAD_DIR / drama
         manifest = folder / "manifest.json"
         data = {}
@@ -8229,7 +8299,8 @@ class App:
                     pass
         return ""
 
-    def _pull_one(self, drama: str, headed: bool, theater: str = "") -> None:
+    def _pull_one(self, drama: str, headed: bool, theater: str = "",
+                  fallback_title: str = "") -> None:
         from playwright.sync_api import sync_playwright
 
         folder = DOWNLOAD_DIR / drama
@@ -8332,6 +8403,14 @@ class App:
                     )
                 except Exception:
                     title = ""
+            title = (title or "").strip()
+            # 详情数据没拿到时会落到站点标题，优先用推广列表里的真实剧名兜底
+            if not title or "王牌智媒" in title or "海外任务中心" in title:
+                fb_title = (fallback_title or "").strip()
+                if fb_title:
+                    title = fb_title
+                elif "王牌智媒" in title or "海外任务中心" in title:
+                    title = ""
             if info.get("cover"):
                 cover_url = info["cover"].strip()
             else:
@@ -8344,20 +8423,24 @@ class App:
             if promo_copy:
                 self.log(f"[{drama}] 已拉取官方推广文案（{len(promo_copy)} 字）")
 
-            chapters = []
-            try:
-                chapters = page.evaluate("() => window.__chapters || []")
-            except Exception:
+            def read_episodes_from_page() -> list[tuple[int, str]]:
                 chapters = []
-            episodes = []
-            for chapter in sorted(chapters or [], key=lambda c: c.get("chapter_sort") or 0):
                 try:
-                    sort = int(chapter.get("chapter_sort") or 0)
-                except (TypeError, ValueError):
-                    continue
-                media_url = (chapter.get("chapter_material") or "").strip()
-                if sort in EPISODES and media_url:
-                    episodes.append((sort, media_url))
+                    chapters = page.evaluate("() => window.__chapters || []")
+                except Exception:
+                    chapters = []
+                out: list[tuple[int, str]] = []
+                for chapter in sorted(chapters or [], key=lambda c: c.get("chapter_sort") or 0):
+                    try:
+                        sort = int(chapter.get("chapter_sort") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    media_url = (chapter.get("chapter_material") or "").strip()
+                    if sort in EPISODES and media_url:
+                        out.append((sort, media_url))
+                return out
+
+            episodes = read_episodes_from_page()
 
             try:
                 page.screenshot(path=str(folder / "page_preview.png"))
@@ -8369,14 +8452,20 @@ class App:
             if not episodes:
                 browser.close()
                 raise RuntimeError("没有取到分集视频：登录可能已失效，或该剧暂无素材")
+
+            def fetch_episode(sort: int, media_url: str):
+                if media_url.lower().split("?")[0].endswith(".m3u8"):
+                    return self._hls_download(media_url, folder, url, cookie_header, name=f"ep{sort:02d}.mp4")
+                return self._download(context, media_url, folder, url, name=f"ep{sort:02d}.mp4")
+
             for sort, media_url in episodes:
                 label = f"第{sort}集"
                 self.set_status(f"{drama} {label} 下载")
-                self.log(f"[{drama}] 下载{label}：{media_url[:110]}")
-                if media_url.lower().split("?")[0].endswith(".m3u8"):
-                    got, err = self._hls_download(media_url, folder, url, cookie_header, name=f"ep{sort:02d}.mp4")
+                if _auth_key_expired(media_url):
+                    self.log(f"[{drama}] {label} 链接签名已过期（auth_key），稍后刷新详情页重试")
                 else:
-                    got, err = self._download(context, media_url, folder, url, name=f"ep{sort:02d}.mp4")
+                    self.log(f"[{drama}] 下载{label}：{media_url[:110]}")
+                got, err = fetch_episode(sort, media_url)
                 if got:
                     files.append({"name": got[0], "bytes": got[1], "url": media_url,
                                   "kind": "episode", "sort": sort})
@@ -8384,6 +8473,52 @@ class App:
                 else:
                     failed.append({"url": media_url, "error": err, "kind": "episode", "sort": sort})
                     self.log(f"[{drama}] {label} 失败：{err}")
+
+            # 视频链接签名过期 / 403 时重新打开详情页刷新签名，重试失败的集数一次
+            failed_eps = [f for f in failed if f.get("kind") == "episode"]
+            need_refresh = any(
+                "403" in str(f.get("error") or "") or _auth_key_expired(str(f.get("url") or ""))
+                for f in failed_eps
+            )
+            if failed_eps and need_refresh:
+                self.log(f"[{drama}] 视频链接失效，重新打开详情页刷新签名后重试 {len(failed_eps)} 集…")
+                try:
+                    retry_url = url + ("&" if "?" in url else "?") + "_refresh=" + str(int(time.time()))
+                    page.goto(retry_url, wait_until="domcontentloaded", timeout=60000)
+                    page.wait_for_timeout(1500)
+                    for _ in range(25):
+                        try:
+                            if page.evaluate("() => (window.__chapters || []).length > 0"):
+                                break
+                        except Exception:
+                            pass
+                        page.wait_for_timeout(1000)
+                    fresh = dict(read_episodes_from_page())
+                    for old in list(failed_eps):
+                        sort = int(old.get("sort") or 0)
+                        new_url = fresh.get(sort) or ""
+                        if not new_url:
+                            continue
+                        label = f"第{sort}集"
+                        self.set_status(f"{drama} {label} 重试")
+                        self.log(f"[{drama}] 重试{label}：{new_url[:110]}")
+                        got, err = fetch_episode(sort, new_url)
+                        if got:
+                            files.append({"name": got[0], "bytes": got[1], "url": new_url,
+                                          "kind": "episode", "sort": sort})
+                            failed[:] = [
+                                f for f in failed
+                                if not (f.get("kind") == "episode" and int(f.get("sort") or 0) == sort)
+                            ]
+                            self.log(f"[{drama}] {label} 重试完成：{human_size(got[1])}")
+                        else:
+                            for f in failed:
+                                if f.get("kind") == "episode" and int(f.get("sort") or 0) == sort:
+                                    f["error"] = err
+                                    f["url"] = new_url
+                            self.log(f"[{drama}] {label} 重试失败：{err}")
+                except Exception as exc:
+                    self.log(f"[{drama}] 刷新详情页重试失败：{exc}")
 
             if cover_url:
                 got, err = self._download(context, cover_url, folder, url, name="cover.jpg")
@@ -8400,6 +8535,42 @@ class App:
 
         episode_files = [f for f in files if f.get("kind") == "episode"]
         image_files = [f for f in files if f.get("kind") == "image"]
+        if not episode_files:
+            # 0 集不算成功：清理本次封面/预览与旧的 0 集坏 manifest，避免被入库或上传成 0 集剧
+            old_manifest = folder / "manifest.json"
+            keep_old = False
+            if old_manifest.is_file():
+                try:
+                    old = json.loads(old_manifest.read_text(encoding="utf-8"))
+                    keep_old = bool(old.get("episodes") or [])
+                    if not keep_old:
+                        old_manifest.unlink()
+                except Exception:
+                    pass
+            if not keep_old:
+                for name in [str(f.get("name") or "") for f in image_files] + ["cover.jpg", "page_preview.png"]:
+                    if not name:
+                        continue
+                    try:
+                        (folder / name).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                try:
+                    if folder.is_dir() and not any(folder.iterdir()):
+                        folder.rmdir()
+                except Exception:
+                    pass
+            reasons: list[str] = []
+            for f in failed:
+                if f.get("kind") != "episode":
+                    continue
+                err = str(f.get("error") or "").strip()
+                if err and err not in reasons:
+                    reasons.append(err)
+            detail = "、".join(reasons[:3]) or "未知原因"
+            if "403" in detail:
+                detail += "（视频链接签名可能已过期）"
+            raise RuntimeError(f"视频全部下载失败（0/{len(episodes)} 集成功）：{detail}")
         meta = {
             "drama_id": drama,
             "page_url": url,
