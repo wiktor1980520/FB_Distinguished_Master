@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-20.4"
+CLIENT_VERSION = "2026-12-20.5"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 每个账号一个独立浏览器环境
@@ -2467,6 +2467,8 @@ class App:
         self._metrics_running = False
         self._page_jobs_next_at = 0.0
         self._page_jobs_running = False
+        self._provision_next_at = 0.0
+        self._provision_running = False
         self._video_download_lock = threading.Lock()
         self._local_db_lock = threading.Lock()
         self._profile_clone_lock = threading.Lock()
@@ -4048,6 +4050,12 @@ class App:
             return
         # 空闲时定期检查是否有账号共用同一浏览器环境，自动拆分为独立环境
         self._maybe_fix_agent_profiles()
+        # 服务端导入的账号自动下发：领取后注入 Cookie 校验并登记到本机
+        if now >= self._provision_next_at and not self._provision_running and active < slots:
+            self._provision_next_at = now + 20
+            self._provision_running = True
+            self._spawn_agent_slot("provision", self._agent_provision_slot_worker)
+            active += 1
         # 互动采集占用一个槽位，避免额外浏览器挤占 4C/8G 机器内存
         if now >= self._metrics_next_at and not self._metrics_running and active < slots:
             self._metrics_next_at = now + 3600
@@ -4136,6 +4144,108 @@ class App:
             self.log(f"[建页] 处理建页任务异常：{exc}")
         finally:
             self._page_jobs_running = False
+
+    def _agent_provision_slot_worker(self) -> None:
+        try:
+            self._agent_process_provision()
+        except Exception as exc:
+            self.log(f"[下发] 处理账号下发异常：{exc}")
+        finally:
+            self._provision_running = False
+
+    def _report_provision(self, account_id: int, token: str, ok: bool,
+                          name: str = "", page_url: str = "", handle: str = "",
+                          error_kind: str = "", error: str = "") -> None:
+        if not account_id:
+            return
+        try:
+            self._api_request(
+                "POST", f"/api/agent/provision/{int(account_id)}/result",
+                {
+                    "ok": bool(ok), "name": name, "page_url": page_url,
+                    "handle": handle, "error_kind": error_kind, "error": error,
+                },
+                token=token,
+            )
+        except Exception as exc:
+            self.log(f"[下发] 回报账号下发结果失败：{exc}")
+
+    def _agent_process_provision(self) -> None:
+        """领取服务端下发的 FB 账号，注入 Cookie 校验登录态并自动登记/绑定本机。"""
+        try:
+            token = self._client_token()
+        except Exception as exc:
+            self.log(f"[下发] 机器凭证不可用：{exc}")
+            return
+        try:
+            res = self._api_request("GET", "/api/agent/provision?limit=1", token=token)
+        except Exception as exc:
+            self.log(f"[下发] 获取下发账号失败：{exc}")
+            return
+        items = res.get("items") or []
+        if not items:
+            return
+        item = items[0]
+        account_id = int(item.get("id") or 0)
+        uid = str(item.get("uid") or "")
+        tail = uid[-4:] if uid else "----"
+        self.log(f"[下发] 收到账号（uid 尾号 {tail}），开始注入 Cookie 校验登录态…")
+        self.set_status("校验下发账号")
+        rec = {
+            "uid": uid,
+            "password": str(item.get("password") or ""),
+            "twofa": str(item.get("twofa") or ""),
+            "cookie": str(item.get("cookie") or ""),
+            "email": str(item.get("email") or ""),
+        }
+        err: dict = {}
+        try:
+            ids = self._import_one_account(rec, err)
+        except Exception as exc:
+            ids = None
+            err["kind"] = "other"
+            err["reason"] = f"导入异常：{str(exc).splitlines()[0][:150]}"
+        if not ids:
+            reason = str(err.get("reason") or "登录态校验失败")
+            kind = str(err.get("kind") or "login_required")
+            self.log(f"[下发] uid 尾号 {tail} 校验未通过（{kind}）：{reason}")
+            self._report_provision(
+                account_id, token, False, error_kind=kind, error=reason
+            )
+            return
+        all_rows = {int(a["id"]): a for a in list_accounts_local()}
+        rows = [all_rows[int(aid)] for aid in ids if int(aid) in all_rows]
+        try:
+            submitted, bound = self._sync_accounts_to_server(rows)
+            self.log(
+                f"[下发] uid 尾号 {tail} 已同步服务端：提交 {submitted} 个，绑定本机 {bound} 个"
+            )
+        except Exception as exc:
+            reason = f"同步服务端失败：{str(exc).splitlines()[0][:150]}"
+            self.log(f"[下发] uid 尾号 {tail} {reason}")
+            self._report_provision(
+                account_id, token, False, error_kind="network", error=reason
+            )
+            return
+        try:
+            self._prepare_agent_profiles()
+        except Exception as exc:
+            self.log(f"[下发] 拆分主页独立环境失败：{exc}")
+        fresh = next(
+            (a for a in list_accounts_local() if int(a.get("id") or 0) == int(ids[0])),
+            all_rows.get(int(ids[0])) or {},
+        )
+        self._report_provision(
+            account_id, token, True,
+            name=str(fresh.get("name") or ""),
+            page_url=str(fresh.get("page_url") or ""),
+            handle=str(fresh.get("handle") or ""),
+        )
+        self.log(
+            f"[下发] uid 尾号 {tail} 校验通过并已在本机登记："
+            f"{fresh.get('name') or ''}（本地 ID {ids[0]}）"
+        )
+        self.ui(self.refresh_all)
 
     def _agent_run_once(self, cfg: dict) -> str:
         """手动领取并执行一条服务端任务；返回 none（无任务）/ ok（成功）/ fail（失败）。"""
@@ -5790,12 +5900,18 @@ class App:
         self.ui(self.refresh_accounts)
         self.log(f"[导入] 完成：成功 {ok_count} 条，失败 {fail_count} 条")
 
-    def _import_one_account(self, rec: dict) -> list[int] | None:
+    def _import_one_account(self, rec: dict, error_out: dict | None = None) -> list[int] | None:
+        def _fail(kind: str, reason: str) -> None:
+            if error_out is not None:
+                error_out["kind"] = kind
+                error_out["reason"] = reason
+
         uid = str(rec.get("uid") or "")
         tail = uid[-4:]
         acct = upsert_imported_account_local(uid, str(rec.get("email") or ""))
         acct_id = int(acct.get("id") or 0)
         if not acct_id:
+            _fail("other", "本地账号登记失败")
             return None
         save_fb_credentials(
             acct_id, uid, str(rec.get("email") or ""),
@@ -5809,6 +5925,7 @@ class App:
             status = "checkpoint" if ("验证" in reason or "checkpoint" in reason.lower()) else "login_required"
             set_account_status(acct_id, status, reason)
             update_fb_credential_state(acct_id, "failed", reason)
+            _fail(status, reason)
             self.log(f"[导入] uid 尾号 {tail} 校验失败：{reason}")
             return None
         try:
@@ -5817,6 +5934,7 @@ class App:
             reason = f"读取个人资料失败：{str(exc).splitlines()[0][:120]}"
             set_account_status(acct_id, "login_required", reason)
             update_fb_credential_state(acct_id, "failed", reason)
+            _fail("login_required", reason)
             self.log(f"[导入] uid 尾号 {tail} {reason}")
             return None
         name = account_display_name(str(info.get("name") or "").strip(), str(info.get("url") or ""))
@@ -5948,6 +6066,42 @@ class App:
                 if target.get("platform") == "facebook_profile":
                     update_account_login(target["id"], name, page_url, info.get("handle") or "")
                     self.log(f"[FB] 账号信息已更新：{name}（本地 ID {target['id']}）")
+                    # 人工登录处理后同步服务端并恢复账号（此前可能处于待人工处理）
+                    try:
+                        fresh = next(
+                            (a for a in list_accounts_local()
+                             if int(a.get("id") or 0) == int(target["id"])),
+                            None,
+                        )
+                        if fresh:
+                            self._sync_accounts_to_server([fresh])
+                        uid = str(target.get("external_id") or "").strip()
+                        if not uid:
+                            m = re.search(r"[?&]id=(\d+)", page_url or "")
+                            uid = m.group(1) if m else ""
+                        has_cred = False
+                        if uid:
+                            conn = local_db()
+                            try:
+                                has_cred = conn.execute(
+                                    "SELECT 1 FROM fb_credentials WHERE account_id=?",
+                                    (int(target["id"]),),
+                                ).fetchone() is not None
+                            except Exception:
+                                has_cred = False
+                            finally:
+                                conn.close()
+                        if uid and has_cred:
+                            self._api_request(
+                                "POST", "/api/agent/accounts/recover",
+                                {
+                                    "uid": uid, "name": name, "page_url": page_url,
+                                    "handle": info.get("handle") or "",
+                                },
+                            )
+                            self.log(f"[FB] 已通知服务端恢复账号（uid 尾号 {uid[-4:]}）")
+                    except Exception as exc:
+                        self.log(f"[FB] 通知服务端恢复账号失败：{exc}")
                 else:
                     set_account_status(target["id"], "active", "登录环境已更新")
                     self.log(f"[FB] 环境已更新（本地 ID {target['id']}）")

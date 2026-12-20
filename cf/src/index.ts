@@ -44,6 +44,14 @@ import {
   verifyPassword,
 } from "./auth";
 import { generateAiPlans } from "./planner";
+import { decryptCred, encryptCred } from "./creds";
+import {
+  PROVISION_CAP,
+  fileToAccountRows,
+  importFbAccounts,
+  parseAccountRows,
+  textToAccountRows,
+} from "./fbprovision";
 import {
   PageJob,
   cancelPageJob,
@@ -62,7 +70,9 @@ import {
   page,
   scanAssets,
   viewAccounts,
+  viewAccountCredentials,
   viewAccountPlans,
+  viewImportAccounts,
   viewAudit,
   viewDashboard,
   viewDownload,
@@ -806,6 +816,10 @@ app.post("/api/accounts/upsert", async (c) => {
     .bind(user.id, platform)
     .all<Account>();
   const existing = rows.results.find((a) => {
+    // 服务端导入的个人号以 uid 写在 external_id，客户端同步时优先按 uid 幂等匹配
+    if (platform === "facebook_profile" && externalId && (a.external_id ?? "").trim() === externalId) {
+      return true;
+    }
     const aUrl = normalizeProfileUrl(a.page_url ?? "");
     if (pageUrl && aUrl) return aUrl.toLowerCase() === pageUrl.toLowerCase();
     return Boolean(name) && (a.name ?? "").toLowerCase() === name.toLowerCase();
@@ -815,7 +829,9 @@ app.post("/api/accounts/upsert", async (c) => {
   if (existing) {
     await db
       .prepare(
-        "UPDATE accounts SET name=?, handle=?, page_url=?, external_id=?, status='active'" +
+        "UPDATE accounts SET name=?, handle=?, page_url=?, external_id=?," +
+          " status=CASE WHEN status IN ('pending','provisioning','manual','disabled')" +
+          " THEN status ELSE 'active' END" +
           " WHERE user_id=? AND id=?",
       )
       .bind(
@@ -933,6 +949,386 @@ app.post("/api/agent/bind", async (c) => {
     bound.push(row.id);
   }
   return c.json({ ok: true, machine, bound: bound.length, account_ids: bound });
+});
+
+// ---------------------------------------------------------------- 服务端导入账号自动下发
+/** 账号异常是否属于登录态/风控问题：需要转人工处理，不再自动重试。 */
+const AUTH_FAIL_RE =
+  /登录|登入|login|checkpoint|two[_-]?step|验证码|身份验证|账号被停用|账户被停用|被封|环境未登录/i;
+const AUTH_ERROR_KINDS = new Set([
+  "checkpoint",
+  "login_required",
+  "cookie_invalid",
+  "banned",
+  "twofa_required",
+  "manual",
+]);
+const isAuthFailureText = (text: string): boolean => Boolean(text) && AUTH_FAIL_RE.test(text);
+
+/**
+ * 客户端领取服务端导入的 FB 账号：只取分配给本机或未分配的待下发账号，
+ * 领取后置为 provisioning 并加 15 分钟租约，凭证明文仅通过 HTTPS 返回给该机器。
+ */
+app.get("/api/agent/provision", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请升级客户端，改用机器凭证领取下发账号" }, 401);
+  await touchClient(c, client);
+  const db = c.env.DB;
+  const machine = client.machine;
+  const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 1) || 1, 3));
+  const now = tsPlusMinutes(0);
+  const lease = tsPlusMinutes(15);
+
+  // 回收超时未回传的下发租约；连续 3 次超时转人工处理
+  const stale = await db
+    .prepare(
+      "SELECT id, provision_attempts FROM accounts WHERE user_id=? AND status='provisioning'" +
+        " AND datetime(provision_lease_until) < datetime(?)",
+    )
+    .bind(user.id, now)
+    .all<{ id: number; provision_attempts: number }>();
+  for (const row of stale.results) {
+    const attempts = Number(row.provision_attempts ?? 0);
+    if (attempts >= 3) {
+      await db
+        .prepare(
+          "UPDATE accounts SET status='manual', provision_lease_until='', last_error=?," +
+            " manual_note=? WHERE user_id=? AND id=?",
+        )
+        .bind("客户端连续 3 次未回传下发结果", "下发超时，需人工处理", user.id, row.id)
+        .run();
+      await db
+        .prepare(
+          "UPDATE fb_credentials SET verify_state='failed', verify_note=?, updated_at=?" +
+            " WHERE user_id=? AND account_id=?",
+        )
+        .bind("下发超时未回传", nowTs(), user.id, row.id)
+        .run();
+      await sendAlert(
+        c.env,
+        user.id,
+        "fail",
+        `【账号下发超时】账号 #${row.id} 连续 3 次未收到客户端回传，已转待人工处理。`,
+      );
+    } else {
+      await db
+        .prepare(
+          "UPDATE accounts SET status='pending', provision_lease_until='', last_error=?" +
+            " WHERE user_id=? AND id=?",
+        )
+        .bind("客户端超时未回传，已自动重排", user.id, row.id)
+        .run();
+    }
+  }
+
+  // 机器容量：已达上限时只接收明确分配给本机的账号
+  const loadRow = await db
+    .prepare(
+      "SELECT COUNT(*) AS c FROM accounts WHERE user_id=? AND platform='facebook_profile'" +
+        " AND status IN ('pending','provisioning','active')" +
+        " AND (assigned_machine=? OR (assigned_machine='' AND machine=?))",
+    )
+    .bind(user.id, machine, machine)
+    .first<{ c: number }>();
+  const atCap = Number(loadRow?.c ?? 0) >= PROVISION_CAP;
+  const candidates = atCap
+    ? await db
+        .prepare(
+          "SELECT a.id FROM accounts a JOIN fb_credentials cr" +
+            " ON cr.account_id=a.id AND cr.user_id=a.user_id" +
+            " WHERE a.user_id=? AND a.platform='facebook_profile' AND a.status='pending'" +
+            " AND a.assigned_machine=? ORDER BY a.id LIMIT ?",
+        )
+        .bind(user.id, machine, limit)
+        .all<{ id: number }>()
+    : await db
+        .prepare(
+          "SELECT a.id FROM accounts a JOIN fb_credentials cr" +
+            " ON cr.account_id=a.id AND cr.user_id=a.user_id" +
+            " WHERE a.user_id=? AND a.platform='facebook_profile' AND a.status='pending'" +
+            " AND (a.assigned_machine=? OR a.assigned_machine='' OR a.assigned_machine IS NULL)" +
+            " ORDER BY CASE WHEN a.assigned_machine=? THEN 0 ELSE 1 END, a.id LIMIT ?",
+        )
+        .bind(user.id, machine, machine, limit)
+        .all<{ id: number }>();
+
+  const items: Array<{
+    id: number;
+    uid: string;
+    email: string;
+    password: string;
+    twofa: string;
+    cookie: string;
+    name: string;
+  }> = [];
+  for (const cand of candidates.results) {
+    const res = await db
+      .prepare(
+        "UPDATE accounts SET status='provisioning', assigned_machine=?, provision_lease_until=?," +
+          " provision_attempts=provision_attempts+1, last_error=''" +
+          " WHERE user_id=? AND id=? AND status='pending'",
+      )
+      .bind(machine, lease, user.id, cand.id)
+      .run();
+    if (!res.meta.changes) continue;
+    const acc = await db
+      .prepare("SELECT id, name FROM accounts WHERE user_id=? AND id=?")
+      .bind(user.id, cand.id)
+      .first<{ id: number; name: string }>();
+    const cred = await db
+      .prepare(
+        "SELECT fb_uid, email, password_enc, twofa_enc, cookie_enc FROM fb_credentials" +
+          " WHERE user_id=? AND account_id=?",
+      )
+      .bind(user.id, cand.id)
+      .first<{
+        fb_uid: string;
+        email: string;
+        password_enc: string;
+        twofa_enc: string;
+        cookie_enc: string;
+      }>();
+    if (!cred) {
+      await db
+        .prepare(
+          "UPDATE accounts SET status='manual', provision_lease_until='', last_error=?, manual_note=?" +
+            " WHERE user_id=? AND id=?",
+        )
+        .bind("缺少凭证记录", "请重新导入账号凭证", user.id, cand.id)
+        .run();
+      continue;
+    }
+    try {
+      const [password, twofa, cookie] = await Promise.all([
+        decryptCred(c.env, cred.password_enc),
+        decryptCred(c.env, cred.twofa_enc),
+        decryptCred(c.env, cred.cookie_enc),
+      ]);
+      if (!cookie) throw new Error("Cookie 为空");
+      items.push({
+        id: cand.id,
+        uid: cred.fb_uid,
+        email: cred.email || "",
+        password,
+        twofa,
+        cookie,
+        name: acc?.name || "",
+      });
+      await audit(
+        c,
+        "account_provision_push",
+        `account:${cand.id}`,
+        `uid 尾号 ${cred.fb_uid.slice(-4)} → ${machine}`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await db
+        .prepare(
+          "UPDATE accounts SET status='manual', provision_lease_until='', last_error=?, manual_note=?" +
+            " WHERE user_id=? AND id=?",
+        )
+        .bind(`凭证解密失败：${msg}`, "请检查服务端 CRED_KEY 或重新导入凭证", user.id, cand.id)
+        .run();
+      await db
+        .prepare(
+          "UPDATE fb_credentials SET verify_state='failed', verify_note=?, updated_at=?" +
+            " WHERE user_id=? AND account_id=?",
+        )
+        .bind("凭证解密失败", nowTs(), user.id, cand.id)
+        .run();
+      await sendAlert(
+        c.env,
+        user.id,
+        "fail",
+        `【账号下发失败】账号 #${cand.id} 凭证解密失败：${msg}`,
+      );
+    }
+  }
+  return c.json({ ok: true, items });
+});
+
+/** 客户端回传服务端下发账号的校验结果：成功激活；登录/风控异常转人工；网络类最多重试 3 次。 */
+app.post("/api/agent/provision/:id/result", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请升级客户端，改用机器凭证回传" }, 401);
+  await touchClient(c, client);
+  const machine = client.machine;
+  const id = Number(c.req.param("id"));
+  if (!Number.isFinite(id)) return c.json({ error: "账号 ID 无效" }, 400);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    ok?: boolean;
+    name?: string;
+    page_url?: string;
+    handle?: string;
+    error_kind?: string;
+    error?: string;
+  };
+  const db = c.env.DB;
+  const acc = await db
+    .prepare("SELECT * FROM accounts WHERE user_id=? AND id=? AND platform='facebook_profile'")
+    .bind(user.id, id)
+    .first<Account>();
+  if (!acc) return c.json({ error: "账号不存在" }, 404);
+  const ownerMachine = (acc.assigned_machine || acc.machine || "").trim();
+  if (ownerMachine && ownerMachine !== machine) {
+    return c.json({ error: "该账号未分配给当前机器" }, 403);
+  }
+  const now = nowTs();
+  if (body.ok) {
+    const name = cleanFbAccountName(body.name ?? "");
+    const pageUrl = normalizeProfileUrl(body.page_url ?? "");
+    const handle = clipText(body.handle, 200);
+    await db
+      .prepare(
+        "UPDATE accounts SET status='active', page_auto=1, machine=?, assigned_machine=?," +
+          " name=CASE WHEN ?<>'' THEN ? ELSE name END," +
+          " handle=CASE WHEN ?<>'' THEN ? ELSE handle END," +
+          " page_url=CASE WHEN ?<>'' THEN ? ELSE page_url END," +
+          " last_error='', manual_note='', provision_lease_until='', provision_attempts=0" +
+          " WHERE user_id=? AND id=?",
+      )
+      .bind(machine, machine, name, name, handle, handle, pageUrl, pageUrl, user.id, id)
+      .run();
+    await db
+      .prepare(
+        "UPDATE fb_credentials SET verify_state='active', verify_note='', updated_at=?" +
+          " WHERE user_id=? AND account_id=?",
+      )
+      .bind(now, user.id, id)
+      .run();
+    await audit(c, "account_provisioned", `account:${id}`, `${name} ${pageUrl} @ ${machine}`);
+    return c.json({ ok: true, status: "active" });
+  }
+  const kind = clipText(body.error_kind, 32) || "other";
+  const message = clipText(body.error, 300) || "账号校验失败";
+  const attempts = Number(acc.provision_attempts ?? 0);
+  if (AUTH_ERROR_KINDS.has(kind) || isAuthFailureText(message)) {
+    await db
+      .prepare(
+        "UPDATE accounts SET status='manual', last_error=?, manual_note=?, provision_lease_until=''" +
+          " WHERE user_id=? AND id=?",
+      )
+      .bind(message, `待人工处理：${message}`, user.id, id)
+      .run();
+    await db
+      .prepare(
+        "UPDATE fb_credentials SET verify_state='failed', verify_note=?, updated_at=?" +
+          " WHERE user_id=? AND account_id=?",
+      )
+      .bind(message, now, user.id, id)
+      .run();
+    await audit(c, "account_manual", `account:${id}`, `${kind}: ${message}`);
+    await sendAlert(
+      c.env,
+      user.id,
+      "fail",
+      `【账号待人工处理】账号 #${id}（${acc.name}）下发校验失败：${message}`,
+    );
+    return c.json({ ok: true, status: "manual" });
+  }
+  if (attempts >= 3) {
+    await db
+      .prepare(
+        "UPDATE accounts SET status='manual', last_error=?, manual_note=?, provision_lease_until=''" +
+          " WHERE user_id=? AND id=?",
+      )
+      .bind(message, `连续 ${attempts} 次下发失败：${message}`, user.id, id)
+      .run();
+    await db
+      .prepare(
+        "UPDATE fb_credentials SET verify_state='failed', verify_note=?, updated_at=?" +
+          " WHERE user_id=? AND account_id=?",
+      )
+      .bind(message, now, user.id, id)
+      .run();
+    await audit(c, "account_manual", `account:${id}`, `${kind}: ${message}`);
+    await sendAlert(
+      c.env,
+      user.id,
+      "fail",
+      `【账号待人工处理】账号 #${id}（${acc.name}）连续 ${attempts} 次下发失败：${message}`,
+    );
+    return c.json({ ok: true, status: "manual" });
+  }
+  await db
+    .prepare(
+      "UPDATE accounts SET status='pending', last_error=?, provision_lease_until=''," +
+        " manual_note='' WHERE user_id=? AND id=?",
+    )
+    .bind(message, user.id, id)
+    .run();
+  await db
+    .prepare(
+      "UPDATE fb_credentials SET verify_state='pending', verify_note=?, updated_at=?" +
+        " WHERE user_id=? AND account_id=?",
+    )
+    .bind(message, now, user.id, id)
+    .run();
+  await audit(c, "account_provision_retry", `account:${id}`, `${kind}: ${message}`);
+  return c.json({ ok: true, status: "pending", attempts });
+});
+
+/** 客户端人工登录后恢复账号：按 uid 找到服务端导入账号并重新激活。 */
+app.post("/api/agent/accounts/recover", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请升级客户端，改用机器凭证访问" }, 401);
+  await touchClient(c, client);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    uid?: string;
+    name?: string;
+    page_url?: string;
+    handle?: string;
+  };
+  const uid = clipText(body.uid, 32);
+  if (!/^\d{5,20}$/.test(uid)) return c.json({ error: "uid 格式不正确" }, 400);
+  const db = c.env.DB;
+  const cred = await db
+    .prepare("SELECT account_id FROM fb_credentials WHERE user_id=? AND fb_uid=?")
+    .bind(user.id, uid)
+    .first<{ account_id: number }>();
+  if (!cred) return c.json({ error: "未找到该 uid 对应的导入账号" }, 404);
+  const name = cleanFbAccountName(body.name ?? "");
+  const pageUrl = normalizeProfileUrl(body.page_url ?? "");
+  const handle = clipText(body.handle, 200);
+  await db
+    .prepare(
+      "UPDATE accounts SET status='active', page_auto=1, machine=?, assigned_machine=?," +
+        " name=CASE WHEN ?<>'' THEN ? ELSE name END," +
+        " handle=CASE WHEN ?<>'' THEN ? ELSE handle END," +
+        " page_url=CASE WHEN ?<>'' THEN ? ELSE page_url END," +
+        " last_error='', manual_note='', provision_lease_until='', provision_attempts=0" +
+        " WHERE user_id=? AND id=?",
+    )
+    .bind(
+      client.machine,
+      client.machine,
+      name,
+      name,
+      handle,
+      handle,
+      pageUrl,
+      pageUrl,
+      user.id,
+      cred.account_id,
+    )
+    .run();
+  await db
+    .prepare(
+      "UPDATE fb_credentials SET verify_state='active', verify_note='', updated_at=?" +
+        " WHERE user_id=? AND account_id=?",
+    )
+    .bind(nowTs(), user.id, cred.account_id)
+    .run();
+  await audit(
+    c,
+    "account_recovered",
+    `account:${cred.account_id}`,
+    `uid 尾号 ${uid.slice(-4)} 人工登录后恢复 @ ${client.machine}`,
+  );
+  return c.json({ ok: true, account_id: cred.account_id });
 });
 
 /**
@@ -1123,6 +1519,23 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
     .prepare("UPDATE posts SET status='failed', error=?, lease_until=? WHERE user_id=? AND id=?")
     .bind(message, tsPlusMinutes(15), user.id, id)
     .run();
+  if (post && isAuthFailureText(message)) {
+    // 发布时检测到登录失效/风控验证：账号转待人工处理，停止继续下发任务
+    await db
+      .prepare(
+        "UPDATE accounts SET status='manual', last_error=?, manual_note=? WHERE user_id=? AND id=?",
+      )
+      .bind(message, "发布时检测到登录异常，需人工处理", user.id, post.account_id)
+      .run();
+    await audit(c, "account_manual", `account:${post.account_id}`, message);
+    await sendAlert(
+      c.env,
+      user.id,
+      "fail",
+      `【账号待人工处理】账号 #${post.account_id} 发布失败并检测到登录异常：${message}`,
+    );
+    return c.json({ ok: true, manual: true });
+  }
   if (post) {
     const policy = await getPublishPolicy(db, user.id);
     await db
@@ -1759,7 +2172,284 @@ app.get("/", async (c) => {
   return c.html(await viewDashboard(c.env, user));
 });
 
-app.get("/accounts", async (c) => c.html(await viewAccounts(c.env, c.get("user"))));
+app.get("/accounts", async (c) =>
+  c.html(await viewAccounts(c.env, c.get("user"), c.req.query("msg") ?? "")),
+);
+
+/** 服务端导入 FB 账号：上传表格或粘贴账号行，凭证加密保存并自动分配机器。 */
+app.get("/accounts/import", async (c) =>
+  c.html(await viewImportAccounts(c.env, c.get("user"))),
+);
+
+app.post("/accounts/import", async (c) => {
+  const user = c.get("user");
+  const body = await c.req.parseBody();
+  const textField = typeof body.text === "string" ? body.text : "";
+  const machineField = typeof body.machine === "string" ? body.machine.trim() : "";
+  const fileField = body.file;
+  const file = fileField && typeof fileField !== "string" ? (fileField as File) : null;
+
+  const rows = [...textToAccountRows(textField)];
+  const fileErrors: Array<{ line: number; reason: string }> = [];
+  if (file && file.size > 0) {
+    try {
+      const fileRows = await fileToAccountRows(file);
+      // 文件行号加偏移，避免与粘贴区行号混淆
+      const offset = rows.length;
+      rows.push(...fileRows.map((r) => ({ line: r.line + offset, text: r.text })));
+    } catch (err) {
+      fileErrors.push({
+        line: 0,
+        reason: `读取文件失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  }
+  const parsed = parseAccountRows(rows);
+  const errors = [...fileErrors, ...parsed.errors];
+  const warnings = parsed.records.flatMap((rec) =>
+    rec.warnings.map((text) => ({ line: rec.line, text: `（uid 尾号 ${rec.uid.slice(-4)}）${text}` })),
+  );
+  if (!parsed.records.length) {
+    return c.html(
+      await viewImportAccounts(c.env, user, {
+        msg: "没有可导入的有效账号行",
+        errors,
+        warnings,
+      }),
+    );
+  }
+  try {
+    const { created, updated } = await importFbAccounts(
+      c.env,
+      user.id,
+      parsed.records,
+      machineField,
+    );
+    const summary = `导入完成：新建 ${created} 条，更新 ${updated} 条，跳过 ${errors.length} 行；凭证已加密保存并等待客户端自动下发校验。`;
+    await audit(
+      c,
+      "fb_import",
+      `accounts:${created}+${updated}`,
+      `新建 ${created}，更新 ${updated}，跳过 ${errors.length}，分配机器 ${machineField || "自动"}`,
+    );
+    if (errors.length || warnings.length) {
+      return c.html(
+        await viewImportAccounts(c.env, user, { msg: summary, errors, warnings }),
+      );
+    }
+    return c.redirect(`/accounts?msg=${encodeURIComponent(summary)}`, 303);
+  } catch (err) {
+    return c.html(
+      await viewImportAccounts(c.env, user, {
+        msg: `导入失败：${err instanceof Error ? err.message : String(err)}`,
+        errors,
+        warnings,
+      }),
+    );
+  }
+});
+
+/** 更新服务端导入账号的凭证（表单提交或粘贴完整账号行）。 */
+app.get("/accounts/:id/credentials", async (c) => {
+  const user = c.get("user");
+  const id = Number(c.req.param("id"));
+  const db = c.env.DB;
+  const account = await db
+    .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<Account>();
+  if (!account) return c.html(notFoundPage("账号不存在", "该账号不存在或已删除。"), 404);
+  const cred = await db
+    .prepare(
+      "SELECT fb_uid,email,verify_state,verify_note,cred_updated_at FROM fb_credentials" +
+        " WHERE user_id=? AND account_id=?",
+    )
+    .bind(user.id, id)
+    .first<{
+      fb_uid: string;
+      email: string;
+      verify_state: string;
+      verify_note: string;
+      cred_updated_at: string;
+    }>();
+  if (!cred) {
+    return c.redirect(
+      `/accounts?msg=${encodeURIComponent("该账号不是服务端导入账号，没有可更新的凭证")}`,
+      303,
+    );
+  }
+  return c.html(viewAccountCredentials(user, account, cred));
+});
+
+app.post("/accounts/:id/credentials", async (c) => {
+  const user = c.get("user");
+  const id = Number(c.req.param("id"));
+  const f = await formReader(c);
+  const db = c.env.DB;
+  const account = await db
+    .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<Account>();
+  const cred = account
+    ? await db
+        .prepare("SELECT * FROM fb_credentials WHERE user_id=? AND account_id=?")
+        .bind(user.id, id)
+        .first<{
+          fb_uid: string;
+          email: string;
+          password_enc: string;
+          twofa_enc: string;
+          cookie_enc: string;
+          verify_state: string;
+          verify_note: string;
+          cred_updated_at: string;
+        }>()
+    : null;
+  if (!account || !cred) {
+    return c.redirect(`/accounts?msg=${encodeURIComponent("账号不存在或不是服务端导入账号")}`, 303);
+  }
+  const line = f("line").trim();
+  let cookie = f("cookie").trim();
+  let password = f("password");
+  let twofa = f("twofa").trim();
+  let email = f("email").trim();
+  let uid = cred.fb_uid;
+  if (line) {
+    const parsed = parseAccountRows([{ line: 1, text: line }]);
+    const rec = parsed.records[0];
+    if (!rec) {
+      const reason = parsed.errors[0]?.reason ?? "账号行格式不正确";
+      return c.html(
+        viewAccountCredentials(user, account, cred, `保存失败：${reason}`),
+      );
+    }
+    if (rec.uid !== cred.fb_uid) {
+      return c.html(
+        viewAccountCredentials(
+          user,
+          account,
+          cred,
+          `保存失败：粘贴的账号 uid 尾号 ${rec.uid.slice(-4)} 与当前账号不一致`,
+        ),
+      );
+    }
+    uid = rec.uid;
+    password = rec.password;
+    twofa = rec.twofa;
+    email = rec.email || email;
+  }
+  if (!cookie) {
+    return c.html(viewAccountCredentials(user, account, cred, "保存失败：Cookie 不能为空"));
+  }
+  if (!cookie.includes(`c_user=${uid}`) || !/(?:^|;\s*)xs=/.test(cookie)) {
+    return c.html(
+      viewAccountCredentials(user, account, cred, "保存失败：Cookie 缺少 c_user/xs 或与 uid 不一致"),
+    );
+  }
+  const now = nowTs();
+  const passwordEnc = password ? await encryptCred(c.env, password) : cred.password_enc;
+  const twofaEnc = twofa ? await encryptCred(c.env, twofa) : cred.twofa_enc;
+  const cookieEnc = await encryptCred(c.env, cookie);
+  await db
+    .prepare(
+      "UPDATE fb_credentials SET email=?, password_enc=?, twofa_enc=?, cookie_enc=?," +
+        " cred_updated_at=?, verify_state='pending', verify_note='', updated_at=?" +
+        " WHERE user_id=? AND account_id=?",
+    )
+    .bind(email || cred.email, passwordEnc, twofaEnc, cookieEnc, now, now, user.id, id)
+    .run();
+  await db
+    .prepare(
+      "UPDATE accounts SET status='pending', page_auto=1, machine='', last_error=''," +
+        " manual_note='', provision_lease_until='', provision_attempts=0" +
+        " WHERE user_id=? AND id=?",
+    )
+    .bind(user.id, id)
+    .run();
+  await audit(c, "fb_credentials_update", `account:${id}`, `uid 尾号 ${uid.slice(-4)} 已更新并重新下发`);
+  return c.redirect(
+    `/accounts?msg=${encodeURIComponent(`账号 #${id} 凭证已更新，已重新加入下发队列`)}`,
+    303,
+  );
+});
+
+/** 重新下发：把待人工/停用/已激活的导入账号放回待下发队列。 */
+app.post("/accounts/:id/requeue", async (c) => {
+  const user = c.get("user");
+  const id = Number(c.req.param("id"));
+  const db = c.env.DB;
+  const cred = await db
+    .prepare("SELECT 1 AS x FROM fb_credentials WHERE user_id=? AND account_id=?")
+    .bind(user.id, id)
+    .first();
+  if (!cred) return c.redirect(`/accounts?msg=${encodeURIComponent("该账号没有服务端凭证，无法重新下发")}`, 303);
+  await db
+    .prepare(
+      "UPDATE accounts SET status='pending', machine='', last_error='', manual_note=''," +
+        " provision_lease_until='', provision_attempts=0 WHERE user_id=? AND id=?",
+    )
+    .bind(user.id, id)
+    .run();
+  await db
+    .prepare(
+      "UPDATE fb_credentials SET verify_state='pending', verify_note='', updated_at=?" +
+        " WHERE user_id=? AND account_id=?",
+    )
+    .bind(nowTs(), user.id, id)
+    .run();
+  await audit(c, "fb_requeue", `account:${id}`, "重新加入下发队列");
+  return c.redirect(`/accounts?msg=${encodeURIComponent(`账号 #${id} 已重新加入下发队列`)}`, 303);
+});
+
+/** 改派机器：空值表示自动分配；已激活账号改派后会重新下发校验。 */
+app.post("/accounts/:id/assign", async (c) => {
+  const user = c.get("user");
+  const id = Number(c.req.param("id"));
+  const f = await formReader(c);
+  const machine = f("machine").trim();
+  const db = c.env.DB;
+  const account = await db
+    .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<Account>();
+  if (!account) return c.redirect(`/accounts?msg=${encodeURIComponent("账号不存在")}`, 303);
+  if (machine) {
+    const exists = await db
+      .prepare("SELECT 1 AS x FROM clients WHERE user_id=? AND machine=?")
+      .bind(user.id, machine)
+      .first();
+    if (!exists) {
+      return c.redirect(
+        `/accounts?msg=${encodeURIComponent(`机器「${machine}」不存在`)}`,
+        303,
+      );
+    }
+  }
+  const current = (account.assigned_machine || "").trim();
+  if (machine === current) {
+    return c.redirect(`/accounts?msg=${encodeURIComponent("机器未变化")}`, 303);
+  }
+  await db
+    .prepare(
+      "UPDATE accounts SET assigned_machine=?, status='pending', machine='', last_error=''," +
+        " manual_note='', provision_lease_until='', provision_attempts=0" +
+        " WHERE user_id=? AND id=?",
+    )
+    .bind(machine, user.id, id)
+    .run();
+  await db
+    .prepare(
+      "UPDATE fb_credentials SET verify_state='pending', verify_note='', updated_at=?" +
+        " WHERE user_id=? AND account_id=?",
+    )
+    .bind(nowTs(), user.id, id)
+    .run();
+  await audit(c, "fb_assign", `account:${id}`, machine ? `改派到 ${machine}` : "改为自动分配");
+  return c.redirect(
+    `/accounts?msg=${encodeURIComponent(`账号 #${id} 已${machine ? `改派到 ${machine}` : "改为自动分配"}并重新下发`)}`,
+    303,
+  );
+});
 
 app.get("/account-plans", async (c) => {
   const user = c.get("user");
@@ -2276,18 +2966,51 @@ app.post("/admin/users/:id/password", async (c) => {
 });
 
 // ---------------------------------------------------------------- 写操作
-// 主页账号全部由客户端 /api/accounts/upsert 上报，服务端不提供新增/编辑入口
+// 主页账号主要由客户端上报或服务端导入，服务端不提供手动新增入口
 app.post("/accounts/:id/toggle", async (c) => {
   const id = Number(c.req.param("id"));
   const user = c.get("user");
-  const row = await c.env.DB.prepare("SELECT status FROM accounts WHERE user_id=? AND id=?")
+  const db = c.env.DB;
+  const row = await db
+    .prepare(
+      "SELECT a.status, (SELECT COUNT(*) FROM fb_credentials cr" +
+        " WHERE cr.user_id=a.user_id AND cr.account_id=a.id) AS has_cred" +
+        " FROM accounts a WHERE a.user_id=? AND a.id=?",
+    )
     .bind(user.id, id)
-    .first<{ status: string }>();
+    .first<{ status: string; has_cred: number }>();
   if (row) {
-    const next = row.status === "active" ? "inactive" : "active";
-    await c.env.DB.prepare("UPDATE accounts SET status=? WHERE user_id=? AND id=?")
-      .bind(next, user.id, id)
-      .run();
+    const imported = Number(row.has_cred ?? 0) > 0;
+    let next: string;
+    if (row.status === "active") next = "disabled";
+    else if (row.status === "manual") next = imported ? "pending" : "active";
+    else if (row.status === "disabled" || row.status === "inactive") {
+      next = imported ? "pending" : "active";
+    } else if (row.status === "pending" || row.status === "provisioning") next = "disabled";
+    else next = "active";
+    if (next === "pending") {
+      await db
+        .prepare(
+          "UPDATE accounts SET status='pending', machine='', provision_lease_until=''," +
+            " provision_attempts=0, last_error='', manual_note='' WHERE user_id=? AND id=?",
+        )
+        .bind(user.id, id)
+        .run();
+    } else if (next === "active") {
+      await db
+        .prepare(
+          "UPDATE accounts SET status='active', provision_lease_until='', last_error=''," +
+            " manual_note='' WHERE user_id=? AND id=?",
+        )
+        .bind(user.id, id)
+        .run();
+    } else {
+      await db
+        .prepare("UPDATE accounts SET status=? WHERE user_id=? AND id=?")
+        .bind(next, user.id, id)
+        .run();
+    }
+    await audit(c, next === "disabled" ? "account_disable" : "account_enable", `account:${id}`, next);
   }
   return c.redirect("/accounts", 303);
 });
@@ -2300,6 +3023,7 @@ app.post("/accounts/:id/delete", async (c) => {
     .prepare("DELETE FROM clicks WHERE user_id=? AND link_id IN (SELECT id FROM links WHERE account_id=? AND user_id=?)")
     .bind(user.id, id, user.id)
     .run();
+  await db.prepare("DELETE FROM fb_credentials WHERE user_id=? AND account_id=?").bind(user.id, id).run();
   await db.prepare("DELETE FROM links WHERE user_id=? AND account_id=?").bind(user.id, id).run();
   await db.prepare("DELETE FROM posts WHERE user_id=? AND account_id=?").bind(user.id, id).run();
   await db.prepare("DELETE FROM plans WHERE user_id=? AND account_id=?").bind(user.id, id).run();

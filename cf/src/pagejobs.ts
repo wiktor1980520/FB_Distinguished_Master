@@ -182,7 +182,8 @@ export async function takePageJobs(
     .prepare(
       "SELECT j.*, a.name AS account_name, a.page_url AS account_page_url" +
         " FROM page_jobs j JOIN accounts a ON a.id=j.account_id" +
-        " WHERE j.user_id=? AND (a.machine=? OR a.machine IS NULL OR a.machine='')" +
+        " WHERE j.user_id=? AND a.status='active'" +
+        " AND (a.machine=? OR a.machine IS NULL OR a.machine='')" +
         " AND (j.status='queued' OR (j.status='creating' AND datetime(j.updated_at)<datetime(?)))" +
         " ORDER BY j.id LIMIT ?",
     )

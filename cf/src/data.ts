@@ -22,6 +22,11 @@ export interface Account {
   warmup_until?: string | null;
   page_block_until?: string | null;
   source_account_id?: number | null;
+  assigned_machine?: string | null;
+  last_error?: string | null;
+  manual_note?: string | null;
+  provision_lease_until?: string | null;
+  provision_attempts?: number | null;
 }
 
 export interface Episode {

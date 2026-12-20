@@ -16,7 +16,8 @@
     "assets:upload": "node scripts/upload-assets.mjs"
   },
   "dependencies": {
-    "hono": "^4.0.0"
+    "hono": "^4.0.0",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.0.0",

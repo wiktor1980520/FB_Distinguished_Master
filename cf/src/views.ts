@@ -41,6 +41,7 @@ export interface Env {
   META_APP_SECRET?: string;
   IG_BUSINESS_ACCOUNT_ID?: string;
   YD_ACCOUNT?: string;
+  CRED_KEY?: string;
   AI?: Ai;
 }
 
@@ -102,6 +103,13 @@ tr:last-child td{border-bottom:none}
 .badge.draft{background:#e9b95c1a;color:var(--gold);border-color:#e9b95c40}
 .badge.planned{background:#6aa8ff1a;color:var(--blue);border-color:#6aa8ff33}
 .badge.failed{background:#ff7a7a1a;color:var(--red);border-color:#ff7a7a40}
+.badge.pending{background:#e9b95c1a;color:var(--gold);border-color:#e9b95c40}
+.badge.provisioning{background:#6aa8ff1a;color:var(--blue);border-color:#6aa8ff33}
+.badge.manual{background:#ff7a7a1a;color:var(--red);border-color:#ff7a7a40}
+.badge.disabled{background:#64748b22;color:var(--muted);border-color:#64748b44}
+.badge.inactive{background:#64748b22;color:var(--muted);border-color:#64748b44}
+.badge.active{background:#43d9a31f;color:var(--green);border-color:#43d9a340}
+.actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:#64748b}
 .dot.on{background:#22c55e}.dot.warn{background:#f59e0b}.dot.off{background:#ef4444}
 .muted{color:var(--muted)}
@@ -904,7 +912,43 @@ main.dash-main [style*="font-size:12px"]{font-size:15px!important}
 }
 
 // ---------------------------------------------------------------- 主页账号
-export async function viewAccounts(env: Env, user: User): Promise<string> {
+interface CredentialRowView {
+  account_id: number;
+  fb_uid: string;
+  email: string;
+  verify_state: string;
+  verify_note: string;
+  cred_updated_at: string;
+}
+
+export interface CredentialView {
+  fb_uid: string;
+  email: string;
+  verify_state: string;
+  verify_note: string;
+  cred_updated_at: string;
+}
+
+export interface ImportViewState {
+  msg?: string;
+  errors?: Array<{ line: number; reason: string }>;
+  warnings?: Array<{ line: number; text: string }>;
+}
+
+const ACCOUNT_STATE: Record<string, [string, string]> = {
+  active: ["active", "启用"],
+  pending: ["pending", "待下发"],
+  provisioning: ["provisioning", "下发中"],
+  manual: ["manual", "待人工处理"],
+  disabled: ["disabled", "已停用"],
+  inactive: ["inactive", "已停用"],
+};
+
+function accountStateMeta(status: string): [string, string] {
+  return ACCOUNT_STATE[status] ?? ["disabled", status || "未知"];
+}
+
+export async function viewAccounts(env: Env, user: User, msg = ""): Promise<string> {
   const rows = await env.DB.prepare(
     "SELECT a.*, (SELECT COUNT(*) FROM clicks k JOIN links l ON k.link_id=l.id WHERE l.account_id=a.id) AS clicks," +
       " (SELECT COUNT(*) FROM posts p WHERE p.account_id=a.id AND p.status='published') AS published" +
@@ -912,45 +956,224 @@ export async function viewAccounts(env: Env, user: User): Promise<string> {
   )
     .bind(user.id)
     .all<Account & { clicks: number; published: number }>();
+  const credRows = await env.DB.prepare(
+    "SELECT account_id,fb_uid,email,verify_state,verify_note,cred_updated_at" +
+      " FROM fb_credentials WHERE user_id=?",
+  )
+    .bind(user.id)
+    .all<CredentialRowView>();
+  const credMap = new Map<number, CredentialRowView>(
+    credRows.results.map((row) => [row.account_id, row]),
+  );
+  const machineRows = await env.DB.prepare(
+    "SELECT machine FROM clients WHERE user_id=? ORDER BY machine",
+  )
+    .bind(user.id)
+    .all<{ machine: string }>();
+  const machines = machineRows.results.map((r) => r.machine);
+  const verifyLabel: Record<string, string> = {
+    active: "凭证已校验",
+    pending: "凭证待校验",
+    failed: "凭证校验失败",
+  };
 
   const trs = rows.results
     .map((r) => {
-      const authCell =
-        r.platform === "facebook_profile"
-          ? '<span class="badge">仅建页</span><div class="mono muted">个人账号只用于创建公共主页，不参与发布</div>'
-          : (r.machine
-              ? '<span class="badge published">客户端发布</span>'
-              : '<span class="badge draft">客户端发布 · 未绑定机器</span>') +
-            `<div class="mono muted">浏览器自动发布 · ${e(r.machine || "待绑定")}</div>`;
+      const cred = credMap.get(r.id);
+      const [stateCls, stateLabel] = accountStateMeta(r.status);
+      const assigned = (r.assigned_machine || "").trim();
+      const machineShown =
+        r.platform === "facebook_profile" ? assigned || r.machine || "" : r.machine || "";
+      let authCell: string;
+      if (r.platform === "facebook_profile") {
+        if (cred) {
+          const vState = cred.verify_state || "pending";
+          authCell =
+            `<span class="badge ${e(vState)}">${e(
+              vState === "active" ? "服务端导入" : verifyLabel[vState] ?? vState,
+            )}</span>` +
+            `<div class="mono muted">uid 尾号 ${e(cred.fb_uid.slice(-4))}` +
+            `${cred.email ? ` · ${e(cred.email)}` : ""}</div>` +
+            `<div class="muted">${e(verifyLabel[vState] ?? vState)}` +
+            `${cred.verify_note ? `：${e(cred.verify_note)}` : ""}</div>`;
+        } else {
+          authCell =
+            '<span class="badge">仅建页</span><div class="mono muted">个人账号只用于创建公共主页，不参与发布</div>';
+        }
+      } else {
+        authCell =
+          (r.machine
+            ? '<span class="badge published">客户端发布</span>'
+            : '<span class="badge draft">客户端发布 · 未绑定机器</span>') +
+          `<div class="mono muted">浏览器自动发布 · ${e(r.machine || "待绑定")}</div>`;
+      }
+      const errText = [r.last_error, r.manual_note].filter(Boolean).join(" · ");
+
+      const actions: string[] = [];
+      if (cred) {
+        actions.push(`<a class="btn sm" href="/accounts/${r.id}/credentials">更新凭证</a>`);
+        actions.push(
+          `<form method="post" action="/accounts/${r.id}/requeue" style="display:inline">` +
+            '<button class="btn sm" type="submit">重新下发</button></form>',
+        );
+        const options = Array.from(new Set([...machines, assigned].filter(Boolean)))
+          .map(
+            (m) =>
+              `<option value="${e(m)}"${m === assigned ? " selected" : ""}>${e(m)}</option>`,
+          )
+          .join("");
+        actions.push(
+          `<form method="post" action="/accounts/${r.id}/assign" style="display:inline-flex;gap:4px;align-items:center">` +
+            `<select name="machine" style="width:auto;padding:3px 6px;font-size:12px">` +
+            `<option value="">自动分配</option>${options}</select>` +
+            '<button class="btn sm" type="submit">改派</button></form>',
+        );
+      }
+      actions.push(
+        `<form method="post" action="/accounts/${r.id}/toggle" style="display:inline">` +
+          `<button class="btn sm" type="submit">${
+            ["disabled", "inactive", "manual"].includes(r.status) ? "启用" : "停用"
+          }</button></form>`,
+      );
+      actions.push(
+        `<form method="post" action="/accounts/${r.id}/delete" style="display:inline"` +
+          ` onsubmit="return confirm('删除该主页？它的短链、点击记录、计划和文案都会一并删除。')">` +
+          `<button class="btn sm danger" type="submit">删除</button></form>`,
+      );
+
       return (
         `<tr><td>${platformBadge(r.platform)}</td><td><strong>${e(r.name)}</strong>` +
         `<div class="muted mono">${e(r.handle ?? "")}</div></td>` +
-        `<td class="mono">${e(r.machine || "-")}</td>` +
+        `<td class="mono">${e(machineShown || "-")}</td>` +
         `<td>${authCell}</td>` +
         `<td class="mono muted" style="max-width:200px">${e(r.page_url ?? "")}</td>` +
         `<td>${r.published}</td><td>${r.clicks}</td>` +
-        `<td>${statusBadge(r.status === "active" ? "published" : "planned")
-          .replace("已发布", "启用")
-          .replace("待生成", "停用")}</td>` +
-        `<td><form method="post" action="/accounts/${r.id}/toggle" style="display:inline">` +
-        `<button class="btn sm" type="submit">${r.status === "active" ? "停用" : "启用"}</button></form> ` +
-        `<form method="post" action="/accounts/${r.id}/delete" style="display:inline"` +
-        ` onsubmit="return confirm('删除该主页？它的短链、点击记录、计划和文案都会一并删除。')">` +
-        `<button class="btn sm danger" type="submit">删除</button></form></td></tr>`
+        `<td><span class="badge ${stateCls}">${e(stateLabel)}</span>` +
+        `${errText ? `<div class="muted" style="max-width:200px;font-size:11px;margin-top:4px">${e(errText)}</div>` : ""}` +
+        `${cred && cred.cred_updated_at ? `<div class="muted mono" style="font-size:11px">凭证更新 ${e(fmtOrDash(cred.cred_updated_at))}</div>` : ""}</td>` +
+        `<td><div class="actions">${actions.join("")}</div></td></tr>`
       );
     })
     .join("");
 
   const body = `
 ${banner()}
-<h1>主页账号</h1>
-<div class="sub">主页账号全部由客户端登录、同步后自动上报，服务端不需要手动新增或编辑。公共主页由绑定机器的客户端浏览器自动发布；个人账号只用于创建公共主页，不参与发布。每个账号 1 条独立短链，点击自动归因。</div>
+<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:4px">
+  <h1>主页账号</h1>
+  <div class="actions"><a class="btn primary" href="/accounts/import">导入 FB 账号</a></div>
+</div>
+<div class="sub">服务端导入的 FB 账号会加密保存并自动下发给在线客户端校验 Cookie、登记主页；校验失败或登录异常会转为「待人工处理」并停止分发。公共主页仍由绑定机器的客户端浏览器自动发布；个人账号只用于创建公共主页，不参与发布。每个账号 1 条独立短链，点击自动归因。</div>
+${msg ? `<div class="banner"><div><strong>${e(msg)}</strong></div></div>` : ""}
 <div class="card nopad">
-<table><thead><tr><th>平台</th><th>主页</th><th>机器</th><th>发布方式</th><th>链接</th><th>已发布</th><th>点击</th><th>状态</th><th></th></tr></thead>
-<tbody>${trs || '<tr><td colspan="9" class="muted">还没有客户端上报的主页。请在发布程序里登录 FB 账号或公共主页，并点「同步账号并绑定本机」。</td></tr>'}</tbody></table>
+<table><thead><tr><th>平台</th><th>主页</th><th>机器</th><th>凭证 / 分发</th><th>链接</th><th>已发布</th><th>点击</th><th>状态</th><th>操作</th></tr></thead>
+<tbody>${trs || '<tr><td colspan="9" class="muted">还没有主页账号。可以点右上角「导入 FB 账号」从服务端导入，或在客户端登录后同步上报。</td></tr>'}</tbody></table>
 </div>
 `;
   return page("主页账号", "/accounts", body, user);
+}
+
+/** 服务端导入 FB 账号页面：上传表格或粘贴账号行，自动分配给在线机器。 */
+export async function viewImportAccounts(
+  env: Env,
+  user: User,
+  state: ImportViewState = {},
+): Promise<string> {
+  const machineRows = await env.DB.prepare(
+    "SELECT machine FROM clients WHERE user_id=? ORDER BY machine",
+  )
+    .bind(user.id)
+    .all<{ machine: string }>();
+  const options = machineRows.results
+    .map((r) => `<option value="${e(r.machine)}">${e(r.machine)}</option>`)
+    .join("");
+  const msg = state.msg
+    ? `<div class="banner"><div><strong>${e(state.msg)}</strong></div></div>`
+    : "";
+  const errors = state.errors ?? [];
+  const warnings = state.warnings ?? [];
+  const issueList = (title: string, items: string[]): string => {
+    if (!items.length) return "";
+    const head = items.slice(0, 50).map((x) => `<li>${x}</li>`).join("");
+    const more =
+      items.length > 50 ? `<div class="muted">另有 ${items.length - 50} 条未显示</div>` : "";
+    return `<div class="card"><h2>${e(title)}</h2><ul class="muted" style="margin:0;padding-left:18px;line-height:1.9">${head}</ul>${more}</div>`;
+  };
+  const errorHtml = issueList(
+    "跳过 / 异常行",
+    errors.map((x) => `第 ${x.line} 行：${e(x.reason)}`),
+  );
+  const warnHtml = issueList(
+    "提示",
+    warnings.map((x) => `第 ${x.line} 行：${e(x.text)}`),
+  );
+  const body = `
+<div class="card">
+  <h1>导入 FB 账号</h1>
+  <div class="sub">支持上传供应商表格（.xls / .xlsx / .csv / .txt）或直接粘贴账号行。每行格式：uid|密码|2FA密钥|Cookie|access_token|邮箱。</div>
+  <div class="muted" style="font-size:12px;line-height:1.9">
+    · access_token 只占位不会保存；Cookie 会注入客户端独立浏览器环境校验登录态。<br>
+    · 密码、2FA、Cookie 使用 AES-GCM 加密存入 D1，仅下发给被分配的机器，页面不回显明文。<br>
+    · 导入后自动分配给在线且负载最低的机器；校验失败会进入「待人工处理」。
+  </div>
+</div>
+${msg}
+${errorHtml}
+${warnHtml}
+<div class="card">
+  <form method="post" action="/accounts/import" enctype="multipart/form-data">
+    <div class="formrow" style="grid-template-columns:1.4fr 1fr">
+      <div><label>上传账号表格</label><input type="file" name="file" accept=".xls,.xlsx,.csv,.txt"></div>
+      <div><label>分配给机器</label><select name="machine"><option value="">自动分配（在线且负载最低）</option>${options}</select></div>
+    </div>
+    <div style="margin-top:10px"><label>或粘贴账号行（每行一条）</label><textarea name="text" rows="12" placeholder="uid|密码|2FA密钥|Cookie|access_token|邮箱"></textarea></div>
+    <div class="actions" style="margin-top:10px">
+      <button class="btn primary" type="submit">开始导入</button>
+      <a class="btn" href="/accounts">返回主页账号</a>
+    </div>
+  </form>
+</div>
+`;
+  return page("导入 FB 账号", "/accounts", body, user);
+}
+
+/** 更新某个服务端导入账号的凭证（页面不回显密码、2FA、Cookie）。 */
+export function viewAccountCredentials(
+  user: User,
+  account: Account,
+  cred: CredentialView,
+  msg = "",
+): string {
+  const [, stateLabel] = accountStateMeta(account.status);
+  const verifyLabel: Record<string, string> = {
+    active: "凭证已校验",
+    pending: "凭证待校验",
+    failed: "凭证校验失败",
+  };
+  const body = `
+<div class="card">
+  <h1>更新账号凭证</h1>
+  <div class="sub">账号 #${account.id} ${e(account.name)} · uid 尾号 ${e(cred.fb_uid.slice(-4))} · 当前状态：${e(stateLabel)}</div>
+  ${msg ? `<div class="banner"><div><strong>${e(msg)}</strong></div></div>` : ""}
+  <div class="muted" style="font-size:12px;margin-bottom:12px">校验状态：${e(
+    verifyLabel[cred.verify_state] ?? cred.verify_state,
+  )}${cred.verify_note ? ` · ${e(cred.verify_note)}` : ""}</div>
+  <form method="post" action="/accounts/${account.id}/credentials">
+    <label>粘贴完整账号行（可选，格式：uid|密码|2FA密钥|Cookie|access_token|邮箱；留空则使用下方字段）</label>
+    <textarea name="line" rows="4" placeholder="uid|密码|2FA密钥|Cookie|access_token|邮箱"></textarea>
+    <div class="formrow" style="grid-template-columns:repeat(3,1fr);margin-top:10px">
+      <div><label>邮箱</label><input name="email" value="${e(cred.email ?? "")}"></div>
+      <div><label>密码（留空不修改）</label><input name="password" type="password" autocomplete="off"></div>
+      <div><label>2FA 密钥（留空不修改）</label><input name="twofa" autocomplete="off"></div>
+    </div>
+    <div style="margin-top:10px"><label>Cookie（必填，保存后自动重新下发校验）</label><textarea name="cookie" rows="5"></textarea></div>
+    <div class="actions" style="margin-top:10px">
+      <button class="btn primary" type="submit">保存并重新下发</button>
+      <a class="btn" href="/accounts">返回主页账号</a>
+    </div>
+  </form>
+</div>
+`;
+  return page("更新账号凭证", "/accounts", body, user);
 }
 
 // ---------------------------------------------------------------- 剧集素材
