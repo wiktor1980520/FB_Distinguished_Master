@@ -912,8 +912,11 @@ app.post("/api/accounts/upsert", async (c) => {
   }
 
   const rows = await db
-    .prepare("SELECT * FROM accounts WHERE user_id=? AND platform=? ORDER BY id")
-    .bind(user.id, platform)
+    .prepare(
+      "SELECT * FROM accounts WHERE user_id=?" +
+        " AND platform IN ('facebook','facebook_page','facebook_profile') ORDER BY id",
+    )
+    .bind(user.id)
     .all<Account>();
   const existing = rows.results.find((a) => {
     // 服务端导入的个人号以 uid 写在 external_id，客户端同步时优先按 uid 幂等匹配
@@ -921,8 +924,13 @@ app.post("/api/accounts/upsert", async (c) => {
       return true;
     }
     const aUrl = normalizeProfileUrl(a.page_url ?? "");
+    // 同一链接无论平台名怎么变（facebook/facebook_page/facebook_profile）都视为同一账号，
+    // 避免把主页链接当成个人号再建一条重复记录（会导致一号两个环境）
     if (pageUrl && aUrl) return aUrl.toLowerCase() === pageUrl.toLowerCase();
-    return Boolean(name) && (a.name ?? "").toLowerCase() === name.toLowerCase();
+    if (a.platform === platform && Boolean(name) && (a.name ?? "").toLowerCase() === name.toLowerCase()) {
+      return true;
+    }
+    return false;
   });
 
   let account: Account | null | undefined = existing;

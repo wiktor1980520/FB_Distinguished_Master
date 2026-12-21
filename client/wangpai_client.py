@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.11"
+CLIENT_VERSION = "2026-12-21.12"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -4974,9 +4974,36 @@ class App:
                 if key:
                     owners_by_dir[key] = str(row.get("page_url") or "")
         urls, skipped = [], 0
+        # 同一链接的公共主页与「个人号」记录只保留主页那条，避免一号两个环境
+        page_urls = {
+            str(a.get("page_url") or "").strip().rstrip("/").lower()
+            for a in all_local
+            if str(a.get("platform") or "") in ("facebook", "facebook_page")
+            and str(a.get("page_url") or "").strip()
+        }
         for acct in accounts:
             url = (acct.get("page_url") or "").strip()
             if not url:
+                continue
+            if (str(acct.get("platform") or "") == "facebook_profile"
+                    and url.rstrip("/").lower() in page_urls):
+                skipped += 1
+                aid = int(acct.get("id") or 0)
+                self.log(f"[工作流] 发现与主页重复的个人号记录：{url}，自动合并为主页那条")
+                try:
+                    conn = local_db()
+                    try:
+                        row = conn.execute(
+                            "SELECT COUNT(*) c FROM posts WHERE account_id=?", (aid,)
+                        ).fetchone()
+                        total = int(row["c"] if row else 0)
+                    finally:
+                        conn.close()
+                    if aid and total == 0:
+                        self._delete_local_account_full(aid)
+                        self.log(f"[工作流] 已清理重复个人号记录 #{aid}，环境将回到主页那条")
+                except Exception as exc:
+                    self.log(f"[工作流] 清理重复账号失败：{exc}")
                 continue
             if str(acct.get("status") or "") == "ignored" or _is_avatar_url(url):
                 skipped += 1
