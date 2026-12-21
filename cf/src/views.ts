@@ -2411,6 +2411,11 @@ ${banner()}
     </div>
     <div class="formrow">
       <div><label>状态上报间隔（秒）</label><input name="report_interval_sec" type="number" min="60" max="3600" value="${policy.report_interval_sec}"></div>
+      <div style="display:flex;align-items:center;padding-top:18px">
+        <label style="margin:0;text-transform:none;color:var(--txt)">
+          <input type="checkbox" name="auto_update" value="1"${policy.auto_update ? " checked" : ""}>
+          客户端自动升级（服务端强制，优先于客户端本机开关）</label>
+      </div>
     </div>
     <div class="actions"><button class="btn primary" type="submit">保存策略</button></div>
   </form>

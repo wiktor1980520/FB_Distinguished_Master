@@ -280,6 +280,8 @@ export interface PublishPolicy {
   fail_pause_count: number;
   fail_cooldown_min: number;
   report_interval_sec: number;
+  /** 1=服务端强制客户端自动升级（优先于客户端本机开关） */
+  auto_update: number;
 }
 
 export const DEFAULT_POLICY: PublishPolicy = {
@@ -292,6 +294,7 @@ export const DEFAULT_POLICY: PublishPolicy = {
   fail_pause_count: 3,
   fail_cooldown_min: 60,
   report_interval_sec: 300,
+  auto_update: 0,
 };
 
 /** 读取用户发布策略；不存在时写入默认值。 */
@@ -304,8 +307,9 @@ export async function getPublishPolicy(db: D1Database, userId: number): Promise<
   await db
     .prepare(
       "INSERT OR IGNORE INTO publish_policy(user_id,windows,daily_limit,interval_min,interval_max," +
-        "new_account_days,new_account_daily,fail_pause_count,fail_cooldown_min,report_interval_sec,updated_at)" +
-        " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        "new_account_days,new_account_daily,fail_pause_count,fail_cooldown_min,report_interval_sec," +
+        "auto_update,updated_at)" +
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(
       userId,
@@ -318,6 +322,7 @@ export async function getPublishPolicy(db: D1Database, userId: number): Promise<
       DEFAULT_POLICY.fail_pause_count,
       DEFAULT_POLICY.fail_cooldown_min,
       DEFAULT_POLICY.report_interval_sec,
+      DEFAULT_POLICY.auto_update,
       nowTs(),
     )
     .run();

@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.3"
+CLIENT_VERSION = "2026-12-21.4"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -3462,6 +3462,7 @@ class App:
         self.refresh_local_info()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         root.after(1500, self._check_update)
+        root.after(30 * 60 * 1000, self._update_loop)
         try:
             self._migrate_browser_envs_startup()
         except Exception as exc:
@@ -3529,6 +3530,11 @@ class App:
         ttk.Button(top, text="检查更新", command=lambda: self._check_update(True)).pack(
             side="left", **pad
         )
+        self.auto_update_var = tk.BooleanVar(value=bool(self.cfg.get("auto_update", True)))
+        ttk.Checkbutton(
+            top, text="自动升级", variable=self.auto_update_var,
+            command=self._on_auto_update_toggle,
+        ).pack(side="left", padx=6)
         self.btn_fix_browser = ttk.Button(top, text="修复浏览器", command=self.start_repair_browser)
         self.btn_fix_browser.pack(side="left", **pad)
 
@@ -4426,6 +4432,31 @@ class App:
         self.ui(lambda: self.status_var.set(text))
 
     # ---------- 自动更新
+    def _auto_update_enabled(self) -> bool:
+        """本机「自动升级」或服务端强制开关任一开启即自动升级（服务端优先）。"""
+        if bool(self.cfg.get("auto_update", True)):
+            return True
+        policy = self._current_policy() or {}
+        try:
+            return int(policy.get("auto_update") or 0) == 1
+        except Exception:
+            return False
+
+    def _on_auto_update_toggle(self) -> None:
+        cfg = load_config()
+        cfg["auto_update"] = bool(self.auto_update_var.get())
+        try:
+            save_config(cfg)
+            self.cfg = cfg
+        except Exception as exc:
+            self.log(f"[更新] 保存自动升级设置失败：{exc}")
+        self.log(f"[更新] 自动升级已{'开启' if cfg['auto_update'] else '关闭'}")
+
+    def _update_loop(self) -> None:
+        """每 30 分钟静默检查一次新版本；开了自动升级就在空闲时直接更新。"""
+        self.root.after(30 * 60 * 1000, self._update_loop)
+        self._check_update()
+
     def _check_update(self, manual: bool = False) -> None:
         def work():
             try:
@@ -4447,6 +4478,21 @@ class App:
                             "检查更新", f"已是最新版本 {CLIENT_VERSION}"))
                     return
                 self.log(f"[更新] 发现新版本 {remote}（当前 {CLIENT_VERSION}）")
+                if manual:
+                    self.ui(lambda: self._prompt_update(merged, remote))
+                    return
+                if self._auto_update_enabled():
+                    # 正在发布时不重启，避免把上传中的任务打断，10 分钟后再试
+                    if self.busy or self._agent_active_slots() > 0:
+                        self.log("[更新] 当前有发布任务，自动升级推迟到空闲后再执行")
+                        self.ui(lambda: self.root.after(600 * 1000, self._check_update))
+                        return
+                    self.log(f"[更新] 自动升级：开始后台下载 {remote}…")
+                    self.set_status(f"自动升级到 {remote}")
+                    threading.Thread(
+                        target=self._download_update, args=(remote, True), daemon=True
+                    ).start()
+                    return
                 self.ui(lambda: self._prompt_update(merged, remote))
             except Exception as exc:
                 self.log(f"[更新] 检查失败：{exc}")
@@ -4465,17 +4511,19 @@ class App:
         self.log(f"[更新] 正在下载 {remote}…")
         threading.Thread(target=self._download_update, args=(remote,), daemon=True).start()
 
-    def _download_update(self, remote: str) -> None:
+    def _download_update(self, remote: str, quiet: bool = False) -> None:
         try:
             if not getattr(sys, "frozen", False):
                 self.log("[更新] 源码模式不支持自动更新，请使用 exe 版本")
-                self.ui(lambda: messagebox.showinfo(
-                    "检查更新", "当前为源码运行模式，请使用 exe 版本以启用自动更新。"))
+                if not quiet:
+                    self.ui(lambda: messagebox.showinfo(
+                        "检查更新", "当前为源码运行模式，请使用 exe 版本以启用自动更新。"))
                 return
             self._download_exe_update(remote)
         except Exception as exc:
             self.log(f"[更新] 下载失败：{exc}")
-            self.ui(lambda: messagebox.showerror("更新失败", str(exc)))
+            if not quiet:
+                self.ui(lambda: messagebox.showerror("更新失败", str(exc)))
 
     def _download_exe_update(self, remote: str) -> None:
         """下载新版 exe，由新版 exe 以 --apply-update 模式完成替换并重启，无需 cmd 窗口。"""
@@ -4695,9 +4743,11 @@ class App:
             if isinstance(policy, dict):
                 self.policy = policy
                 self._save_policy_cache(policy)
+                forced = int(policy.get("auto_update") or 0) == 1
                 self.log(
                     f"[策略] 已同步：时段 {policy.get('windows')} · 每日 {policy.get('daily_limit')} 条 · "
                     f"间隔 {policy.get('interval_min')}-{policy.get('interval_max')} 分钟"
+                    + (f" · 服务端自动升级{'开' if forced else '关'}" if "auto_update" in policy else "")
                 )
                 return True
         except Exception as exc:

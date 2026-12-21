@@ -3408,14 +3408,16 @@ app.post("/settings/policy", async (c) => {
     return Number.isFinite(n) ? Math.max(low, Math.min(Math.floor(n), high)) : def;
   };
   const windows = f("windows").trim() || "09:00-12:00,18:00-22:00";
+  const autoUpdate = f("auto_update") === "1" ? 1 : 0;
   await c.env.DB.prepare(
     "INSERT INTO publish_policy(user_id,windows,daily_limit,interval_min,interval_max,new_account_days," +
-      "new_account_daily,fail_pause_count,fail_cooldown_min,report_interval_sec,updated_at)" +
-      " VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET windows=excluded.windows," +
+      "new_account_daily,fail_pause_count,fail_cooldown_min,report_interval_sec,auto_update,updated_at)" +
+      " VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET windows=excluded.windows," +
       " daily_limit=excluded.daily_limit, interval_min=excluded.interval_min, interval_max=excluded.interval_max," +
       " new_account_days=excluded.new_account_days, new_account_daily=excluded.new_account_daily," +
       " fail_pause_count=excluded.fail_pause_count, fail_cooldown_min=excluded.fail_cooldown_min," +
-      " report_interval_sec=excluded.report_interval_sec, updated_at=excluded.updated_at",
+      " report_interval_sec=excluded.report_interval_sec, auto_update=excluded.auto_update," +
+      " updated_at=excluded.updated_at",
   )
     .bind(
       user.id,
@@ -3428,6 +3430,7 @@ app.post("/settings/policy", async (c) => {
       num("fail_pause_count", 3, 1, 20),
       num("fail_cooldown_min", 60, 5, 1440),
       num("report_interval_sec", 300, 60, 3600),
+      autoUpdate,
       nowTs(),
     )
     .run();
@@ -3437,7 +3440,7 @@ app.post("/settings/policy", async (c) => {
     c,
     "修改发布策略",
     "publish_policy",
-    `时段 ${windows} · 每日 ${num("daily_limit", 2, 1, 50)} 条 · 间隔 ${num("interval_min", 10, 1, 240)}-${num("interval_max", 30, 1, 240)} 分钟`,
+    `时段 ${windows} · 每日 ${num("daily_limit", 2, 1, 50)} 条 · 间隔 ${num("interval_min", 10, 1, 240)}-${num("interval_max", 30, 1, 240)} 分钟 · 自动升级${autoUpdate ? "开" : "关"}`,
   );
   return c.redirect("/settings", 303);
 });
