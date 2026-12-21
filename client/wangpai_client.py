@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.5"
+CLIENT_VERSION = "2026-12-21.6"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -6372,12 +6372,17 @@ class App:
             try:
                 marker = self._caption_marker(post["caption"])
                 if video is not None:
+                    self._last_reel_url = ""
                     self._fb_post_reel(page, post, video)
-                    if marker and not self._verify_reel_post(page, page_url, marker):
+                    if self._last_reel_url:
+                        # 发布后已跳到 Reel 永久链接，直接算成功，避免误判为失败后重复发布
+                        post_url = self._last_reel_url
+                    elif marker and not self._verify_reel_post(page, page_url, marker):
                         raise RuntimeError(
                             "Reel 已提交，但主页上找不到它，可能仍在处理或被拦截"
                         )
-                    post_url = self._capture_post_url(page, page_url, marker)
+                    else:
+                        post_url = self._capture_post_url(page, page_url, marker)
                 else:
                     self._fb_post_one(page, post, None)
                     if marker and not self._verify_post_visible(page, page_url, marker):
@@ -8488,14 +8493,19 @@ class App:
                         account_url = post.get("account_page_url") or ""
                         marker = self._caption_marker(post.get("caption") or "")
                         if video is not None:
+                            self._last_reel_url = ""
                             self._fb_post_reel(page, post, video)
-                            if marker and not self._verify_reel_post(page, account_url, marker):
+                            if self._last_reel_url:
+                                post_url = self._last_reel_url
+                                self.log("[FB] 已确认 Reel 发布成功（已跳转到帖子页）")
+                            elif marker and not self._verify_reel_post(page, account_url, marker):
                                 raise RuntimeError(
                                     f"Reel 已提交，但主页上找不到它（{marker[:20]}…），"
                                     "可能仍在处理或被拦截，请稍后刷新查看"
                                 )
-                            self.log("[FB] 已确认 Reel 出现在主页")
-                            post_url = self._capture_post_url(page, account_url, marker)
+                            else:
+                                self.log("[FB] 已确认 Reel 出现在主页")
+                                post_url = self._capture_post_url(page, account_url, marker)
                         else:
                             self._fb_post_one(page, post, None)
                             if marker and not self._verify_post_visible(
@@ -8994,6 +9004,9 @@ class App:
                 if idx < len(lines) - 1:
                     page.keyboard.press("Enter")
             page.wait_for_timeout(800)
+            self.log(f"[FB] 已填写文案（{len([x for x in lines if x.strip()])} 行）")
+        else:
+            self.log("[FB] 未找到文案编辑框，本条将没有文案")
 
         # 等版权检查结束，否则「發佈」点了也不会生效
         for _ in range(60):
@@ -9028,6 +9041,15 @@ class App:
             raise RuntimeError("Reel 发布后窗口未关闭，可能被风控拦截")
         self._dismiss_publish_promo(page)
         page.wait_for_timeout(3000)
+        # 发布成功后 FB 常会跳到该 Reel 的永久链接，直接记下来，省得靠主页文案去找
+        self._last_reel_url = ""
+        try:
+            current = str(page.url or "")
+        except Exception:
+            current = ""
+        if ("/reel/" in current or "story_fbid=" in current) and "/reels/create" not in current:
+            self._last_reel_url = current.split("&__cft__")[0]
+            self.log(f"[FB] 发布后已跳转到 Reel 页面：{self._last_reel_url[:120]}")
 
     @staticmethod
     def _caption_marker(caption: str) -> str:
@@ -9035,13 +9057,20 @@ class App:
         return re.sub(r"[^\w\s]", "", first).strip()[:40]
 
     def _verify_reel_post(self, page, account_url: str, marker: str) -> bool:
-        """Reel 会先出现在主页动态里（显示「处理中」），直接按文案校验。"""
-        try:
-            if marker in page.inner_text("body"):
-                return True
-        except Exception:
-            pass
-        return self._verify_post_visible(page, account_url, marker)
+        """Reel 提交后需要处理时间：先看本页是否已展示或显示「处理中」，再回主页多次确认。"""
+        for _ in range(3):
+            try:
+                body = page.inner_text("body")
+                if marker in body:
+                    return True
+                if any(k in body for k in (
+                    "處理中", "处理中", "正在處理", "正在处理", "being processed",
+                )):
+                    return True
+            except Exception:
+                pass
+            page.wait_for_timeout(5000)
+        return self._verify_post_visible(page, account_url, marker, attempts=6)
 
     def _fb_post_one(self, page, post: dict, video: Path | None) -> None:
         target = post.get("account_page_url") or "https://www.facebook.com/"
