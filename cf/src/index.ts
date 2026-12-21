@@ -2684,52 +2684,102 @@ app.get("/api/client/policy", async (c) => {
   });
 });
 
-/** 客户端运行日志批量上传（清屏前必须先成功；必须带机器 Token）。 */
+/**
+ * 客户端日志上传：只在后台发起拉取请求（或客户端手动上传）时接收，
+ * 日志片段写入 R2 临时目录供分析，不写入 D1；D1 只记录请求元数据。
+ * 旧版客户端无请求 ID 的自动上传直接忽略，避免继续消耗额度。
+ */
 app.post("/api/client/logs", async (c) => {
   const user = c.get("user");
   const client = c.get("client");
   if (!client) return c.json({ error: "请升级客户端，改用机器凭证上报日志" }, 401);
   const body = (await c.req.json().catch(() => ({}))) as {
+    request_id?: number;
+    manual?: boolean;
     role?: string;
     version?: string;
+    seq?: number;
+    done?: boolean;
     lines?: Array<{ ts?: string; level?: string; msg?: string }>;
   };
   const machine = client.machine;
   await touchClient(c, client);
   const role = clipText(body.role, 16) || "publish";
   const version = clipText(body.version, 32);
-  const lines = (Array.isArray(body.lines) ? body.lines : []).slice(0, 500);
-  const rows: Array<[string, string, string, string, string]> = [];
-  for (const item of lines) {
-    const msg = clipText(item?.msg, 4000);
-    if (!msg) continue;
-    rows.push([
-      clipText(item?.ts, 32) || nowTs(),
-      clipText(item?.level, 16) || "info",
-      msg,
-      role,
-      version,
-    ]);
-  }
-  if (!rows.length) return c.json({ ok: true, accepted: 0 });
+  const lines = (Array.isArray(body.lines) ? body.lines : [])
+    .slice(0, 500)
+    .map((item) => ({
+      ts: clipText(item?.ts, 32) || nowTs(),
+      level: clipText(item?.level, 16) || "info",
+      msg: clipText(item?.msg, 8000),
+    }))
+    .filter((l) => l.msg);
   const db = c.env.DB;
-  await cleanupOldLogs(db);
-  const createdAt = nowTs();
-  // D1 单条语句最多 100 个参数，每行 8 个参数，按 10 行一批写入
-  for (let i = 0; i < rows.length; i += 10) {
-    const chunk = rows.slice(i, i + 10);
-    const placeholders = chunk.map(() => "(?,?,?,?,?,?,?,?)").join(",");
-    await db
+  const now = nowTs();
+  const seq = Math.max(0, Math.floor(Number(body.seq ?? 0) || 0));
+  const done = body.done === true;
+  let requestId = Math.max(0, Math.floor(Number(body.request_id ?? 0) || 0));
+  if (!requestId) {
+    if (body.manual !== true) return c.json({ ok: true, accepted: 0, ignored: true });
+    if (!lines.length) return c.json({ ok: true, accepted: 0 });
+    const created = await db
       .prepare(
-        "INSERT INTO client_logs(user_id,machine,role,version,ts,level,msg,created_at)" +
-          ` VALUES ${placeholders}`,
+        "INSERT INTO log_requests(user_id,machine,role,hours,keyword,status,requested_at,expires_at,created_at)" +
+          " VALUES(?,?,?,24,'','uploading',?,?,?)",
       )
-      .bind(
-        ...chunk.flatMap((r) => [user.id, machine, r[3], r[4], r[0], r[1], r[2], createdAt]),
-      )
+      .bind(user.id, machine, role, now, tsPlusMinutes(120), now)
       .run();
+    requestId = Number(created.meta.last_row_id ?? 0);
   }
-  return c.json({ ok: true, accepted: rows.length });
+  const req = await db
+    .prepare("SELECT id, machine, status FROM log_requests WHERE user_id=? AND id=?")
+    .bind(user.id, requestId)
+    .first<{ id: number; machine: string; status: string }>();
+  if (!req) return c.json({ error: "日志请求不存在" }, 404);
+  if (req.machine !== machine) return c.json({ error: "日志请求不属于当前机器" }, 403);
+  if (req.status !== "pending" && req.status !== "uploading") {
+    return c.json({ error: "该日志请求已结束" }, 409);
+  }
+  const prefix = `logs-tmp/u${user.id}/${requestId}/`;
+  if (seq === 0) {
+    // 重试时先清掉上次可能残留的分片，避免重复日志
+    let cursor: string | undefined;
+    for (;;) {
+      const listed = await c.env.ASSETS.list({ prefix, cursor, limit: 1000 });
+      if (listed.objects.length) await c.env.ASSETS.delete(listed.objects.map((o) => o.key));
+      if (!listed.truncated) break;
+      cursor = listed.cursor;
+    }
+  }
+  if (lines.length) {
+    const key = `${prefix}${String(seq).padStart(4, "0")}-${randomToken(4)}.jsonl`;
+    await c.env.ASSETS.put(key, lines.map((l) => JSON.stringify(l)).join("\n"), {
+      httpMetadata: { contentType: "application/x-ndjson; charset=utf-8" },
+    });
+  }
+  const reset = seq === 0;
+  await db
+    .prepare(
+      "UPDATE log_requests SET parts=CASE WHEN ? THEN ? ELSE parts+? END," +
+        " lines=CASE WHEN ? THEN ? ELSE lines+? END, version=?, status=?," +
+        " uploaded_at=?, expires_at=? WHERE user_id=? AND id=?",
+    )
+    .bind(
+      reset ? 1 : 0,
+      lines.length ? 1 : 0,
+      lines.length ? 1 : 0,
+      reset ? 1 : 0,
+      lines.length,
+      lines.length,
+      version,
+      done ? "uploaded" : "uploading",
+      now,
+      tsPlusMinutes(120),
+      user.id,
+      requestId,
+    )
+    .run();
+  return c.json({ ok: true, accepted: lines.length, request_id: requestId });
 });
 
 // 临时诊断：确认 Workers AI 绑定与返回结构（验证后删除）
@@ -3426,9 +3476,44 @@ app.get("/package", async (c) => c.html(await viewPackage(c.env, c.get("user")))
 
 app.get("/manual", (c) => c.html(viewManual(c.get("user"))));
 
-app.get("/logs", async (c) => {
-  await cleanupOldLogs(c.env.DB);
-  return c.html(await viewLogs(c.env, c.get("user"), new URL(c.req.url).searchParams));
+app.get("/logs", async (c) =>
+  c.html(await viewLogs(c.env, c.get("user"), new URL(c.req.url).searchParams)),
+);
+
+/** 发起日志拉取请求：只写请求元数据，客户端下次状态上报时按需上传日志到 R2 临时目录。 */
+app.post("/logs", async (c) => {
+  const user = c.get("user");
+  const f = await formReader(c);
+  const action = f("action") || "request";
+  if (action === "request") {
+    const machine = f("machine").trim();
+    const role = f("role").trim() === "pull" ? "pull" : "publish";
+    const hours = Math.max(1, Math.min(Number(f("hours")) || 24, 168));
+    const keyword = f("keyword").trim().slice(0, 80);
+    if (!machine) return c.redirect("/logs?msg=" + encodeURIComponent("请选择要拉取日志的机器"), 303);
+    const owns = await c.env.DB.prepare("SELECT 1 AS x FROM clients WHERE user_id=? AND machine=?")
+      .bind(user.id, machine)
+      .first();
+    if (!owns) {
+      return c.redirect("/logs?msg=" + encodeURIComponent(`机器不存在：${machine}`), 303);
+    }
+    const now = nowTs();
+    await c.env.DB.prepare(
+      "INSERT INTO log_requests(user_id,machine,role,hours,keyword,status,requested_at,expires_at,created_at)" +
+        " VALUES(?,?,?,?,?,'pending',?,?,?)",
+    )
+      .bind(user.id, machine, role, hours, keyword, now, tsPlusMinutes(120), now)
+      .run();
+    await audit(c, "log_request", `machine:${machine}`, `role=${role || "any"} hours=${hours}`);
+    return c.redirect(
+      "/logs?msg=" +
+        encodeURIComponent(
+          "已提交拉取请求：客户端下次状态上报（默认约 5 分钟内）会自动上传所选时段日志，上传完成后点「分析并清理」。",
+        ),
+      303,
+    );
+  }
+  return c.redirect("/logs", 303);
 });
 
 // ---------------------------------------------------------------- 登录 / 设置 / 用户管理
@@ -4303,19 +4388,6 @@ const clampInt = (v: unknown): number => {
 };
 const clipText = (v: unknown, max: number): string => String(v ?? "").trim().slice(0, max);
 
-let lastLogCleanupAt = 0;
-/** 懒清理 7 天前的客户端日志（每小时最多一次，避免依赖 cron）。 */
-async function cleanupOldLogs(db: D1Database): Promise<void> {
-  const now = Date.now();
-  if (now - lastLogCleanupAt < 3600_000) return;
-  lastLogCleanupAt = now;
-  const cutoff = new Date(now + 8 * 3600_000 - 7 * 86400_000)
-    .toISOString()
-    .slice(0, 19)
-    .replace("T", " ");
-  await db.prepare("DELETE FROM client_logs WHERE ts < ?").bind(cutoff).run();
-}
-
 /** 客户端定期上报本机状态（必须带机器 Token，服务端记录来源 IP）。 */
 app.post("/client/report", async (c) => {
   const token = (c.req.header("x-api-token") ?? "").trim();
@@ -4348,6 +4420,7 @@ app.post("/client/report", async (c) => {
     })
     .filter((p) => p.name || p.url);
   const now = new Date().toISOString();
+  const clientRole = clipText(body.role, 16) || "publish";
   const cf = (c.req.raw as Request & { cf?: { country?: string; city?: string; colo?: string } }).cf;
   const lastCountry = clipText(cf?.country, 8);
   const lastCity = clipText(cf?.city, 80);
@@ -4375,7 +4448,7 @@ app.post("/client/report", async (c) => {
       clipText(body.last_publish_at, 32),
       now,
       JSON.stringify(pages).slice(0, 60000),
-      clipText(body.role, 16) || "publish",
+      clientRole,
       user.id,
       client.instance_id,
       ip,
@@ -4393,7 +4466,15 @@ app.post("/client/report", async (c) => {
     .bind(user.id, staleBefore)
     .run();
   await checkOfflineAlerts(c.env, user.id);
-  return c.json({ ok: true, machine });
+  // 顺带捎回待处理的日志拉取请求：客户端收到后才上传本地日志，平时不上传任何日志
+  const logRequest = await c.env.DB.prepare(
+    "SELECT id, role, hours, keyword FROM log_requests WHERE user_id=? AND machine=?" +
+      " AND status IN ('pending','uploading') AND role=? AND expires_at>?" +
+      " ORDER BY id DESC LIMIT 1",
+  )
+    .bind(user.id, machine, clientRole, tsPlusMinutes(0))
+    .first<{ id: number; role: string; hours: number; keyword: string }>();
+  return c.json({ ok: true, machine, log_request: logRequest ?? null });
 });
 
 app.get("/client/reports", async (c) => {

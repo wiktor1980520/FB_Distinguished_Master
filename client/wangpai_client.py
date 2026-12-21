@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.20"
+CLIENT_VERSION = "2026-12-21.21"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -1164,6 +1164,16 @@ CREATE TABLE IF NOT EXISTS fb_credentials(
   verify_state TEXT,
   verify_note TEXT
 );
+CREATE TABLE IF NOT EXISTS local_logs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT '',
+  machine TEXT NOT NULL DEFAULT '',
+  level TEXT NOT NULL DEFAULT 'info',
+  msg TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_local_logs_role_ts ON local_logs(role, ts);
 """
 
 
@@ -3665,14 +3675,13 @@ class App:
         self._profile_clone_lock = threading.Lock()
         self.policy: dict | None = None
         self._log_lock = threading.Lock()
-        self._log_upload_lock = threading.Lock()
+        self._log_request_lock = threading.Lock()
+        self._log_request_ids: set[int] = set()
         self._client_lock = threading.Lock()
         self._client_conflict = ""
         self._ensure_instance_id()
         self._log_ui_lines = 0
-        self._log_uploading = False
         self._auto_login_warned = False
-        self._log_clear_block_until = 0.0
         self._upload_rows: dict[str, dict] = {}
         self._hitlist_running = False
         self._hitlist_login_waiting = False
@@ -3707,7 +3716,8 @@ class App:
         if self.role == "pull":
             threading.Thread(target=self._auto_select_loop, daemon=True).start()
             threading.Thread(target=self._hitlist_loop, daemon=True).start()
-        threading.Thread(target=self._log_upload_loop, daemon=True).start()
+            # 选剧程序也定期上报状态，后台「运行日志」按需拉取日志时才能收到请求
+            threading.Thread(target=self._report_loop, daemon=True).start()
 
     def _migrate_browser_envs_startup(self) -> None:
         """升级后首次启动：给旧 FB 账号补全局 env_id，冻结旧指纹并把 aN 目录迁移到 browser_envs。"""
@@ -4140,9 +4150,9 @@ class App:
         bar.pack(fill="x", padx=8, pady=6)
         self.log_auto_clear_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
-            bar, text="超过 2000 行自动清屏（先上传）", variable=self.log_auto_clear_var
+            bar, text="超过 2000 行自动清屏（日志已存本地库）", variable=self.log_auto_clear_var
         ).pack(side="left", padx=(0, 12))
-        ttk.Button(bar, text="立即上传", command=self._upload_logs_clicked).pack(
+        ttk.Button(bar, text="上传最近日志分析", command=self._upload_logs_clicked).pack(
             side="left", padx=4
         )
         ttk.Button(bar, text="立即清屏", command=self._clear_logs_clicked).pack(
@@ -4151,7 +4161,7 @@ class App:
         ttk.Button(bar, text="打开日志目录", command=self._open_log_dir).pack(
             side="left", padx=4
         )
-        self.log_status_var = tk.StringVar(value="日志会先上传服务端，成功后才清屏")
+        self.log_status_var = tk.StringVar(value="日志实时写入本地数据库，仅在后台请求或手动上传时才上传分析")
         ttk.Label(bar, textvariable=self.log_status_var, foreground="#8b9bb0").pack(
             side="left", padx=12
         )
@@ -4469,33 +4479,37 @@ class App:
         self._run("重试上传", task)
 
     def log(self, msg: str) -> None:
-        """写界面队列 + 本地日志文件 + 待上传队列（同一条消息 60 秒内只记一次）。"""
+        """写界面队列 + 本地日志文件 + 本地数据库（全量详细；平时不上传服务端）。"""
         global APP_LOG
         if getattr(APP_LOG, "__self__", None) is not self:
             APP_LOG = self.log
-        # 服务端故障时同一个失败会每 10 秒重复一次，这里做抑制：
-        # 60 秒内同文案折叠为一条，满 50 次补一条汇总，避免刷爆本地日志和上传额度。
-        stamp = time.time()
-        state = self._log_dedupe.get(msg)
-        if state is not None and stamp - state[0] < 60:
-            count = state[1] + 1
-            self._log_dedupe[msg] = (state[0], count)
-            if count % 50:
-                return
-            msg = f"{msg}（近 60 秒重复 {count} 次）"
-        else:
-            if len(self._log_dedupe) > 200:
-                self._log_dedupe = {k: v for k, v in self._log_dedupe.items() if stamp - v[0] < 60}
-            self._log_dedupe[msg] = (stamp, 1)
-        line = f"{now_text()} {msg}"
+        ts = now_text()
+        line = f"{ts} {msg}"
         self.q.put(line)
+        machine = MACHINE_NAME
+        try:
+            var = getattr(self, "machine_var", None)
+            if var is not None:
+                machine = (str(var.get()) or MACHINE_NAME).strip() or MACHINE_NAME
+        except Exception:
+            machine = MACHINE_NAME
+        level = self._log_level(msg)
+        try:
+            conn = local_db()
+            try:
+                conn.execute(
+                    "INSERT INTO local_logs(ts,role,machine,level,msg,created_at) VALUES(?,?,?,?,?,?)",
+                    (ts, self.role, machine, level, msg, ts),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            pass
         try:
             LOG_DIR.mkdir(parents=True, exist_ok=True)
-            machine = str(getattr(self, "machine_var", None).get() if hasattr(self, "machine_var") else MACHINE_NAME)
-            machine = (machine or MACHINE_NAME).strip() or MACHINE_NAME
             day = time.strftime("%Y-%m-%d")
             path = LOG_DIR / f"{machine}-{self.role}-{day}.log"
-            pending = self._pending_log_path()
             with self._log_lock:
                 if path.exists() and path.stat().st_size > LOG_FILE_MAX_BYTES:
                     try:
@@ -4504,21 +4518,8 @@ class App:
                         pass
                 with path.open("a", encoding="utf-8") as f:
                     f.write(line + "\n")
-                with pending.open("a", encoding="utf-8") as f:
-                    f.write(line + "\n")
         except Exception:
             pass
-
-    def _pending_log_path(self) -> Path:
-        """每个程序各自一份待上传日志，避免发布/选剧程序共用 .state 时日志串台。"""
-        path = LOG_DIR / f"pending-{self.role}.jsonl"
-        # 旧版共用 pending.jsonl，交由发布程序接管，避免历史日志丢失
-        if self.role == "publish" and not path.exists() and LOG_PENDING.exists():
-            try:
-                LOG_PENDING.replace(path)
-            except OSError:
-                pass
-        return path
 
     def _drain_log(self) -> None:
         try:
@@ -4542,124 +4543,101 @@ class App:
             return "warn"
         return "info"
 
-    def _read_pending_logs(self) -> list[str]:
+    def _local_log_rows(self, role: str, hours: float, limit: int = 50000) -> list[dict]:
+        """从本机 SQLite 读取指定程序最近 N 小时的全量详细日志。"""
+        cutoff = time.strftime(
+            "%Y-%m-%d %H:%M:%S", time.localtime(time.time() - max(1.0, float(hours)) * 3600)
+        )
+        conn = local_db()
         try:
-            with self._pending_log_path().open("r", encoding="utf-8") as f:
-                return [line.rstrip("\n") for line in f if line.strip()]
-        except FileNotFoundError:
-            return []
+            rows = conn.execute(
+                "SELECT ts, level, msg FROM local_logs WHERE role=? AND ts>=? ORDER BY id LIMIT ?",
+                (role, cutoff, int(limit)),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [{"ts": r["ts"], "level": r["level"], "msg": r["msg"]} for r in rows]
+
+    def _post_log_chunks(self, lines: list[dict], role: str, request_id: int = 0,
+                         manual: bool = False) -> int:
+        """把日志按 400 行一批上传到服务端做临时分析，返回服务端请求 ID。"""
+        token = self._client_token()
+        chunks = [lines[i:i + 400] for i in range(0, len(lines), 400)] or [[]]
+        rid = int(request_id or 0)
+        for idx, chunk in enumerate(chunks):
+            payload = {
+                "role": role,
+                "version": CLIENT_VERSION,
+                "seq": idx,
+                "done": idx == len(chunks) - 1,
+                "lines": chunk,
+            }
+            if rid:
+                payload["request_id"] = rid
+            elif manual:
+                payload["manual"] = True
+            res = self._api_request("POST", "/api/client/logs", payload, token=token, timeout=30)
+            if not rid:
+                rid = int((res or {}).get("request_id") or 0)
+            if not rid:
+                raise RuntimeError("服务端未返回日志请求编号")
+        return rid
+
+    def _upload_logs_for_request(self, req: dict) -> None:
+        """响应服务端拉取请求：上传本地数据库里的日志片段，供服务端分析后立即清理。"""
+        rid = int(req.get("id") or 0)
+        if not rid:
+            return
+        role = str(req.get("role") or self.role)
+        try:
+            hours = float(req.get("hours") or 24)
         except Exception:
-            return []
-
-    def _rewrite_pending_logs(self, uploaded: int) -> None:
-        lines = self._read_pending_logs()
-        rest = lines[uploaded:]
-        target = self._pending_log_path()
-        tmp = target.with_suffix(".tmp")
+            hours = 24.0
         try:
-            with tmp.open("w", encoding="utf-8") as f:
-                for line in rest:
-                    f.write(line + "\n")
-            tmp.replace(target)
-        except Exception:
-            pass
-
-    def _upload_logs_sync(self, quiet: bool = False, errors_only: bool = False) -> bool:
-        with self._log_upload_lock:
-            return self._upload_logs_unlocked(quiet, errors_only)
-
-    def _upload_logs_unlocked(self, quiet: bool = False, errors_only: bool = False) -> bool:
-        lines = self._read_pending_logs()
-        if not lines:
-            return True
-        if errors_only:
-            # 自动上传只传警告/错误，普通 info 日志留在本地，减少服务端 D1 写入
-            selected = [
-                line for line in lines
-                if self._log_level(line[20:] if len(line) > 20 else line) in ("warn", "error")
-            ]
-            if not selected:
-                self._rewrite_pending_logs(len(lines))
-                return True
-        else:
-            selected = lines
-        try:
-            token = self._client_token()
+            lines = self._local_log_rows(role, hours)
+            self.log(
+                f"[日志] 收到服务端拉取请求 #{rid}（{role}，近 {hours:g} 小时），"
+                f"上传 {len(lines)} 行日志用于临时分析…"
+            )
+            self._post_log_chunks(lines, role, request_id=rid)
+            self.log(f"[日志] 请求 #{rid} 已上传，服务端分析后会立即删除 R2 临时文件")
         except Exception as exc:
-            if not quiet:
-                self.log_status_var.set(f"日志上传失败：{str(exc)[:80]}，已保留本地日志")
-            return False
-        sent = 0
-        try:
-            for i in range(0, len(selected), 400):
-                chunk = selected[i:i + 400]
-                payload = {
-                    "role": self.role,
-                    "version": CLIENT_VERSION,
-                    "lines": [
-                        {
-                            "ts": line[:19],
-                            "level": self._log_level(line[20:] if len(line) > 20 else line),
-                            "msg": line[20:] if len(line) > 20 else line,
-                        }
-                        for line in chunk
-                    ],
-                }
-                self._api_request("POST", "/api/client/logs", payload, token=token, timeout=25)
-                sent += len(chunk)
-            if errors_only:
-                # 过滤模式下已处理全部待上传行（info 行不上传，直接丢弃）
-                self._rewrite_pending_logs(len(lines))
-            elif sent:
-                self._rewrite_pending_logs(sent)
-            if not quiet:
-                self.log_status_var.set(f"已上传 {sent} 行日志")
-            return True
-        except Exception as exc:
-            if not quiet:
-                self.log_status_var.set(f"日志上传失败：{str(exc)[:80]}，已保留本地日志")
-            return False
+            with self._log_request_lock:
+                self._log_request_ids.discard(rid)
+            self.log(f"[日志] 请求 #{rid} 上传失败（下次上报会重试）：{str(exc).splitlines()[0][:150]}")
 
-    def _log_upload_loop(self) -> None:
-        while True:
-            time.sleep(300)
-            try:
-                if self._read_pending_logs():
-                    self._upload_logs_sync(quiet=True, errors_only=True)
-            except Exception:
-                pass
+    def _start_log_request(self, req: dict) -> None:
+        rid = int(req.get("id") or 0)
+        if not rid:
+            return
+        with self._log_request_lock:
+            if rid in self._log_request_ids:
+                return
+            self._log_request_ids.add(rid)
+        threading.Thread(target=self._upload_logs_for_request, args=(req,), daemon=True).start()
 
     def _upload_logs_clicked(self) -> None:
-        ok = self._upload_logs_sync()
-        if ok:
-            messagebox.showinfo("日志上传", "日志已上传服务端")
+        """手动上传最近 24 小时日志，服务端只在后台「运行日志」页分析并立即清理。"""
+
+        def task() -> None:
+            try:
+                lines = self._local_log_rows(self.role, 24)
+                rid = self._post_log_chunks(lines, self.role, manual=True)
+                self.log(f"[日志] 已手动上传最近 24 小时 {len(lines)} 行日志（请求 #{rid}）")
+                self.ui(lambda: messagebox.showinfo(
+                    "日志上传",
+                    "日志已上传服务端，可在后台「运行日志」查看分析；分析后临时文件会自动清理。",
+                ))
+            except Exception as exc:
+                self.ui(lambda: messagebox.showwarning("日志上传失败", str(exc)[:200]))
+
+        threading.Thread(target=task, daemon=True).start()
 
     def _clear_logs_clicked(self) -> None:
-        ok = self._upload_logs_sync()
-        if not ok:
-            messagebox.showwarning("日志未清空", "日志上传失败，已保留本地日志，请检查网络/Token 后重试。")
-            return
         self._clear_log_text()
 
     def _auto_clear_logs(self) -> None:
-        if self._log_uploading or time.time() < self._log_clear_block_until:
-            return
-        self._log_uploading = True
-
-        def task() -> None:
-            ok = self._upload_logs_sync(quiet=True)
-
-            def done() -> None:
-                self._log_uploading = False
-                if ok:
-                    self._clear_log_text()
-                else:
-                    self._log_clear_block_until = time.time() + 300
-                    self.log_status_var.set("自动清屏已跳过：日志上传失败，内容保留 5 分钟后重试")
-
-            self.ui(done)
-
-        threading.Thread(target=task, daemon=True).start()
+        self._clear_log_text()
 
     def _clear_log_text(self) -> None:
         self.log_text.configure(state="normal")
@@ -4951,8 +4929,11 @@ class App:
                 "last_publish_at": last_pub,
                 "pages": pages,
             }
-            self._api_request("POST", "/client/report", payload, timeout=8)
+            resp = self._api_request("POST", "/client/report", payload, timeout=8)
             self._report_error_logged = False
+            # 服务端拉取日志请求随状态上报下发，只有这时才上传本地日志
+            if isinstance(resp, dict) and isinstance(resp.get("log_request"), dict):
+                self._start_log_request(resp["log_request"])
         except Exception as exc:
             if not getattr(self, "_report_error_logged", False):
                 self._report_error_logged = True
@@ -7467,12 +7448,6 @@ class App:
         if self.busy:
             if not messagebox.askyesno("正在运行", "任务还在运行，确定退出？"):
                 return
-        try:
-            t = threading.Thread(target=self._upload_logs_sync, kwargs={"quiet": True}, daemon=True)
-            t.start()
-            t.join(3)
-        except Exception:
-            pass
         self.root.destroy()
 
     # ---------- 登录

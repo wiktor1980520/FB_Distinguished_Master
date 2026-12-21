@@ -2619,7 +2619,7 @@ export function viewManual(user: User): string {
           <tr><td>发布队列</td><td class="mono">/queue</td><td>为「账号 × 剧集」建计划、生成文案、发布或标记</td></tr>
           <tr><td>今日发布包</td><td class="mono">/package</td><td>集中下载视频、复制文案、打开 Facebook，用于人工补发与备份</td></tr>
           <tr><td>设置</td><td class="mono">/settings</td><td>API Token、发布策略、客户端机器凭证、邀请码与密码</td></tr>
-          <tr><td>运行日志</td><td class="mono">/logs</td><td>按机器与时间查看客户端运行日志，保留 30 天</td></tr>
+          <tr><td>运行日志</td><td class="mono">/logs</td><td>客户端日志全量存本地数据库，按需发起拉取到 R2 临时分析，分析后立即删除</td></tr>
           <tr><td>操作审计</td><td class="mono">/audit</td><td>关键操作留痕：策略、模板、账号计划、手动发布、机器凭证</td></tr>
           <tr><td>用户管理</td><td class="mono">/admin/users</td><td>仅管理员：创建/停用用户、重置密码、查看全局邀请码</td></tr>
           <tr><td>客户端下载</td><td class="mono">/download</td><td>选剧程序（拉取+上传素材）与发布程序（发布+日志）</td></tr>
@@ -2725,7 +2725,7 @@ export function viewManual(user: User): string {
         <li>发布时段按账号模板所选时区判断；不在时段内时任务接口返回 <span class="mono">outside_window</span>，客户端只上报状态，不领取任务。</li>
         <li>每日上限按账号统计当天已发布条数；新号判定依据账号创建时间，前 N 天内每天最多 N 条。</li>
         <li>连续失败达到阈值后账号自动暂停到冷却结束；任意一次发布成功即清零失败计数。</li>
-        <li>运行日志：客户端「运行日志」页支持自动清屏，清屏前会先上传服务端，上传失败则不清屏；服务端 <span class="mono">/logs</span> 可按机器、时间筛选，保留 30 天。</li>
+        <li>运行日志：客户端日志全量写入本机 SQLite 数据库，平时不上传；服务端 <span class="mono">/logs</span> 发起拉取请求后，客户端按所选时段上传到 R2 临时目录，点击「分析并清理」后立即删除临时文件，服务端数据库不保存日志正文。</li>
         <li>状态上报始终开启、不可关闭，上报间隔由策略控制（默认 300 秒）。</li>
       </ul>
 
@@ -3353,95 +3353,307 @@ ${note ? `<div class="card" style="border-color:var(--gold)">${e(note)}</div>` :
 }
 
 // ---------------------------------------------------------------- 运行日志
+interface LogRequestRow {
+  id: number;
+  user_id: number;
+  machine: string;
+  role: string;
+  hours: number;
+  keyword: string;
+  version: string;
+  status: string;
+  parts: number;
+  lines: number;
+  requested_at: string;
+  uploaded_at: string;
+  analyzed_at: string;
+  expires_at: string;
+  created_at: string;
+}
+
+interface LogLine {
+  ts: string;
+  level: string;
+  msg: string;
+}
+
+const LOG_REQUEST_STATUS: Record<string, string> = {
+  pending: "等待客户端上传",
+  uploading: "上传中",
+  uploaded: "已上传，待分析",
+  analyzed: "已分析并清理",
+  expired: "已过期并清理",
+};
+
+/** 删除 R2 指定前缀下的所有临时日志分片。 */
+async function deleteR2Prefix(bucket: R2Bucket, prefix: string): Promise<number> {
+  let removed = 0;
+  let cursor: string | undefined;
+  for (;;) {
+    const listed = await bucket.list({ prefix, cursor, limit: 1000 });
+    const keys = listed.objects.map((o) => o.key);
+    if (keys.length) {
+      await bucket.delete(keys);
+      removed += keys.length;
+    }
+    if (!listed.truncated) break;
+    cursor = listed.cursor;
+  }
+  return removed;
+}
+
+/** 读取本次请求上传到 R2 的临时日志分片并立即删除，返回解析后的日志行。 */
+async function takeTempLogLines(env: Env, userId: number, requestId: number): Promise<LogLine[]> {
+  const bucket = env.ASSETS;
+  const prefix = `logs-tmp/u${userId}/${requestId}/`;
+  const keys: string[] = [];
+  let cursor: string | undefined;
+  for (;;) {
+    const listed = await bucket.list({ prefix, cursor, limit: 1000 });
+    for (const obj of listed.objects) keys.push(obj.key);
+    if (!listed.truncated) break;
+    cursor = listed.cursor;
+  }
+  if (!keys.length) return [];
+  keys.sort();
+  const lines: LogLine[] = [];
+  for (const key of keys) {
+    const obj = await bucket.get(key);
+    if (!obj) continue;
+    const text = await obj.text();
+    for (const raw of text.split("\n")) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        const msg = String(parsed.msg ?? "");
+        if (!msg) continue;
+        lines.push({
+          ts: String(parsed.ts ?? ""),
+          level: String(parsed.level ?? "info").slice(0, 16),
+          msg,
+        });
+      } catch {
+        // 跳过无法解析的坏行
+      }
+    }
+  }
+  // 分析所需内容已全部在内存中，立即清理 R2 临时文件
+  for (let i = 0; i < keys.length; i += 500) {
+    await bucket.delete(keys.slice(i, i + 500));
+  }
+  return lines;
+}
+
+/** 分析某次拉取请求的临时日志并立即清理 R2 分片（用完即删）。 */
+async function renderLogAnalysis(env: Env, user: User, requestId: number): Promise<string> {
+  const req = await env.DB.prepare("SELECT * FROM log_requests WHERE user_id=? AND id=?")
+    .bind(user.id, requestId)
+    .first<LogRequestRow>();
+  if (!req) {
+    return page(
+      "日志分析",
+      "/logs",
+      `<div class="card"><h1>日志分析</h1><p class="muted">请求 #${requestId} 不存在。</p>` +
+        '<a class="btn" href="/logs">返回运行日志</a></div>',
+      user,
+    );
+  }
+  if (req.status === "pending" || req.status === "uploading") {
+    return page(
+      "日志分析",
+      "/logs",
+      `<div class="card"><h1>日志分析</h1><p class="muted">请求 #${req.id} 尚未上传完成` +
+        `（客户端每 5 分钟上报状态时会收到拉取请求并开始上传）。</p>` +
+        '<a class="btn" href="/logs">返回刷新</a></div>',
+      user,
+    );
+  }
+  if (req.status !== "uploaded") {
+    return page(
+      "日志分析",
+      "/logs",
+      `<div class="card"><h1>日志分析</h1><p class="muted">请求 #${req.id} 的临时日志已清理或已过期，` +
+        "如需再次查看请重新发起拉取请求。</p>" +
+        '<a class="btn" href="/logs">返回运行日志</a></div>',
+      user,
+    );
+  }
+  const lines = await takeTempLogLines(env, user.id, req.id);
+  const analyzedAt = nowTs();
+  await env.DB.prepare(
+    "UPDATE log_requests SET status='analyzed', analyzed_at=?, lines=? WHERE user_id=? AND id=?",
+  )
+    .bind(analyzedAt, lines.length, user.id, req.id)
+    .run();
+  if (!lines.length) {
+    return page(
+      "日志分析",
+      "/logs",
+      `<div class="card"><h1>日志分析</h1><p class="muted">请求 #${req.id} 没有读到临时日志片段` +
+        "（可能已过期或客户端所选时段无日志），临时目录已清理。</p>" +
+        '<a class="btn" href="/logs">返回运行日志</a></div>',
+      user,
+    );
+  }
+  const byLevel: Record<string, number> = {};
+  const repeat = new Map<string, { sample: string; count: number }>();
+  for (const line of lines) {
+    byLevel[line.level] = (byLevel[line.level] || 0) + 1;
+    const key = line.msg.replace(/\d+/g, "#").slice(0, 100);
+    const cur = repeat.get(key);
+    if (cur) cur.count += 1;
+    else repeat.set(key, { sample: line.msg.slice(0, 160), count: 1 });
+  }
+  const topRepeats = [...repeat.values()].sort((a, b) => b.count - a.count).slice(0, 12);
+  const keyword = (req.keyword || "").trim();
+  const kw = keyword.toLowerCase();
+  const matched = kw
+    ? lines.filter((l) => l.msg.toLowerCase().includes(kw) || l.ts.toLowerCase().includes(kw))
+    : lines;
+  const shown = matched.slice(-300).reverse();
+  const levelText =
+    Object.entries(byLevel)
+      .map(([k, v]) => `${k} ${v}`)
+      .join(" · ") || "—";
+  const repeatRows =
+    topRepeats
+      .map(
+        (r) =>
+          `<tr><td>${r.count}</td><td class="mono" style="white-space:pre-wrap;max-width:760px">${e(r.sample)}</td></tr>`,
+      )
+      .join("") || '<tr><td colspan="2" class="muted">—</td></tr>';
+  const lineRows =
+    shown
+      .map(
+        (l) =>
+          `<tr><td class="mono">${e(l.ts)}</td><td>${e(l.level)}</td>` +
+          `<td class="mono" style="white-space:pre-wrap;max-width:760px">${e(l.msg)}</td></tr>`,
+      )
+      .join("") || '<tr><td colspan="3" class="muted">没有符合条件的日志。</td></tr>';
+  const body = `
+${banner()}
+<h1>日志分析 · 请求 #${req.id}</h1>
+<div class="sub">
+  机器 <b class="mono">${e(req.machine)}</b> · 程序 ${e(req.role || "全部")} · 最近 ${e(String(req.hours))} 小时` +
+    ` · 版本 ${e(req.version || "—")} · 分析时间 ${e(analyzedAt)}<br>
+  <b>临时日志已从 R2 立即删除</b>，服务端数据库不保存日志正文；如需再次查看请重新发起拉取。
+</div>
+<div class="card">
+  <div class="formrow">
+    <div><label>总行数</label><div style="font-size:22px;font-weight:600">${lines.length}</div></div>
+    <div><label>各级别数量</label><div>${e(levelText)}</div></div>
+    <div><label>关键词筛选</label><div>${keyword ? `「${e(keyword)}」命中 ${matched.length} 条` : "未设置"}</div></div>
+  </div>
+  <div class="actions"><a class="btn" href="/logs">返回运行日志</a></div>
+</div>
+<div class="card nopad">
+  <div style="padding:10px 12px" class="muted">重复最多的日志（数字归一后聚合，Top 12）</div>
+  <table><thead><tr><th style="width:80px">次数</th><th>样例内容</th></tr></thead><tbody>${repeatRows}</tbody></table>
+</div>
+<div class="card nopad">
+  <div style="padding:10px 12px" class="muted">日志明细（按时间倒序展示最近 ${shown.length} 条${matched.length > shown.length ? "，共 " + matched.length + " 条" : ""}）</div>
+  <table><thead><tr><th style="width:170px">时间</th><th style="width:70px">级别</th><th>内容</th></tr></thead>
+  <tbody>${lineRows}</tbody></table>
+</div>
+`;
+  return page("日志分析", "/logs", body, user);
+}
+
 export async function viewLogs(
   env: Env,
   user: User,
   params: URLSearchParams,
 ): Promise<string> {
-  const machine = (params.get("machine") ?? "").trim();
-  const role = (params.get("role") ?? "").trim();
-  const date = (params.get("date") ?? "").trim();
-  const q = (params.get("q") ?? "").trim();
-  const pageNo = Math.max(1, Number.parseInt(params.get("page") ?? "1", 10) || 1);
-
-  const where = ["user_id=?"];
-  const binds: unknown[] = [user.id];
-  if (machine) {
-    where.push("machine=?");
-    binds.push(machine);
-  }
-  if (role) {
-    where.push("role=?");
-    binds.push(role);
-  }
-  if (/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-    where.push("substr(ts,1,10)=?");
-    binds.push(date);
-  }
-  if (q) {
-    where.push("msg LIKE ?");
-    binds.push(`%${q}%`);
-  }
-  const clause = where.join(" AND ");
-  const total = await env.DB.prepare(`SELECT COUNT(*) AS c FROM client_logs WHERE ${clause}`)
-    .bind(...binds)
-    .first<{ c: number }>();
-  const rows = await env.DB.prepare(
-    `SELECT machine,role,version,ts,level,msg FROM client_logs WHERE ${clause}` +
-      " ORDER BY id DESC LIMIT 200 OFFSET ?",
+  const msg = (params.get("msg") ?? "").trim();
+  const now = nowTs();
+  // 超时无人处理：清理 R2 临时分片并标记过期
+  const stale = await env.DB.prepare(
+    "SELECT id FROM log_requests WHERE user_id=? AND status IN ('pending','uploading','uploaded')" +
+      " AND expires_at<>'' AND expires_at<?",
   )
-    .bind(...binds, (pageNo - 1) * 200)
-    .all<{ machine: string; role: string; version: string; ts: string; level: string; msg: string }>();
+    .bind(user.id, now)
+    .all<{ id: number }>();
+  for (const row of stale.results) {
+    await deleteR2Prefix(env.ASSETS, `logs-tmp/u${user.id}/${row.id}/`);
+    await env.DB.prepare("UPDATE log_requests SET status='expired' WHERE user_id=? AND id=?")
+      .bind(user.id, row.id)
+      .run();
+  }
+  // 已结束请求的元数据保留 7 天
+  const oldCutoff = new Date(Date.now() + 8 * 3600_000 - 7 * 86400_000)
+    .toISOString()
+    .slice(0, 19)
+    .replace("T", " ");
+  await env.DB.prepare(
+    "DELETE FROM log_requests WHERE user_id=? AND status IN ('analyzed','expired') AND requested_at<?",
+  )
+    .bind(user.id, oldCutoff)
+    .run();
 
+  const requestId = Math.max(0, Math.floor(Number(params.get("request") ?? 0) || 0));
+  if (requestId) return renderLogAnalysis(env, user, requestId);
+
+  const machines = await env.DB.prepare("SELECT machine FROM clients WHERE user_id=? ORDER BY machine")
+    .bind(user.id)
+    .all<{ machine: string }>();
+  const requests = await env.DB.prepare(
+    "SELECT * FROM log_requests WHERE user_id=? ORDER BY id DESC LIMIT 20",
+  )
+    .bind(user.id)
+    .all<LogRequestRow>();
+  const machineOptions = machines.results
+    .map((m) => `<option value="${e(m.machine)}">${e(m.machine)}</option>`)
+    .join("");
+  const machineField = machineOptions
+    ? `<select name="machine" required>${machineOptions}</select>`
+    : '<input name="machine" required placeholder="当前没有在线机器记录，请填写机器名">';
   const trs =
-    rows.results
-      .map(
-        (r) =>
-          `<tr><td class="mono">${e(r.ts)}</td><td>${e(r.machine)}</td>` +
-          `<td>${e(r.role)}</td><td>${e(r.level)}</td>` +
-          `<td class="mono" style="white-space:pre-wrap;max-width:760px">${e(r.msg)}</td></tr>`,
-      )
-      .join("") || '<tr><td colspan="5" class="muted">没有符合条件的日志。</td></tr>';
-
-  const totalCount = total?.c ?? 0;
-  const pages = Math.max(1, Math.ceil(totalCount / 200));
-  const mk = (p: number) => {
-    const u = new URLSearchParams();
-    if (machine) u.set("machine", machine);
-    if (role) u.set("role", role);
-    if (date) u.set("date", date);
-    if (q) u.set("q", q);
-    u.set("page", String(p));
-    return u.toString();
-  };
+    requests.results
+      .map((r) => {
+        const st = LOG_REQUEST_STATUS[r.status] ?? r.status;
+        const action =
+          r.status === "uploaded"
+            ? `<a class="btn primary sm" href="/logs?request=${r.id}">分析并清理</a>`
+            : r.status === "analyzed"
+              ? `<span class="muted">已清理 ${e(r.analyzed_at)}</span>`
+              : r.status === "expired"
+                ? '<span class="muted">—</span>'
+                : '<span class="muted">等待客户端下次上报</span>';
+        return (
+          `<tr><td>#${r.id}</td><td class="mono">${e(r.machine)}</td><td>${e(r.role || "全部")}</td>` +
+          `<td>最近 ${e(String(r.hours))} 小时${r.keyword ? ` · 关键词「${e(r.keyword)}」` : ""}</td>` +
+          `<td>${e(st)}</td><td class="mono">${e(r.requested_at)}</td>` +
+          `<td class="mono">${e(r.uploaded_at || "—")}</td><td>${r.lines || 0}</td><td>${action}</td></tr>`
+        );
+      })
+      .join("") || '<tr><td colspan="9" class="muted">还没有拉取请求。</td></tr>';
 
   const body = `
 ${banner()}
 <h1>运行日志</h1>
-<div class="sub">客户端日志上传后保存在服务端，保留 30 天；共 ${totalCount} 条，当前第 ${pageNo}/${pages} 页。</div>
+<div class="sub">客户端日志全量保存在客户端本机 SQLite 数据库，平时不上传；服务端数据库不存储日志正文。
+需要排查时在这里发起拉取，客户端下次状态上报（约 5 分钟内）会按所选时段上传到 R2 临时目录，点「分析并清理」后立即删除临时文件。</div>
+${msg ? `<div class="card"><b>${e(msg)}</b></div>` : ""}
 <div class="card">
-  <form method="get" action="/logs">
+  <form method="post" action="/logs">
+    <input type="hidden" name="action" value="request">
     <div class="formrow">
-      <div><label>机器名</label><input name="machine" value="${e(machine)}" placeholder="DESKTOP-..."></div>
+      <div><label>机器</label>${machineField}</div>
       <div><label>程序</label><select name="role">
-        <option value="">全部</option>
-        <option value="publish"${role === "publish" ? " selected" : ""}>发布程序</option>
-        <option value="pull"${role === "pull" ? " selected" : ""}>选剧程序</option>
+        <option value="publish">发布程序</option>
+        <option value="pull">选剧程序</option>
       </select></div>
-      <div><label>日期</label><input name="date" type="date" value="${e(date)}"></div>
-      <div><label>关键词</label><input name="q" value="${e(q)}" placeholder="错误 / 任务 / 发布"></div>
+      <div><label>拉取最近（小时）</label><input name="hours" type="number" min="1" max="168" value="24"></div>
+      <div><label>分析关键词（可选）</label><input name="keyword" placeholder="留空查看全部统计"></div>
     </div>
-    <div class="actions"><button class="btn primary" type="submit">查询</button>
-      <a class="btn" href="/logs">重置</a></div>
+    <div class="actions"><button class="btn primary" type="submit">请求客户端上传日志</button></div>
   </form>
 </div>
 <div class="card nopad">
-  <table><thead><tr><th>时间</th><th>机器</th><th>程序</th><th>级别</th><th>内容</th></tr></thead>
+  <table><thead><tr><th>请求</th><th>机器</th><th>程序</th><th>范围</th><th>状态</th>
+    <th>请求时间</th><th>上传时间</th><th>行数</th><th>操作</th></tr></thead>
   <tbody>${trs}</tbody></table>
-</div>
-<div class="actions">
-  ${pageNo > 1 ? `<a class="btn sm" href="/logs?${mk(pageNo - 1)}">上一页</a>` : ""}
-  ${pageNo < pages ? `<a class="btn sm" href="/logs?${mk(pageNo + 1)}">下一页</a>` : ""}
 </div>
 `;
   return page("运行日志", "/logs", body, user);
