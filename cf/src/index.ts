@@ -3517,26 +3517,64 @@ app.post("/logs", async (c) => {
 });
 
 // ---------------------------------------------------------------- 登录 / 设置 / 用户管理
-app.get("/login", (c) => c.html(viewLogin()));
+/** Turnstile 站点 Key（公开）；未配置时不渲染验证组件。 */
+const turnstileSiteKey = (env: Env): string => (env.TURNSTILE_SITE_KEY ?? "").trim();
+
+/**
+ * 校验 Cloudflare Turnstile 人机验证 token。
+ * 未配置 TURNSTILE_SECRET_KEY 时直接放行，避免未启用时锁死后台；
+ * 已配置但校验失败（含网络异常）一律拒绝。
+ */
+async function verifyTurnstile(c: Ctx, token: string): Promise<boolean> {
+  const secret = (c.env.TURNSTILE_SECRET_KEY ?? "").trim();
+  if (!secret) return true;
+  if (!token) return false;
+  try {
+    const body = new URLSearchParams();
+    body.set("secret", secret);
+    body.set("response", token);
+    const ip = requestIp(c);
+    if (ip) body.set("remoteip", ip);
+    const res = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+      method: "POST",
+      body,
+    });
+    const data = (await res.json().catch(() => ({}))) as { success?: boolean };
+    return data.success === true;
+  } catch (err) {
+    console.error("turnstile verify failed", err);
+    return false;
+  }
+}
+
+app.get("/login", (c) => c.html(viewLogin(undefined, turnstileSiteKey(c.env))));
 
 app.post("/login", async (c) => {
   const f = await formReader(c);
+  const siteKey = turnstileSiteKey(c.env);
+  if (!(await verifyTurnstile(c, f("cf-turnstile-response")))) {
+    return c.html(viewLogin("人机验证失败，请重试", siteKey), 403);
+  }
   const email = f("email").trim().toLowerCase();
   const password = f("password");
   const user = await c.env.DB.prepare("SELECT * FROM users WHERE email=?")
     .bind(email)
     .first<User & { password_hash: string }>();
   if (!user || user.status !== "active" || !(await verifyPassword(password, user.password_hash))) {
-    return c.html(viewLogin("邮箱或密码不正确"), 401);
+    return c.html(viewLogin("邮箱或密码不正确", siteKey), 401);
   }
   setSessionCookie(c, await createSession(user.id, c.env));
   return c.redirect("/", 303);
 });
 
-app.get("/register", (c) => c.html(viewRegister()));
+app.get("/register", (c) => c.html(viewRegister(undefined, "", "", turnstileSiteKey(c.env))));
 
 app.post("/register", async (c) => {
   const f = await formReader(c);
+  const siteKey = turnstileSiteKey(c.env);
+  if (!(await verifyTurnstile(c, f("cf-turnstile-response")))) {
+    return c.html(viewRegister("人机验证失败，请重试", "", "", siteKey), 403);
+  }
   const invite = f("invite").trim().toUpperCase();
   const email = f("email").trim().toLowerCase();
   const name = f("name").trim().slice(0, 40);
@@ -3553,22 +3591,22 @@ app.post("/register", async (c) => {
     inviteOk = Boolean(owner);
   }
   if (!inviteOk) {
-    return c.html(viewRegister("邀请码不正确或已失效", email, name), 403);
+    return c.html(viewRegister("邀请码不正确或已失效", email, name, siteKey), 403);
   }
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    return c.html(viewRegister("请输入有效的邮箱地址", email, name), 400);
+    return c.html(viewRegister("请输入有效的邮箱地址", email, name, siteKey), 400);
   }
   if (password.length < 8) {
-    return c.html(viewRegister("密码至少需要 8 位", email, name), 400);
+    return c.html(viewRegister("密码至少需要 8 位", email, name, siteKey), 400);
   }
   if (password !== confirm) {
-    return c.html(viewRegister("两次输入的密码不一致", email, name), 400);
+    return c.html(viewRegister("两次输入的密码不一致", email, name, siteKey), 400);
   }
   const exists = await c.env.DB.prepare("SELECT id FROM users WHERE email=?")
     .bind(email)
     .first();
   if (exists) {
-    return c.html(viewRegister("该邮箱已注册，请直接登录", email, name), 409);
+    return c.html(viewRegister("该邮箱已注册，请直接登录", email, name, siteKey), 409);
   }
   try {
     const res = await c.env.DB.prepare(
@@ -3587,7 +3625,7 @@ app.post("/register", async (c) => {
     setSessionCookie(c, await createSession(Number(res.meta.last_row_id), c.env));
   } catch (err) {
     console.error("register failed", err);
-    return c.html(viewRegister("注册失败，请稍后重试", email, name), 500);
+    return c.html(viewRegister("注册失败，请稍后重试", email, name, siteKey), 500);
   }
   return c.redirect("/", 303);
 });

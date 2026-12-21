@@ -38,6 +38,8 @@ export interface Env {
   INVITE_CODE?: string;
   META_PAGE_ID?: string;
   META_PAGE_ACCESS_TOKEN?: string;
+  TURNSTILE_SITE_KEY?: string;
+  TURNSTILE_SECRET_KEY?: string;
   META_APP_ID?: string;
   META_APP_SECRET?: string;
   IG_BUSINESS_ACCOUNT_ID?: string;
@@ -2305,7 +2307,18 @@ export function viewDownload(): string {
 }
 
 // ---------------------------------------------------------------- 登录 / 账号 / 用户管理
-export function viewLogin(error?: string): string {
+/** Turnstile 人机验证组件：配置了站点 Key 才渲染，未配置时保持原有表单可用。 */
+function turnstileField(siteKey = ""): string {
+  const key = siteKey.trim();
+  if (!key) return "";
+  return (
+    `<div class="cf-turnstile" data-sitekey="${e(key)}" data-language="zh-cn"` +
+    ' style="margin:0 0 12px"></div>' +
+    '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>'
+  );
+}
+
+export function viewLogin(error?: string, siteKey = ""): string {
   const body = `
 <div class="card" style="max-width:420px;margin:60px auto">
   <h1 style="font-size:20px">登录分发后台</h1>
@@ -2316,6 +2329,7 @@ export function viewLogin(error?: string): string {
       <input name="email" type="email" required autocomplete="username" placeholder="admin@wp.local"></div>
     <div style="margin-bottom:14px"><label>密码</label>
       <input name="password" type="password" required autocomplete="current-password"></div>
+    ${turnstileField(siteKey)}
     <button class="btn primary" type="submit" style="width:100%">登录</button>
   </form>
   <div class="sub" style="margin:14px 0 0;font-size:12px">
@@ -2325,7 +2339,7 @@ export function viewLogin(error?: string): string {
   return page("登录", "", body, null);
 }
 
-export function viewRegister(error?: string, email = "", name = ""): string {
+export function viewRegister(error?: string, email = "", name = "", siteKey = ""): string {
   const body = `
 <div class="card" style="max-width:420px;margin:60px auto">
   <h1 style="font-size:20px">注册新用户</h1>
@@ -2343,6 +2357,7 @@ export function viewRegister(error?: string, email = "", name = ""): string {
       <input name="password" type="password" required minlength="8" autocomplete="new-password"></div>
     <div style="margin-bottom:14px"><label>确认密码</label>
       <input name="confirm" type="password" required minlength="8" autocomplete="new-password"></div>
+    ${turnstileField(siteKey)}
     <button class="btn primary" type="submit" style="width:100%">注册并登录</button>
   </form>
   <div class="sub" style="margin:14px 0 0;font-size:12px">
