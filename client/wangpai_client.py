@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.17"
+CLIENT_VERSION = "2026-12-21.18"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -9441,7 +9441,35 @@ class App:
         except Exception:
             pass
         composer.click(timeout=20000)
-        page.wait_for_timeout(2500)
+        # 慢网络下 dialog 壳会先出现、内容后到；等弹窗真正渲染出输入框或附件按钮，最多 45 秒
+        ready_at = time.time()
+        deadline = ready_at + 45
+        prepared = False
+        while time.time() < deadline:
+            try:
+                ready = page.evaluate(
+                    """() => {
+                      const list = document.querySelectorAll('div[role="dialog"]');
+                      const dlg = list.length ? list[list.length - 1] : null;
+                      if (!dlg) return false;
+                      const hasEditor = !!dlg.querySelector('div[contenteditable="true"]');
+                      const hasMedia = !!dlg.querySelector(
+                        '[aria-label*="hoto" i],[aria-label*="ideo" i],[aria-label*="Ảnh" i]'
+                      );
+                      return hasEditor || hasMedia;
+                    }"""
+                )
+            except Exception:
+                ready = False
+            if ready:
+                prepared = True
+                break
+            page.wait_for_timeout(500)
+        elapsed = round(time.time() - ready_at, 1)
+        if prepared:
+            self.log(f"[FB] 发帖弹窗就绪，耗时 {elapsed} 秒")
+        else:
+            self.log(f"[FB] 发帖弹窗 {elapsed} 秒内未渲染出内容，继续尝试查找控件")
         try:
             page.locator('div[role="dialog"]').last.wait_for(state="visible", timeout=15000)
         except Exception:
