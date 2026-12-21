@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.8"
+CLIENT_VERSION = "2026-12-21.9"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -8993,12 +8993,15 @@ class App:
                 page.reload(wait_until="domcontentloaded")
                 page.wait_for_timeout(6000)
         direct_fallback = False
-        if dialog is None and not saw_button:
-            # 主页 Reels 标签页没有入口时，直接打开 Reels 建立页（带 page_id）
+        if dialog is None:
+            # 入口没找到，或入口点不开弹窗时，都改用建立页直连（带 page_id）
             compose = page_reel_compose_url(account_url)
             if compose:
                 direct_fallback = True
-                self.log(f"[FB] Reels 标签页无入口，改用建立页直连：{compose}")
+                self.log(
+                    f"[FB] {'Reels 页入口未打开弹窗' if saw_button else 'Reels 标签页无入口'}，"
+                    f"改用建立页直连：{compose}"
+                )
                 try:
                     page.goto(fb_english_url(compose), wait_until="domcontentloaded", timeout=60000)
                 except Exception as exc:
