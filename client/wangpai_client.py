@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.21"
+CLIENT_VERSION = "2026-12-21.22"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -66,6 +66,7 @@ AUTO_SELECT_STATE_PATH = BASE_DIR / ".state" / "auto_select.json"
 HITLIST_CACHE_PATH = BASE_DIR / ".state" / "hitlist.json"
 LOG_DIR = BASE_DIR / ".state" / "logs"
 LOG_PENDING = LOG_DIR / "pending.jsonl"
+LOG_RETENTION_DAYS = 15  # 本地日志保留天数，超期在启动时和运行中定期直接删除
 LOG_UI_MAX_LINES = 2000
 LOG_FILE_MAX_BYTES = 2 * 1024 * 1024
 
@@ -2226,6 +2227,37 @@ def _migrate_local_db(conn: sqlite3.Connection) -> None:
         )
 
 
+def prune_local_logs(days: int = LOG_RETENTION_DAYS) -> None:
+    """清理超过保留天数的本地日志：SQLite 日志表 + 日志目录里的历史文件，过期直接删除。"""
+    cutoff = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - days * 86400))
+    try:
+        conn = local_db()
+        try:
+            conn.execute("DELETE FROM local_logs WHERE ts < ?", (cutoff,))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    try:
+        if LOG_DIR.exists():
+            before = time.time() - days * 86400
+            for path in LOG_DIR.iterdir():
+                if not path.is_file():
+                    continue
+                name = path.name.lower()
+                if not (name.endswith(".log") or name.endswith(".log.1")
+                        or name.endswith(".jsonl") or name.endswith(".tmp")):
+                    continue
+                try:
+                    if path.stat().st_mtime < before:
+                        path.unlink()
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
 def init_local_db() -> None:
     LOCAL_DB.parent.mkdir(parents=True, exist_ok=True)
     conn = local_db()
@@ -2233,6 +2265,7 @@ def init_local_db() -> None:
     _migrate_local_db(conn)
     conn.commit()
     conn.close()
+    prune_local_logs()
 
 
 def upsert_account_local(platform: str, name: str, page_url: str = "",
@@ -3681,6 +3714,7 @@ class App:
         self._client_conflict = ""
         self._ensure_instance_id()
         self._log_ui_lines = 0
+        self._log_prune_next_at = time.time() + 6 * 3600
         self._auto_login_warned = False
         self._upload_rows: dict[str, dict] = {}
         self._hitlist_running = False
@@ -4494,6 +4528,9 @@ class App:
         except Exception:
             machine = MACHINE_NAME
         level = self._log_level(msg)
+        if time.time() >= getattr(self, "_log_prune_next_at", 0.0):
+            self._log_prune_next_at = time.time() + 6 * 3600
+            prune_local_logs()
         try:
             conn = local_db()
             try:
