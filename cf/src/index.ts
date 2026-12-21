@@ -3527,7 +3527,8 @@ const turnstileSiteKey = (env: Env): string => (env.TURNSTILE_SITE_KEY ?? "").tr
  */
 async function verifyTurnstile(c: Ctx, token: string): Promise<boolean> {
   const secret = (c.env.TURNSTILE_SECRET_KEY ?? "").trim();
-  if (!secret) return true;
+  // 站点 Key 与服务端密钥需成对配置，缺任意一个时不启用，避免页面没渲染组件却强制校验
+  if (!secret || !turnstileSiteKey(c.env)) return true;
   if (!token) return false;
   try {
     const body = new URLSearchParams();
