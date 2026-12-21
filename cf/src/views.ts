@@ -983,6 +983,20 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
       fingerprint_json: string;
     }>();
   const envMap = new Map(envRows.results.map((row) => [row.account_id, row]));
+  const pagesByOwner = new Map<number, number>();
+  const nameById = new Map<number, string>();
+  for (const row of rows.results) {
+    nameById.set(row.id, row.name);
+    const ownerId = Number(row.source_account_id || 0);
+    if (row.platform !== "facebook_profile" && ownerId) {
+      pagesByOwner.set(ownerId, (pagesByOwner.get(ownerId) ?? 0) + 1);
+    }
+  }
+  const profCount = rows.results.filter((r) => r.platform === "facebook_profile").length;
+  const pageCount = rows.results.filter((r) => r.platform !== "facebook_profile").length;
+  const linkedCount = rows.results.filter(
+    (r) => r.platform !== "facebook_profile" && Number(r.source_account_id || 0) > 0,
+  ).length;
   const machineRows = await env.DB.prepare(
     "SELECT machine FROM clients WHERE user_id=? ORDER BY machine",
   )
@@ -1036,6 +1050,14 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
           `<div class="mono muted">浏览器自动发布 · ${e(r.machine || "待绑定")}</div>`;
       }
       const errText = [r.last_error, r.manual_note].filter(Boolean).join(" · ");
+      const ownerId = Number(r.source_account_id || 0);
+      const relCell =
+        r.platform === "facebook_profile"
+          ? `<div class="mono" style="font-size:12px">个人账号 · 名下主页 × ${pagesByOwner.get(r.id) ?? 0}</div>` +
+            '<div class="muted" style="font-size:11px">仅用于建页，不参与发布</div>'
+          : ownerId && nameById.get(ownerId)
+            ? `<div class="mono" style="font-size:12px">所属个人号：#${ownerId} ${e(nameById.get(ownerId) ?? "")}</div>`
+            : '<div class="muted" style="font-size:11px">所属个人号未关联 · 客户端同步后自动回填</div>';
 
       const actions: string[] = [];
       if (cred) {
@@ -1070,7 +1092,7 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
       );
 
       return (
-        `<tr><td>${platformBadge(r.platform)}</td><td><strong>${e(r.name)}</strong>` +
+        `<tr><td>${platformBadge(r.platform)}</td><td>${relCell}</td><td><strong>${e(r.name)}</strong>` +
         `<div class="muted mono">${e(r.handle ?? "")}</div></td>` +
         `<td class="mono">${e(machineShown || "-")}${envCell}</td>` +
         `<td>${authCell}</td>` +
@@ -1090,11 +1112,11 @@ ${banner()}
   <h1>主页账号</h1>
   <div class="actions"><a class="btn" href="/envs">浏览器环境</a><a class="btn primary" href="/accounts/import">导入 FB 账号</a></div>
 </div>
-<div class="sub">服务端导入的 FB 账号会加密保存并自动下发给在线客户端校验 Cookie、登记主页；校验失败或登录异常会转为「待人工处理」并停止分发。公共主页仍由绑定机器的客户端浏览器自动发布；个人账号只用于创建公共主页，不参与发布。每个账号 1 条独立短链，点击自动归因。</div>
+<div class="sub">个人账号 ${profCount} 个 · 公共主页 ${pageCount} 个 · 已关联所属个人号 ${linkedCount}/${pageCount}。服务端导入的 FB 账号会加密保存并自动下发给在线客户端校验 Cookie、登记主页；校验失败或登录异常会转为「待人工处理」并停止分发。公共主页仍由绑定机器的客户端浏览器自动发布；个人账号只用于创建公共主页，不参与发布。每个账号 1 条独立短链，点击自动归因。</div>
 ${msg ? `<div class="banner"><div><strong>${e(msg)}</strong></div></div>` : ""}
 <div class="card nopad">
-<table><thead><tr><th>平台</th><th>主页</th><th>机器</th><th>凭证 / 分发</th><th>链接</th><th>已发布</th><th>点击</th><th>状态</th><th>操作</th></tr></thead>
-<tbody>${trs || '<tr><td colspan="9" class="muted">还没有主页账号。可以点右上角「导入 FB 账号」从服务端导入，或在客户端登录后同步上报。</td></tr>'}</tbody></table>
+<table><thead><tr><th>平台</th><th>类型 / 关联</th><th>主页</th><th>机器</th><th>凭证 / 分发</th><th>链接</th><th>已发布</th><th>点击</th><th>状态</th><th>操作</th></tr></thead>
+<tbody>${trs || '<tr><td colspan="10" class="muted">还没有主页账号。可以点右上角「导入 FB 账号」从服务端导入，或在客户端登录后同步上报。</td></tr>'}</tbody></table>
 </div>
 `;
   return page("主页账号", "/accounts", body, user);

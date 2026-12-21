@@ -1664,6 +1664,53 @@ app.post("/api/agent/accounts/:id/cookie", async (c) => {
   return c.json({ ok: true, account_id: id });
 });
 
+/** 客户端回填「公共主页 → 所属个人号」关联：按主页链接把账号挂到个人号下。 */
+app.post("/api/agent/accounts/:id/pages", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请使用机器凭证访问" }, 401);
+  await touchClient(c, client);
+  const id = Number(c.req.param("id"));
+  if (!Number.isFinite(id)) return c.json({ error: "账号 ID 无效" }, 400);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    pages?: Array<{ name?: string; url?: string }>;
+  };
+  const db = c.env.DB;
+  const owner = await db
+    .prepare("SELECT id, platform FROM accounts WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<{ id: number; platform: string }>();
+  if (!owner) return c.json({ error: "账号不存在" }, 404);
+  if (owner.platform !== "facebook_profile") {
+    return c.json({ error: "只有个人账号可以关联名下主页" }, 400);
+  }
+  const pages = Array.isArray(body.pages) ? body.pages : [];
+  let linked = 0;
+  const missing: string[] = [];
+  for (const item of pages) {
+    const url = normalizeProfileUrl(item?.url ?? "");
+    if (!url) continue;
+    const target = await db
+      .prepare(
+        "SELECT id FROM accounts WHERE user_id=? AND platform IN ('facebook','facebook_page')" +
+          " AND lower(rtrim(COALESCE(page_url,''),'/'))=lower(rtrim(?,'/')) ORDER BY id LIMIT 1",
+      )
+      .bind(user.id, url)
+      .first<{ id: number }>();
+    if (!target || target.id === id) {
+      missing.push(url);
+      continue;
+    }
+    await db
+      .prepare("UPDATE accounts SET source_account_id=? WHERE user_id=? AND id=?")
+      .bind(id, user.id, target.id)
+      .run();
+    linked += 1;
+  }
+  await audit(c, "account_page_owner_backfill", `account:${id}`, `回填 ${linked} 个主页归属`);
+  return c.json({ ok: true, linked, missing });
+});
+
 /** 客户端人工登录后恢复账号：按 uid 找到服务端导入账号并重新激活。 */
 app.post("/api/agent/accounts/recover", async (c) => {
   const user = c.get("user");

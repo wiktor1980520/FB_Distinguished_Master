@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.13"
+CLIENT_VERSION = "2026-12-21.14"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -5073,7 +5073,65 @@ class App:
         if not urls:
             return 0, 0
         res = self._api_request("POST", "/api/agent/bind", {"page_urls": urls}, token=token)
+        if rows is None:
+            try:
+                self._sync_page_owners(token)
+            except Exception as exc:
+                self.log(f"[关联] 回填个人号名下主页失败：{exc}")
         return len(urls), int(res.get("bound") or 0)
+
+    def _sync_page_owners(self, token: str) -> None:
+        """逐个打开个人号环境读取名下主页，回填服务端「主页 → 所属个人号」关联。"""
+        from playwright.sync_api import sync_playwright
+
+        profiles = [
+            a for a in list_accounts_local()
+            if str(a.get("platform") or "") == "facebook_profile"
+            and str(a.get("page_url") or "").strip()
+            and int(a.get("server_account_id") or 0)
+        ]
+        if not profiles:
+            return
+        if not self._ensure_chromium_ui():
+            return
+        self.log(f"[关联] 开始回填个人号名下主页（{len(profiles)} 个个人号）…")
+        with sync_playwright() as p:
+            for acct in profiles:
+                name = str(acct.get("name") or "")
+                srv_id = int(acct.get("server_account_id") or 0)
+                try:
+                    env_dir = ensure_account_profile(acct, create=True)
+                    ctx = launch_fb_context(p, env_dir, acct, headless=True)
+                    try:
+                        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                        links = _managed_page_links(page)
+                    finally:
+                        try:
+                            ctx.close()
+                        except Exception:
+                            pass
+                except Exception as exc:
+                    self.log(f"[关联] 读取个人号「{name}」名下主页失败：{exc}")
+                    continue
+                if not links:
+                    self.log(f"[关联] 个人号「{name}」名下没有识别到主页")
+                    continue
+                payload = {
+                    "pages": [
+                        {"name": x.get("name") or "", "url": x.get("url") or ""}
+                        for x in links
+                    ]
+                }
+                try:
+                    resp = self._api_request(
+                        "POST", f"/api/agent/accounts/{srv_id}/pages", payload, token=token
+                    )
+                    self.log(
+                        f"[关联] 个人号「{name}」名下 {len(links)} 个主页，"
+                        f"服务端已关联 {int((resp or {}).get('linked') or 0)} 条"
+                    )
+                except Exception as exc:
+                    self.log(f"[关联] 上报个人号「{name}」名下主页失败：{exc}")
 
     def start_agent_sync(self) -> None:
         if self.busy:
