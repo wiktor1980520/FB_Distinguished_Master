@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.4"
+CLIENT_VERSION = "2026-12-21.5"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -8931,13 +8931,15 @@ class App:
 
         # 「下一頁 / Next」在上传完成前一直是禁用状态，慢网络要等更久
         wait_sec = 420 if slow else 240
+        # 新版建 Reel 弹窗的按钮是「繼續 / Continue」，老版是「下一頁 / Next」，两种都要认
+        next_labels = ("繼續", "继续", "Continue", "下一頁", "下一页", "下一步", "Next")
         for step in (1, 2):
             next_btn = None
             deadline = time.time() + wait_sec
             note_at = 0.0
             while time.time() < deadline:
                 dlg = page.locator('div[role="dialog"]').last
-                for text in ("下一頁", "下一页", "Next"):
+                for text in next_labels:
                     try:
                         cand = dlg.get_by_role("button", name=text)
                         for i in range(cand.count() - 1, -1, -1):
@@ -8960,6 +8962,12 @@ class App:
                     self.log(f"[FB] 等待 Reel 第 {step} 步就绪…窗口文案：{snippet}")
                 page.wait_for_timeout(2000)
             if next_btn is None:
+                # 有些新版流程点一次「繼續」就直接进编辑页，第二步没有按钮属正常
+                if self._first_visible(
+                    page, ['div[role="dialog"] div[contenteditable="true"]']
+                ) is not None:
+                    self.log(f"[FB] Reel 第 {step} 步无需点击，已进入编辑页")
+                    break
                 try:
                     snippet = re.sub(
                         r"\s+", " ", page.locator('div[role="dialog"]').last.inner_text()
@@ -8967,7 +8975,7 @@ class App:
                 except Exception:
                     snippet = ""
                 raise RuntimeError(
-                    f"Reel 第 {step} 步未找到可用的「下一頁」（已等 {wait_sec} 秒，"
+                    f"Reel 第 {step} 步未找到可用的「繼續/下一頁」按钮（已等 {wait_sec} 秒，"
                     f"通常是上传/转码没完成或主页被限制 Reels）。窗口文案样本：{snippet[:90]}"
                 )
             next_btn.click(timeout=20000)
