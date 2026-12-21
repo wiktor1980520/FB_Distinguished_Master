@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.1"
+CLIENT_VERSION = "2026-12-21.2"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -1307,6 +1307,49 @@ def fb_launch_options(key, headless: bool = False, fp: dict | None = None) -> tu
     return opts, script
 
 
+# 统一使用英文 Facebook 界面：识别文案和按钮只针对英文，减少多语言歧义导致的失败
+FB_UI_LOCALE = "en_US"
+
+
+def fb_english_url(url: str) -> str:
+    """给 Facebook 链接统一附加英文界面参数 locale=en_US（非 FB 链接原样返回）。"""
+    text = str(url or "").strip()
+    if not text or "facebook.com" not in text:
+        return text
+    try:
+        parts = urllib.parse.urlsplit(text)
+        pairs = [
+            (k, v)
+            for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+            if k != "locale"
+        ]
+        pairs.append(("locale", FB_UI_LOCALE))
+        return urllib.parse.urlunsplit(
+            (parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(pairs), parts.fragment)
+        )
+    except Exception:
+        return text
+
+
+def apply_fb_english(ctx) -> None:
+    """给浏览器环境写入英文界面 Cookie，保证后续打开的 FB 页面都是英文。"""
+    cookies = []
+    for domain in (".facebook.com", "www.facebook.com"):
+        cookies.append({
+            "name": "locale",
+            "value": FB_UI_LOCALE,
+            "domain": domain,
+            "path": "/",
+            "secure": True,
+            "httpOnly": False,
+            "sameSite": "None",
+        })
+    try:
+        ctx.add_cookies(cookies)
+    except Exception:
+        pass
+
+
 def launch_fb_context(p, env_dir, key, headless: bool = False):
     """以环境唯一指纹启动 FB 持久化浏览器；受管环境启动前先申请全平台租约。"""
     env_dir = Path(env_dir)
@@ -1324,6 +1367,7 @@ def launch_fb_context(p, env_dir, key, headless: bool = False):
         ctx.add_init_script(script)
     except Exception:
         pass
+    apply_fb_english(ctx)
     if lease:
         state = {"released": False}
 
@@ -2543,7 +2587,7 @@ def verify_imported_cookie(env_dir: Path, fp_key, uid: str, cookie: str,
                 ctx.add_cookies(cookies)
                 page = ctx.pages[0] if ctx.pages else ctx.new_page()
                 page.goto(
-                    f"https://www.facebook.com/profile.php?id={uid}",
+                    fb_english_url(f"https://www.facebook.com/profile.php?id={uid}"),
                     wait_until="domcontentloaded",
                     timeout=60000,
                 )
@@ -2957,7 +3001,7 @@ def _detect_managed_pages(page, personal_url: str = "") -> dict:
 def _detect_managed_pages_inner(page, personal_url: str = "") -> dict:
     """在当前 FB 登录态下检测账号名下的公共主页列表。"""
     page.goto(
-        "https://www.facebook.com/pages/?category=your_pages",
+        fb_english_url("https://www.facebook.com/pages/?category=your_pages"),
         wait_until="domcontentloaded",
         timeout=60000,
     )
@@ -3075,7 +3119,7 @@ def _is_bogus_fb_name(name: str) -> bool:
 def _managed_page_links(page) -> list:
     """返回当前账号管理的主页列表 [{name, url, id}]。"""
     page.goto(
-        "https://www.facebook.com/pages/?category=your_pages",
+        fb_english_url("https://www.facebook.com/pages/?category=your_pages"),
         wait_until="domcontentloaded",
         timeout=60000,
     )
@@ -3214,7 +3258,7 @@ def read_fb_profile(profile_dir: Path | None = None, log=print, fp_key=None) -> 
         ctx = launch_fb_context(p, env_dir, fp_key or Path(env_dir).name, headless=True)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         try:
-            page.goto("https://www.facebook.com/me", wait_until="domcontentloaded", timeout=60000)
+            page.goto(fb_english_url("https://www.facebook.com/me"), wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(3000)
             url = page.url
             title = page.title() or ""
@@ -5515,7 +5559,7 @@ class App:
                         page = None
                         try:
                             page = ctx.new_page()
-                            page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                            page.goto(fb_english_url(url), wait_until="domcontentloaded", timeout=60000)
                             page.wait_for_timeout(5000)
                             for _ in range(2):
                                 page.mouse.wheel(0, 900)
@@ -6103,7 +6147,7 @@ class App:
         """在新主页上复用剧集封面图设置头像和背景封面；失败只记录，不影响建页结果。"""
         notes = []
         try:
-            page.goto(page_url, wait_until="domcontentloaded", timeout=60000)
+            page.goto(fb_english_url(page_url), wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(5000)
         except Exception as exc:
             return f"打开主页失败：{exc}"
@@ -7007,9 +7051,11 @@ class App:
             return
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=False)
-            context = browser.new_context(user_agent=UA)
+            context = browser.new_context(user_agent=UA, locale="en-US",
+                                          extra_http_headers={"Accept-Language": "en-US,en;q=0.9"})
+            apply_fb_english(context)
             page = context.new_page()
-            page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
+            page.goto(fb_english_url(LOGIN_URL), wait_until="domcontentloaded", timeout=60000)
             self.log("[登录] 请在浏览器完成登录，然后回本窗口点【已登录，保存登录态】")
             self.ui(lambda: self.btn_confirm.configure(state="normal"))
             ok = self.login_event.wait(timeout=900)
@@ -7227,7 +7273,7 @@ class App:
                 p, env_dir, target if target else env_dir.name, headless=False
             )
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            page.goto("https://www.facebook.com/", wait_until="domcontentloaded", timeout=60000)
+            page.goto(fb_english_url("https://www.facebook.com/"), wait_until="domcontentloaded", timeout=60000)
             self.log("[FB] 请在弹出的浏览器登录 Facebook。登录完成后直接关闭浏览器窗口即可保存登录态并自动登记主页。")
             try:
                 while not page.is_closed():
@@ -7743,7 +7789,7 @@ class App:
         if not personal_url:
             return ""
         try:
-            page.goto(personal_url, wait_until="domcontentloaded", timeout=60000)
+            page.goto(fb_english_url(personal_url), wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(2500)
             title = page.title() or ""
             name = re.sub(r"^\(\d+\+?\)\s*", "", title).split("|")[0].strip()
@@ -7775,7 +7821,7 @@ class App:
     def _try_switch_to_personal(self, page, personal_url: str, personal_name: str = "") -> bool:
         """通过 FB 右上角头像菜单切回个人账号：优先按个人主页 id 匹配，其次按个人号名称匹配。"""
         try:
-            page.goto("https://www.facebook.com/", wait_until="domcontentloaded", timeout=60000)
+            page.goto(fb_english_url("https://www.facebook.com/"), wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(3000)
         except Exception:
             return False
@@ -7891,7 +7937,7 @@ class App:
         """打开建页表单并等到名称输入框出现；若入口不可用（主页身份），自动切回个人账号或等人工切回。"""
         def try_open() -> bool:
             try:
-                page.goto("https://www.facebook.com/pages/create",
+                page.goto(fb_english_url("https://www.facebook.com/pages/create"),
                           wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(3000)
             except Exception as exc:
@@ -8384,7 +8430,7 @@ class App:
             if i:
                 page.wait_for_timeout(6000)
             try:
-                page.goto(account_url, wait_until="domcontentloaded", timeout=60000)
+                page.goto(fb_english_url(account_url), wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(5000)
                 for _ in range(2):
                     page.mouse.wheel(0, 1200)
@@ -8415,7 +8461,7 @@ class App:
         sep = "&" if "?" in account_url else "?"
         for target in (account_url, f"{account_url}{sep}sk=reels_tab"):
             try:
-                page.goto(target, wait_until="domcontentloaded", timeout=60000)
+                page.goto(fb_english_url(target), wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(4500)
                 for _ in range(2):
                     page.mouse.wheel(0, 1200)
@@ -8675,7 +8721,7 @@ class App:
         """通过主页的「Reel」入口发布竖版短视频。"""
         account_url = post.get("account_page_url") or ""
         sep = "&" if "?" in account_url else "?"
-        page.goto(f"{account_url}{sep}sk=reels_tab", wait_until="domcontentloaded",
+        page.goto(fb_english_url(f"{account_url}{sep}sk=reels_tab"), wait_until="domcontentloaded",
                   timeout=60000)
         page.wait_for_timeout(6000)
         dialog = None
@@ -8707,7 +8753,7 @@ class App:
             if compose:
                 self.log(f"[FB] Reels 标签页无入口，改用建立页直连：{compose}")
                 try:
-                    page.goto(compose, wait_until="domcontentloaded", timeout=60000)
+                    page.goto(fb_english_url(compose), wait_until="domcontentloaded", timeout=60000)
                 except Exception as exc:
                     self.log(f"[FB] 打开 Reels 建立页失败：{exc}")
                 for _ in range(30):
@@ -8846,13 +8892,13 @@ class App:
 
     def _fb_post_one(self, page, post: dict, video: Path | None) -> None:
         target = post.get("account_page_url") or "https://www.facebook.com/"
-        page.goto(target, wait_until="domcontentloaded", timeout=60000)
+        page.goto(fb_english_url(target), wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(2500)
 
         composer = self._wait_composer(page, 20000)
         if composer is None:
             self.log("[FB] 个人主页未找到发布框，尝试从 Facebook 首页发布…")
-            page.goto("https://www.facebook.com/", wait_until="domcontentloaded", timeout=60000)
+            page.goto(fb_english_url("https://www.facebook.com/"), wait_until="domcontentloaded", timeout=60000)
             composer = self._wait_composer(page, 20000)
         if composer is None:
             raise RuntimeError("未找到发布框（What's on your mind / 在想些什麼）")
