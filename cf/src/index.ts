@@ -93,6 +93,15 @@ import {
   viewEpisodeDetail,
   viewEpisodes,
   viewHitlist,
+  AgentCustomer,
+  CloudPcWithUser,
+  GrantWithAgent,
+  OrderWithUser,
+  viewAdminAgents,
+  viewAdminCloudPcs,
+  viewAdminSubscriptions,
+  viewAgentPortal,
+  viewCloudPcs,
   viewLogin,
   viewLogs,
   viewManual,
@@ -101,8 +110,18 @@ import {
   viewQueue,
   viewRegister,
   viewSettings,
+  viewSubscription,
   viewUsers,
 } from "./views";
+import {
+  AgentGrantRow,
+  CloudComputerRow,
+  SubscriptionOrderRow,
+  effectiveSubscription,
+  makeOrderNo,
+  quoteOrder,
+  tsPlusMonths,
+} from "./subscriptions";
 
 const app = new Hono<{ Bindings: Env; Variables: { user: User; client?: ClientCred } }>();
 
@@ -2068,6 +2087,17 @@ app.get("/api/agent/jobs", async (c) => {
   if (!client) return c.json({ error: "请升级客户端，改用机器凭证领取任务" }, 401);
   const machine = client.machine;
   await touchClient(c, client);
+  // 普通用户与代理商必须拥有生效中的订阅授权才能领取发布任务；管理员不受限制
+  if (user.role !== "admin") {
+    const sub = await effectiveSubscription(c.env.DB, user.id);
+    if (!sub.active) {
+      return c.json({
+        jobs: [],
+        reason: "subscription_required",
+        message: "当前账号未授权或订阅已到期，请在「订阅授权」下单并等待管理员/代理商确认授权",
+      });
+    }
+  }
   // 计划生成不再每次轮询都跑：先用一次轻量查询判断是否真有账号计划缺任务，缺了才生成；
   // 策略同步自带 2 小时节流。两者都不再读 R2，避免高频轮询把 D1 额度打满。
   try {
@@ -3583,13 +3613,15 @@ app.post("/register", async (c) => {
   const confirm = f("confirm");
   const masterInvite = (c.env.INVITE_CODE ?? "").trim().toUpperCase();
   let inviteOk = Boolean(masterInvite) && invite === masterInvite;
+  let inviterId = 0;
   if (!inviteOk && invite) {
     const owner = await c.env.DB.prepare(
       "SELECT id FROM users WHERE invite_code=? AND status='active'",
     )
       .bind(invite)
-      .first();
+      .first<{ id: number }>();
     inviteOk = Boolean(owner);
+    if (owner) inviterId = Number(owner.id);
   }
   if (!inviteOk) {
     return c.html(viewRegister("邀请码不正确或已失效", email, name, siteKey), 403);
@@ -3611,7 +3643,8 @@ app.post("/register", async (c) => {
   }
   try {
     const res = await c.env.DB.prepare(
-      "INSERT INTO users(email,name,role,password_hash,api_token,status,created_at) VALUES(?,?,?,?,?,?,?)",
+      "INSERT INTO users(email,name,role,password_hash,api_token,status,created_at,invited_by)" +
+        " VALUES(?,?,?,?,?,?,?,?)",
     )
       .bind(
         email,
@@ -3621,9 +3654,12 @@ app.post("/register", async (c) => {
         randomToken(),
         "active",
         nowTs(),
+        inviterId,
       )
       .run();
-    setSessionCookie(c, await createSession(Number(res.meta.last_row_id), c.env));
+    const newUserId = Number(res.meta.last_row_id);
+    await assignInviteCode(c.env.DB, newUserId);
+    setSessionCookie(c, await createSession(newUserId, c.env));
   } catch (err) {
     console.error("register failed", err);
     return c.html(viewRegister("注册失败，请稍后重试", email, name, siteKey), 500);
@@ -3828,19 +3864,22 @@ app.post("/admin/users", async (c) => {
     .bind(email)
     .first<{ id: number }>();
   if (exists) return c.redirect("/admin/users", 303);
-  await c.env.DB.prepare(
+  const roleRaw = f("role").trim();
+  const role = roleRaw === "admin" ? "admin" : roleRaw === "agent" ? "agent" : "user";
+  const created = await c.env.DB.prepare(
     "INSERT INTO users(email,name,role,password_hash,api_token,status,created_at) VALUES(?,?,?,?,?,?,?)",
   )
     .bind(
       email,
       f("name").trim(),
-      f("role") === "admin" ? "admin" : "user",
+      role,
       await hashPassword(password),
       randomToken(),
       "active",
       nowTs(),
     )
     .run();
+  await assignInviteCode(c.env.DB, Number(created.meta.last_row_id));
   return c.redirect("/admin/users", 303);
 });
 
@@ -3868,6 +3907,409 @@ app.post("/admin/users/:id/password", async (c) => {
     .bind(await hashPassword(password), id)
     .run();
   return c.redirect("/admin/users", 303);
+});
+
+// ---------------------------------------------------------------- SaaS 订阅 / 代理商 / 云电脑
+const backWithMsg = (path: string, msg: string) =>
+  `${path}?msg=${encodeURIComponent(msg)}`;
+
+/** 读取云电脑记录并解密密码（只给本人或管理员查看）。 */
+async function loadCloudPcs(
+  env: Env,
+  where: string,
+  bind: unknown,
+): Promise<CloudPcWithUser[]> {
+  const rows = await env.DB.prepare(
+    "SELECT c.*, u.email AS user_email, u.name AS user_name FROM cloud_computers c" +
+      ` LEFT JOIN users u ON u.id=c.user_id WHERE ${where} ORDER BY c.id DESC LIMIT 200`,
+  )
+    .bind(bind)
+    .all<CloudComputerRow & { user_email?: string; user_name?: string }>();
+  const out: CloudPcWithUser[] = [];
+  for (const row of rows.results) {
+    let password = "";
+    try {
+      password = await decryptCred(env, row.password_enc);
+    } catch {
+      password = "（解密失败，请检查 CRED_KEY）";
+    }
+    out.push({ ...row, password });
+  }
+  return out;
+}
+
+app.get("/subscription", async (c) => {
+  const user = c.get("user");
+  const orders = await c.env.DB.prepare(
+    "SELECT o.*, ag.email AS agent_email FROM subscription_orders o" +
+      " LEFT JOIN users ag ON ag.id=o.agent_id WHERE o.user_id=? ORDER BY o.id DESC LIMIT 50",
+  )
+    .bind(user.id)
+    .all<OrderWithUser>();
+  const summary = await effectiveSubscription(c.env.DB, user.id);
+  return c.html(viewSubscription(user, orders.results, summary, c.req.query("msg") ?? ""));
+});
+
+app.post("/subscription/orders", async (c) => {
+  const user = c.get("user");
+  const f = await formReader(c);
+  const quote = quoteOrder(Number(f("machines") || 1), Number(f("cloud_pcs") || 0), Number(f("months") || 1));
+  const note = clipText(f("note"), 120);
+  const db = c.env.DB;
+  await db
+    .prepare(
+      "INSERT INTO subscription_orders(order_no,user_id,agent_id,source,machines,cloud_pcs,months," +
+        " cloud_monthly,software_monthly,monthly_amount,total_amount,status,note,created_at)" +
+        " VALUES(?,?,?,'platform',?,?,?,?,?,?,?,'pending',?,?)",
+    )
+    .bind(
+      makeOrderNo(),
+      user.id,
+      0,
+      quote.machines,
+      quote.cloudPcs,
+      quote.months,
+      quote.cloudMonthly,
+      quote.softwareMonthly,
+      quote.monthly,
+      quote.total,
+      note,
+      nowTs(),
+    )
+    .run();
+  await audit(c, "subscription_order", `user:${user.id}`, `${quote.machines}台/${quote.cloudPcs}云电脑/${quote.months}月`);
+  return c.redirect(
+    backWithMsg("/subscription", "订阅订单已生成，待管理员人工确认收款后授权生效"),
+    303,
+  );
+});
+
+app.post("/subscription/orders/:id/cancel", async (c) => {
+  const user = c.get("user");
+  const id = Number(c.req.param("id"));
+  if (Number.isFinite(id) && id > 0) {
+    await c.env.DB.prepare(
+      "UPDATE subscription_orders SET status='rejected', admin_note='用户取消' WHERE id=? AND user_id=? AND status='pending'",
+    )
+      .bind(id, user.id)
+      .run();
+  }
+  return c.redirect(backWithMsg("/subscription", "订单已取消"), 303);
+});
+
+app.get("/cloud-pcs", async (c) => {
+  const user = c.get("user");
+  const pcs = await loadCloudPcs(c.env, "c.user_id=?", user.id);
+  return c.html(viewCloudPcs(pcs, user, c.req.query("msg") ?? ""));
+});
+
+app.get("/agent", async (c) => {
+  const user = c.get("user");
+  if (user.role !== "agent" && user.role !== "admin") return c.redirect("/subscription", 303);
+  const db = c.env.DB;
+  const now = nowTs();
+  const grants = await db
+    .prepare("SELECT * FROM agent_grants WHERE agent_id=? ORDER BY id DESC LIMIT 100")
+    .bind(user.id)
+    .all<AgentGrantRow>();
+  const customerRows = await db
+    .prepare(
+      "SELECT u.id,u.email,u.name,u.created_at,u.invite_code," +
+        " COALESCE(SUM(CASE WHEN o.status='active' AND o.end_at>? THEN o.machines ELSE 0 END),0) AS machines," +
+        " COALESCE(SUM(CASE WHEN o.status='active' AND o.end_at>? THEN o.cloud_pcs ELSE 0 END),0) AS cloud_pcs," +
+        " COALESCE(MAX(CASE WHEN o.status='active' AND o.end_at>? THEN o.end_at ELSE '' END),'') AS expires_at," +
+        " SUM(CASE WHEN o.status='active' AND o.end_at>? THEN 1 ELSE 0 END) AS active_orders" +
+        " FROM users u LEFT JOIN subscription_orders o ON o.user_id=u.id" +
+        " WHERE u.invited_by=? GROUP BY u.id ORDER BY u.id DESC LIMIT 200",
+    )
+    .bind(now, now, now, now, user.id)
+    .all<{
+      id: number;
+      email: string;
+      name: string;
+      created_at: string;
+      invite_code: string;
+      machines: number;
+      cloud_pcs: number;
+      expires_at: string;
+      active_orders: number;
+    }>();
+  const customers: AgentCustomer[] = customerRows.results.map((r) => ({
+    id: r.id,
+    email: r.email,
+    name: r.name,
+    created_at: r.created_at,
+    invite_code: r.invite_code,
+    summary: {
+      active: Number(r.active_orders ?? 0) > 0,
+      machines: Number(r.machines ?? 0),
+      cloudPcs: Number(r.cloud_pcs ?? 0),
+      expiresAt: r.expires_at || "",
+      orderCount: Number(r.active_orders ?? 0),
+    },
+  }));
+  const orders = await db
+    .prepare(
+      "SELECT o.*, u.email AS user_email, u.name AS user_name FROM subscription_orders o" +
+        " LEFT JOIN users u ON u.id=o.user_id WHERE o.agent_id=? ORDER BY o.id DESC LIMIT 50",
+    )
+    .bind(user.id)
+    .all<OrderWithUser>();
+  return c.html(viewAgentPortal(user, grants.results, customers, orders.results, c.req.query("msg") ?? ""));
+});
+
+app.post("/agent/authorize", async (c) => {
+  const user = c.get("user");
+  if (user.role !== "agent" && user.role !== "admin") return c.redirect("/", 303);
+  const f = await formReader(c);
+  const grantId = Math.floor(Number(f("grant_id") || 0) || 0);
+  const customerId = Math.floor(Number(f("customer_id") || 0) || 0);
+  const machines = Math.max(1, Math.min(100, Math.floor(Number(f("machines") || 1) || 1)));
+  const cloudPcs = Math.max(0, Math.min(machines, Math.floor(Number(f("cloud_pcs") || 0) || 0)));
+  const note = clipText(f("note"), 120);
+  const db = c.env.DB;
+  const grant = await db
+    .prepare("SELECT * FROM agent_grants WHERE id=? AND agent_id=?")
+    .bind(grantId, user.id)
+    .first<AgentGrantRow>();
+  if (!grant) return c.redirect(backWithMsg("/agent", "授权批次不存在"), 303);
+  const customer = await db
+    .prepare("SELECT id,email,status FROM users WHERE id=? AND invited_by=?")
+    .bind(customerId, user.id)
+    .first<{ id: number; email: string; status: string }>();
+  if (!customer || customer.status !== "active") {
+    return c.redirect(backWithMsg("/agent", "只能授权给通过您的邀请码注册且已启用的客户"), 303);
+  }
+  if (grant.machines_total - grant.machines_used < machines) {
+    return c.redirect(backWithMsg("/agent", "该批次剩余授权台数不足"), 303);
+  }
+  if (grant.cloud_pcs_total - grant.cloud_pcs_used < cloudPcs) {
+    return c.redirect(backWithMsg("/agent", "该批次剩余云电脑台数不足"), 303);
+  }
+  const upd = await db
+    .prepare(
+      "UPDATE agent_grants SET machines_used=machines_used+?, cloud_pcs_used=cloud_pcs_used+?" +
+        " WHERE id=? AND agent_id=? AND machines_used+?<=machines_total AND cloud_pcs_used+?<=cloud_pcs_total",
+    )
+    .bind(machines, cloudPcs, grant.id, user.id, machines, cloudPcs)
+    .run();
+  if (!upd.meta.changes) return c.redirect(backWithMsg("/agent", "额度扣减失败，请刷新后重试"), 303);
+  const quote = quoteOrder(machines, cloudPcs, grant.months);
+  const now = nowTs();
+  const endAt = tsPlusMonths(grant.months);
+  try {
+    await db
+      .prepare(
+        "INSERT INTO subscription_orders(order_no,user_id,agent_id,grant_id,source,machines,cloud_pcs,months," +
+          " cloud_monthly,software_monthly,monthly_amount,total_amount,status,note,admin_note,created_at," +
+          " confirmed_at,confirmed_by,start_at,end_at)" +
+          " VALUES(?,?,?,?,'agent',?,?,?,?,?,?,?,'active',?,'代理商授权',?,?,?,?,?)",
+      )
+      .bind(
+        makeOrderNo(),
+        customer.id,
+        user.id,
+        grant.id,
+        quote.machines,
+        quote.cloudPcs,
+        quote.months,
+        quote.cloudMonthly,
+        quote.softwareMonthly,
+        quote.monthly,
+        quote.total,
+        note,
+        now,
+        now,
+        user.id,
+        now,
+        endAt,
+      )
+      .run();
+  } catch (err) {
+    await db
+      .prepare("UPDATE agent_grants SET machines_used=machines_used-?, cloud_pcs_used=cloud_pcs_used-? WHERE id=?")
+      .bind(machines, cloudPcs, grant.id)
+      .run();
+    throw err;
+  }
+  await audit(c, "agent_authorize", `customer:${customer.id}`, `${machines}台/${cloudPcs}云电脑/${grant.months}月`);
+  return c.redirect(
+    backWithMsg("/agent", `已授权客户 ${customer.email}：${machines} 台 / ${cloudPcs} 台云电脑 / ${grant.months} 个月`),
+    303,
+  );
+});
+
+app.get("/admin/subscriptions", async (c) => {
+  if (!isAdmin(c)) return c.redirect("/", 303);
+  const orders = await c.env.DB.prepare(
+    "SELECT o.*, u.email AS user_email, u.name AS user_name, ag.email AS agent_email" +
+      " FROM subscription_orders o LEFT JOIN users u ON u.id=o.user_id" +
+      " LEFT JOIN users ag ON ag.id=o.agent_id" +
+      " ORDER BY CASE o.status WHEN 'pending' THEN 0 ELSE 1 END, o.id DESC LIMIT 100",
+  ).all<OrderWithUser>();
+  return c.html(viewAdminSubscriptions(orders.results, c.get("user"), c.req.query("msg") ?? ""));
+});
+
+app.post("/admin/subscriptions/:id/confirm", async (c) => {
+  if (!isAdmin(c)) return c.redirect("/", 303);
+  const id = Number(c.req.param("id"));
+  const f = await formReader(c);
+  const note = clipText(f("admin_note"), 200);
+  const row = await c.env.DB.prepare("SELECT * FROM subscription_orders WHERE id=?")
+    .bind(id)
+    .first<SubscriptionOrderRow>();
+  if (!row) return c.redirect(backWithMsg("/admin/subscriptions", "订单不存在"), 303);
+  if (row.status !== "pending") {
+    return c.redirect(backWithMsg("/admin/subscriptions", "该订单不是待确认状态"), 303);
+  }
+  const now = nowTs();
+  const endAt = tsPlusMonths(row.months);
+  await c.env.DB.prepare(
+    "UPDATE subscription_orders SET status='active', admin_note=?, confirmed_at=?, confirmed_by=?," +
+      " start_at=?, end_at=? WHERE id=? AND status='pending'",
+  )
+    .bind(note, now, c.get("user").id, now, endAt, id)
+    .run();
+  await audit(c, "subscription_confirm", `order:${row.order_no}`, `user:${row.user_id} total=${row.total_amount}`);
+  return c.redirect(
+    backWithMsg(
+      "/admin/subscriptions",
+      row.cloud_pcs > 0
+        ? "已确认收款并授权生效；该订单含云电脑，请到「云电脑」页登记 IP / 账号 / 密码"
+        : "已确认收款并授权生效",
+    ),
+    303,
+  );
+});
+
+app.post("/admin/subscriptions/:id/reject", async (c) => {
+  if (!isAdmin(c)) return c.redirect("/", 303);
+  const id = Number(c.req.param("id"));
+  const f = await formReader(c);
+  const note = clipText(f("admin_note"), 200);
+  await c.env.DB.prepare(
+    "UPDATE subscription_orders SET status='rejected', admin_note=?, confirmed_at=?, confirmed_by=?" +
+      " WHERE id=? AND status='pending'",
+  )
+    .bind(note, nowTs(), c.get("user").id, id)
+    .run();
+  return c.redirect(backWithMsg("/admin/subscriptions", "已拒绝该订单"), 303);
+});
+
+app.get("/admin/agents", async (c) => {
+  if (!isAdmin(c)) return c.redirect("/", 303);
+  const db = c.env.DB;
+  const agents = await db
+    .prepare("SELECT id,email,name,role,api_token,invite_code,status,created_at FROM users WHERE role='agent' ORDER BY id")
+    .all<User>();
+  const grants = await db
+    .prepare(
+      "SELECT g.*, u.email AS agent_email, u.name AS agent_name FROM agent_grants g" +
+        " LEFT JOIN users u ON u.id=g.agent_id ORDER BY g.id DESC LIMIT 100",
+    )
+    .all<GrantWithAgent>();
+  const candidates = await db
+    .prepare(
+      "SELECT id,email,name,role,api_token,invite_code,status,created_at FROM users" +
+        " WHERE role='user' AND status='active' ORDER BY id",
+    )
+    .all<User>();
+  return c.html(
+    viewAdminAgents(agents.results, grants.results, candidates.results, c.get("user"), c.req.query("msg") ?? ""),
+  );
+});
+
+app.post("/admin/agents/grants", async (c) => {
+  if (!isAdmin(c)) return c.redirect("/", 303);
+  const f = await formReader(c);
+  const agentId = Math.floor(Number(f("agent_id") || 0) || 0);
+  const machinesTotal = Math.max(1, Math.min(1000, Math.floor(Number(f("machines_total") || 0) || 0)));
+  const cloudTotal = Math.max(0, Math.min(machinesTotal, Math.floor(Number(f("cloud_pcs_total") || 0) || 0)));
+  const months = Math.max(1, Math.min(36, Math.floor(Number(f("months") || 1) || 1)));
+  const agent = await c.env.DB.prepare("SELECT id,role,status FROM users WHERE id=?")
+    .bind(agentId)
+    .first<{ id: number; role: string; status: string }>();
+  if (!agent || agent.role !== "agent" || agent.status !== "active") {
+    return c.redirect(backWithMsg("/admin/agents", "请选择状态正常的代理商"), 303);
+  }
+  await c.env.DB.prepare(
+    "INSERT INTO agent_grants(agent_id,machines_total,cloud_pcs_total,months,note,created_by,created_at)" +
+      " VALUES(?,?,?,?,?,?,?)",
+  )
+    .bind(agentId, machinesTotal, cloudTotal, months, clipText(f("note"), 120), c.get("user").id, nowTs())
+    .run();
+  await audit(c, "agent_grant", `agent:${agentId}`, `${machinesTotal}台/${cloudTotal}云电脑/${months}月`);
+  return c.redirect(backWithMsg("/admin/agents", "批量授权已发放"), 303);
+});
+
+app.post("/admin/agents/promote", async (c) => {
+  if (!isAdmin(c)) return c.redirect("/", 303);
+  const f = await formReader(c);
+  const userId = Math.floor(Number(f("user_id") || 0) || 0);
+  const row = await c.env.DB.prepare("SELECT id,role,invite_code FROM users WHERE id=?")
+    .bind(userId)
+    .first<{ id: number; role: string; invite_code: string }>();
+  if (!row || row.role === "admin") {
+    return c.redirect(backWithMsg("/admin/agents", "该用户不能设为代理商"), 303);
+  }
+  await c.env.DB.prepare("UPDATE users SET role='agent' WHERE id=?").bind(userId).run();
+  if (!(row.invite_code || "").trim()) await assignInviteCode(c.env.DB, userId);
+  await audit(c, "agent_promote", `user:${userId}`, "");
+  return c.redirect(backWithMsg("/admin/agents", "已设为代理商"), 303);
+});
+
+app.get("/admin/cloud-pcs", async (c) => {
+  if (!isAdmin(c)) return c.redirect("/", 303);
+  const users = await c.env.DB.prepare(
+    "SELECT id,email,name,role,api_token,invite_code,status,created_at FROM users WHERE status='active' ORDER BY id",
+  ).all<User>();
+  const pcs = await loadCloudPcs(c.env, "1=1", 1);
+  return c.html(viewAdminCloudPcs(users.results, pcs, c.get("user"), c.req.query("msg") ?? ""));
+});
+
+app.post("/admin/cloud-pcs", async (c) => {
+  if (!isAdmin(c)) return c.redirect("/", 303);
+  const f = await formReader(c);
+  const userId = Math.floor(Number(f("user_id") || 0) || 0);
+  const ip = clipText(f("ip"), 80);
+  const username = clipText(f("username"), 80);
+  const password = f("password");
+  if (!userId || !ip || !username || !password) {
+    return c.redirect(backWithMsg("/admin/cloud-pcs", "请填写归属客户、IP、账号和密码"), 303);
+  }
+  const owner = await c.env.DB.prepare("SELECT id FROM users WHERE id=?").bind(userId).first();
+  if (!owner) return c.redirect(backWithMsg("/admin/cloud-pcs", "归属客户不存在"), 303);
+  const enc = await encryptCred(c.env, password);
+  const now = nowTs();
+  await c.env.DB.prepare(
+    "INSERT INTO cloud_computers(user_id,name,region,ip,username,password_enc,machine,status,note,created_at,updated_at)" +
+      " VALUES(?,?,?,?,?,?,?,'active',?,?,?)",
+  )
+    .bind(
+      userId,
+      clipText(f("name"), 60),
+      clipText(f("region"), 30) || "香港",
+      ip,
+      username,
+      enc,
+      clipText(f("machine"), 64),
+      clipText(f("note"), 120),
+      now,
+      now,
+    )
+    .run();
+  await audit(c, "cloud_pc_add", `user:${userId}`, ip);
+  return c.redirect(backWithMsg("/admin/cloud-pcs", "云电脑已保存"), 303);
+});
+
+app.post("/admin/cloud-pcs/:id/delete", async (c) => {
+  if (!isAdmin(c)) return c.redirect("/", 303);
+  const id = Math.floor(Number(c.req.param("id")) || 0);
+  if (id > 0) {
+    await c.env.DB.prepare("DELETE FROM cloud_computers WHERE id=?").bind(id).run();
+    await audit(c, "cloud_pc_delete", `id:${id}`, "");
+  }
+  return c.redirect(backWithMsg("/admin/cloud-pcs", "云电脑记录已删除"), 303);
 });
 
 // ---------------------------------------------------------------- 写操作

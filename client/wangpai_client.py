@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.24"
+CLIENT_VERSION = "2026-12-21.25"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -5730,9 +5730,19 @@ class App:
         self._agent_fail_streak = 0
         jobs = res.get("jobs") or []
         if not jobs:
-            if res.get("reason") == "outside_window":
+            reason = res.get("reason")
+            if reason == "outside_window":
                 self._agent_next_at = now + 300
                 self._note_outside_window()
+            elif reason == "subscription_required":
+                self._agent_next_at = now + 300
+                if now >= getattr(self, "_subscription_notice_next_at", 0.0):
+                    self._subscription_notice_next_at = now + 1800
+                    self.log(
+                        "[授权] "
+                        + str(res.get("message") or "当前账号未授权或订阅已到期，请联系管理员/代理商确认授权")
+                    )
+                self.set_status("工作流：未授权或订阅已到期")
             else:
                 self._agent_next_at = now + 300
             self.ui(self._update_agent_status)

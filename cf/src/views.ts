@@ -27,6 +27,42 @@ import {
 
 import type { User } from "./auth";
 import { hitSeriesKey, normalizeHitKey } from "./hitlist";
+import {
+  AgentGrantRow,
+  CloudComputerRow,
+  SubscriptionOrderRow,
+  SubscriptionSummary,
+  displayOrderStatus,
+  moneyText,
+  orderSourceLabel,
+  orderStatusLabel,
+} from "./subscriptions";
+
+export interface OrderWithUser extends SubscriptionOrderRow {
+  user_email?: string;
+  user_name?: string;
+  agent_email?: string;
+}
+
+export interface GrantWithAgent extends AgentGrantRow {
+  agent_email?: string;
+  agent_name?: string;
+}
+
+export interface CloudPcWithUser extends CloudComputerRow {
+  user_email?: string;
+  user_name?: string;
+  password?: string;
+}
+
+export interface AgentCustomer {
+  id: number;
+  email: string;
+  name: string;
+  created_at: string;
+  invite_code?: string;
+  summary: SubscriptionSummary;
+}
 
 export interface Env {
   DB: D1Database;
@@ -56,6 +92,8 @@ const NAV: Array<[string, string]> = [
   ["/episodes", "剧集素材"],
   ["/queue", "发布队列"],
   ["/package", "今日发布包"],
+  ["/subscription", "订阅授权"],
+  ["/cloud-pcs", "我的云电脑"],
   ["/logs", "运行日志"],
   ["/audit", "操作审计"],
   ["/manual", "操作手册"],
@@ -361,11 +399,20 @@ export function page(title: string, active: string, body: string, user?: User | 
     ([href, label]) =>
       `<a class="navlink${href === active ? " active" : ""}" href="${href}">${label}</a>`,
   ).join("");
+  const roleLinks =
+    user && user.role === "admin"
+      ? '<a class="navlink" href="/admin/users">用户</a>' +
+        '<a class="navlink" href="/admin/subscriptions">订阅订单</a>' +
+        '<a class="navlink" href="/admin/agents">代理商</a>' +
+        '<a class="navlink" href="/admin/cloud-pcs">云电脑</a>'
+      : user && user.role === "agent"
+        ? '<a class="navlink" href="/agent">代理中心</a>'
+        : "";
   const account = user
     ? `<div class="acct"><span class="tag">${e(user.name || user.email)}</span>` +
       `<a class="navlink" href="/download">客户端下载</a>` +
       `<a class="navlink" href="/settings">设置</a>` +
-      (user.role === "admin" ? '<a class="navlink" href="/admin/users">用户</a>' : "") +
+      roleLinks +
       '<form method="post" action="/logout" style="display:inline">' +
       '<button class="btn sm" type="submit">退出</button></form></div>'
     : "";
@@ -2525,7 +2572,7 @@ export function viewUsers(users: User[], me: User, inviteCode = ""): string {
       (u) =>
         `<tr><td>${u.id}</td><td><strong>${e(u.name || "-")}</strong>` +
         `<div class="muted mono">${e(u.email)}</div></td>` +
-        `<td>${u.role === "admin" ? '<span class="badge published">管理员</span>' : '<span class="badge planned">用户</span>'}</td>` +
+        `<td>${u.role === "admin" ? '<span class="badge published">管理员</span>' : u.role === "agent" ? '<span class="badge draft">代理商</span>' : '<span class="badge planned">用户</span>'}</td>` +
         `<td class="mono muted">${e(u.api_token.slice(0, 8))}…${e(u.api_token.slice(-4))}</td>` +
         `<td>${u.status === "active" ? '<span class="badge published">启用</span>' : '<span class="badge failed">停用</span>'}</td>` +
         `<td>${u.id === me.id ? '<span class="tag">当前账号</span>' :
@@ -2560,13 +2607,440 @@ export function viewUsers(users: User[], me: User, inviteCode = ""): string {
       <div><label>名称</label><input name="name" placeholder="运营 A"></div>
       <div><label>初始密码</label><input name="password" type="password" minlength="8" required></div>
       <div><label>角色</label><select name="role">
-        <option value="user">普通用户</option><option value="admin">管理员</option></select></div>
+        <option value="user">普通用户</option><option value="agent">代理商</option><option value="admin">管理员</option></select></div>
     </div>
     <div class="actions"><button class="btn primary" type="submit">创建用户</button>
       <span class="tag">创建后把 API Token 交给对方填进客户端</span></div>
   </form>
 </div>`;
   return page("用户管理", "/admin/users", body, me);
+}
+
+// ---------------------------------------------------------------- SaaS 订阅 / 代理 / 云电脑
+function orderStatusBadge(status: string): string {
+  const cls = status === "active" ? "published" : status === "pending" ? "planned" : "failed";
+  return `<span class="badge ${cls}">${e(orderStatusLabel(status))}</span>`;
+}
+
+export function viewSubscription(
+  user: User,
+  orders: OrderWithUser[],
+  summary: SubscriptionSummary,
+  msg = "",
+): string {
+  const now = nowTs();
+  const orderRows =
+    orders
+      .map((o) => {
+        const st = displayOrderStatus(o, now);
+        const canCancel = o.status === "pending";
+        const source = orderSourceLabel(o.source) + (o.agent_email ? `（${o.agent_email}）` : "");
+        const action = canCancel
+          ? `<form method="post" action="/subscription/orders/${o.id}/cancel" style="display:inline"` +
+            ' onsubmit="return confirm(\'确定取消这笔待确认订单？\')">' +
+            '<button class="btn sm" type="submit">取消</button></form>'
+          : '<span class="muted">—</span>';
+        return (
+          `<tr><td class="mono">${e(o.order_no)}</td><td>${e(source)}</td>` +
+          `<td>${o.machines} 台</td><td>${o.cloud_pcs} 台</td><td>${o.months} 个月</td>` +
+          `<td>${moneyText(o.monthly_amount)}<div class="muted" style="font-size:12px">` +
+          `云 ${moneyText(o.cloud_monthly)} + 软件 ${moneyText(o.software_monthly)}</div></td>` +
+          `<td><strong>${moneyText(o.total_amount)}</strong></td><td>${orderStatusBadge(st)}</td>` +
+          `<td class="mono">${e(o.created_at)}</td>` +
+          `<td class="mono">${e(o.start_at && o.end_at ? `${o.start_at.slice(0, 10)} ~ ${o.end_at.slice(0, 10)}` : "—")}</td>` +
+          `<td>${action}</td></tr>`
+        );
+      })
+      .join("") || '<tr><td colspan="10" class="muted">还没有订阅订单。</td></tr>';
+
+  const authCard = summary.active
+    ? `<div class="card"><h2>当前授权</h2>
+        <div class="tiles">
+          <div class="tile"><div class="k">授权机器</div><div class="v">${summary.machines} 台</div></div>
+          <div class="tile"><div class="k">云电脑</div><div class="v">${summary.cloudPcs} 台</div></div>
+          <div class="tile"><div class="k">有效期至</div><div class="v mono" style="font-size:16px">${e(summary.expiresAt.slice(0, 10))}</div></div>
+          <div class="tile"><div class="k">生效订单</div><div class="v">${summary.orderCount} 笔</div></div>
+        </div></div>`
+    : `<div class="card"><h2>当前授权</h2>
+        <div class="miss">当前没有生效中的订阅授权${user.role === "admin" ? "（管理员账号不受发布限制，此处仅作订单展示）" : "，客户端将无法领取发布任务；请先下单并由管理员人工确认收款授权"}。</div></div>`;
+
+  const body = `
+<h1>订阅授权</h1>
+<div class="sub">软件与云电脑均按月订阅；平台只生成订阅订单，收款和确认授权由人工处理，确认后授权立即生效。</div>
+${msg ? `<div class="card"><b>${e(msg)}</b></div>` : ""}
+${authCard}
+<div class="card">
+  <h2>资费标准</h2>
+  <div class="tiles">
+    <div class="tile"><div class="k">香港区域云电脑</div><div class="v">¥370 / 台 / 月</div></div>
+    <div class="tile"><div class="k">软件月使用费</div><div class="v">¥399 / 月（首台）</div></div>
+    <div class="tile"><div class="k">增加机器</div><div class="v">¥39.9 / 台 / 月</div></div>
+    <div class="tile"><div class="k">生效规则</div><div class="v" style="font-size:15px">人工确认后按自然月计算</div></div>
+  </div>
+  <div class="sub" style="margin-top:8px">个人账号、成品主页、技术服务不在平台内下单，按需线下处理。</div>
+</div>
+<div class="card">
+  <h2>新建订阅订单</h2>
+  <form method="post" action="/subscription/orders">
+    <div class="formrow">
+      <div><label>授权机器数（台）</label>
+        <input name="machines" type="number" min="1" max="100" value="3" required></div>
+      <div><label>香港云电脑（台，可不选）</label>
+        <input name="cloud_pcs" type="number" min="0" max="100" value="3"></div>
+      <div><label>订阅时长</label><select name="months">
+        <option value="1">1 个月</option><option value="3">3 个月</option>
+        <option value="6">6 个月</option><option value="12">12 个月</option>
+      </select></div>
+      <div><label>备注（可选）</label><input name="note" maxlength="120" placeholder="公司名 / 联系方式 / 需求说明"></div>
+    </div>
+    <div class="actions">
+      <button class="btn primary" type="submit">提交订阅订单</button>
+      <span id="quote-preview" class="tag"></span>
+    </div>
+    <div class="sub">云电脑台数不能超过授权机器数；提交后订单为「待收款确认」，联系管理员完成收款后由管理员点击确认授权。</div>
+  </form>
+</div>
+<div class="card nopad">
+  <div style="padding:10px 12px" class="muted">我的订阅订单</div>
+  <table><thead><tr><th>订单号</th><th>来源</th><th>授权机器</th><th>云电脑</th><th>时长</th>
+    <th>月费</th><th>总额</th><th>状态</th><th>提交时间</th><th>有效期</th><th>操作</th></tr></thead>
+  <tbody>${orderRows}</tbody></table>
+</div>
+<script>
+(function(){
+  var f=document.querySelector('form[action="/subscription/orders"]');
+  if(!f) return;
+  function num(name){var el=f.querySelector('[name="'+name+'"]');var v=parseInt(el&&el.value,10);return isFinite(v)?v:0;}
+  function calc(){
+    var n=Math.max(1,Math.min(100,num('machines')||1));
+    var pc=Math.max(0,Math.min(n,num('cloud_pcs')||0));
+    var m=Math.max(1,Math.min(36,num('months')||1));
+    var cloud=pc*370, soft=399+(n-1)*39.9, monthly=cloud+soft;
+    var el=document.getElementById('quote-preview');
+    if(el) el.textContent='预计：云电脑 ¥'+cloud.toFixed(2)+' + 软件 ¥'+soft.toFixed(2)+' = ¥'+monthly.toFixed(2)+'/月 × '+m+' 个月 = ¥'+(monthly*m).toFixed(2);
+  }
+  f.addEventListener('input',calc); f.addEventListener('change',calc); calc();
+})();
+</script>`;
+  return page("订阅授权", "/subscription", body, user);
+}
+
+export function viewCloudPcs(
+  pcs: CloudPcWithUser[],
+  user: User,
+  msg = "",
+): string {
+  const rows =
+    pcs
+      .map(
+        (p) =>
+          `<tr><td>${p.id}</td><td>${e(p.name || "—")}</td><td>${e(p.region || "香港")}</td>` +
+          `<td class="mono" style="user-select:all">${e(p.ip || "—")}</td>` +
+          `<td class="mono" style="user-select:all">${e(p.username || "—")}</td>` +
+          `<td class="mono" style="user-select:all">${e(p.password || "（未设置）")}</td>` +
+          `<td class="mono">${e(p.machine || "—")}</td>` +
+          `<td>${p.status === "active" ? '<span class="badge published">可用</span>' : '<span class="badge failed">停用</span>'}</td>` +
+          `<td>${e(p.note || "—")}</td><td class="mono">${e(p.created_at)}</td></tr>`,
+      )
+      .join("") || '<tr><td colspan="10" class="muted">暂无分配给您的云电脑。</td></tr>';
+  const body = `
+<h1>我的云电脑</h1>
+<div class="sub">这里显示管理员分配给当前账号的香港云电脑登录信息；密码在服务端加密存储，仅本页对您本人显示，请勿外泄。</div>
+${msg ? `<div class="card"><b>${e(msg)}</b></div>` : ""}
+<div class="card nopad">
+  <table><thead><tr><th>ID</th><th>名称</th><th>区域</th><th>IP</th><th>账号</th><th>密码</th>
+    <th>绑定机器名</th><th>状态</th><th>备注</th><th>分配时间</th></tr></thead>
+  <tbody>${rows}</tbody></table>
+</div>`;
+  return page("我的云电脑", "/cloud-pcs", body, user);
+}
+
+export function viewAgentPortal(
+  user: User,
+  grants: AgentGrantRow[],
+  customers: AgentCustomer[],
+  orders: OrderWithUser[],
+  msg = "",
+): string {
+  const grantRows =
+    grants
+      .map((g) => {
+        const mLeft = Math.max(0, g.machines_total - g.machines_used);
+        const cLeft = Math.max(0, g.cloud_pcs_total - g.cloud_pcs_used);
+        return (
+          `<tr><td>#${g.id}</td><td>${g.months} 个月</td>` +
+          `<td>${g.machines_used} / ${g.machines_total}<div class="muted" style="font-size:12px">剩余 ${mLeft} 台</div></td>` +
+          `<td>${g.cloud_pcs_used} / ${g.cloud_pcs_total}<div class="muted" style="font-size:12px">剩余 ${cLeft} 台</div></td>` +
+          `<td>${e(g.note || "—")}</td><td class="mono">${e(g.created_at)}</td></tr>`
+        );
+      })
+      .join("") || '<tr><td colspan="6" class="muted">还没有获得批量授权，请联系管理员发放。</td></tr>';
+  const grantOptions = grants
+    .filter((g) => g.machines_total - g.machines_used > 0)
+    .map((g) => {
+      const mLeft = Math.max(0, g.machines_total - g.machines_used);
+      const cLeft = Math.max(0, g.cloud_pcs_total - g.cloud_pcs_used);
+      return (
+        `<option value="${g.id}">批次 #${g.id} · ${g.months} 个月 · 剩余 ${mLeft} 台授权 / ${cLeft} 台云电脑` +
+        `${g.note ? ` · ${e(g.note)}` : ""}</option>`
+      );
+    })
+    .join("");
+  const customerRows =
+    customers
+      .map((c) => {
+        const s = c.summary;
+        const auth = s.active
+          ? `<span class="badge published">已授权</span> ${s.machines} 台 / ${s.cloudPcs} 云电脑<div class="muted" style="font-size:12px">至 ${e(s.expiresAt.slice(0, 10))}</div>`
+          : '<span class="badge planned">未授权</span>';
+        return (
+          `<tr><td>${c.id}</td><td><strong>${e(c.name || "-")}</strong><div class="muted mono">${e(c.email)}</div></td>` +
+          `<td class="mono">${e(c.created_at)}</td><td>${auth}</td></tr>`
+        );
+      })
+      .join("") || '<tr><td colspan="4" class="muted">还没有通过您的邀请码注册的客户。</td></tr>';
+  const customerOptions = customers
+    .map((c) => `<option value="${c.id}">${e(c.email)}${c.name ? `（${e(c.name)}）` : ""}</option>`)
+    .join("");
+  const orderRows =
+    orders
+      .map(
+        (o) =>
+          `<tr><td class="mono">${e(o.order_no)}</td><td>${e(o.user_email || o.user_name || `#${o.user_id}`)}</td>` +
+          `<td>${o.machines} 台 / ${o.cloud_pcs} 云电脑 / ${o.months} 个月</td>` +
+          `<td>${moneyText(o.total_amount)}</td><td>${orderStatusBadge(displayOrderStatus(o))}</td>` +
+          `<td class="mono">${e(o.end_at ? o.end_at.slice(0, 10) : "—")}</td><td class="mono">${e(o.created_at)}</td></tr>`,
+      )
+      .join("") || '<tr><td colspan="7" class="muted">还没有授权记录。</td></tr>';
+
+  const body = `
+<h1>代理中心</h1>
+<div class="sub">使用您的邀请码注册的客户会出现在下方；管理员发放批量授权后，您可以直接把授权台数与云电脑分配给这些客户，授权立即生效并生成订阅订单。</div>
+${msg ? `<div class="card"><b>${e(msg)}</b></div>` : ""}
+<div class="card">
+  <h2>我的邀请码</h2>
+  <div class="sub">客户注册时填写此邀请码即归属到您的名下。</div>
+  ${user.invite_code
+    ? `<div class="formrow"><div style="grid-column:1/3"><label>邀请码</label>
+        <input id="agent-invite-code" readonly value="${e(user.invite_code)}"></div>
+        <div><button class="btn" type="button" data-copy="agent-invite-code" data-label="复制邀请码">复制邀请码</button></div></div>`
+    : '<div class="miss">当前账号还没有邀请码，请到「设置」页生成。</div>'}
+</div>
+<div class="card">
+  <h2>批量授权客户</h2>
+  ${grantOptions && customerOptions
+    ? `<form method="post" action="/agent/authorize">
+        <div class="formrow">
+          <div style="grid-column:1/2"><label>授权批次</label><select name="grant_id" required>${grantOptions}</select></div>
+          <div><label>客户（我的邀请码注册）</label><select name="customer_id" required>${customerOptions}</select></div>
+          <div><label>授权机器数（台）</label><input name="machines" type="number" min="1" max="100" value="1" required></div>
+          <div><label>云电脑（台）</label><input name="cloud_pcs" type="number" min="0" max="100" value="0"></div>
+          <div><label>备注（可选）</label><input name="note" maxlength="120" placeholder="客户名称 / 合同号"></div>
+        </div>
+        <div class="actions"><button class="btn primary" type="submit">授权给客户</button>
+          <span class="tag">从所选批次扣减台数，授权月数按批次，立即生效</span></div>
+      </form>`
+    : `<div class="miss">${!grantOptions ? "暂无可用的批量授权额度，请联系管理员发放。" : "还没有邀请注册的客户，请先把邀请码发给客户注册。"}</div>`}
+</div>
+<div class="card nopad">
+  <div style="padding:10px 12px" class="muted">我的授权批次</div>
+  <table><thead><tr><th>批次</th><th>授权月数</th><th>授权台数（已用/总量）</th><th>云电脑（已用/总量）</th><th>备注</th><th>发放时间</th></tr></thead>
+  <tbody>${grantRows}</tbody></table>
+</div>
+<div class="card nopad">
+  <div style="padding:10px 12px" class="muted">我的邀请客户</div>
+  <table><thead><tr><th>客户ID</th><th>客户</th><th>注册时间</th><th>当前授权</th></tr></thead>
+  <tbody>${customerRows}</tbody></table>
+</div>
+<div class="card nopad">
+  <div style="padding:10px 12px" class="muted">最近授权订单</div>
+  <table><thead><tr><th>订单号</th><th>客户</th><th>授权内容</th><th>金额</th><th>状态</th><th>有效期至</th><th>时间</th></tr></thead>
+  <tbody>${orderRows}</tbody></table>
+</div>`;
+  return page("代理中心", "/agent", body, user);
+}
+
+export function viewAdminSubscriptions(
+  orders: OrderWithUser[],
+  me: User,
+  msg = "",
+): string {
+  const now = nowTs();
+  const rows =
+    orders
+      .map((o) => {
+        const st = displayOrderStatus(o, now);
+        const who = `${o.user_name || "-"}<div class="muted mono">${e(o.user_email || `#${o.user_id}`)}</div>`;
+        const source = orderSourceLabel(o.source) + (o.agent_email ? `（${o.agent_email}）` : "");
+        let action = '<span class="muted">—</span>';
+        if (o.status === "pending") {
+          action =
+            `<form method="post" action="/admin/subscriptions/${o.id}/confirm" style="display:inline">` +
+            '<input name="admin_note" placeholder="备注" style="width:90px;display:inline-block"> ' +
+            '<button class="btn primary sm" type="submit">确认收款并授权</button></form> ' +
+            `<form method="post" action="/admin/subscriptions/${o.id}/reject" style="display:inline">` +
+            '<button class="btn sm danger" type="submit">拒绝</button></form>';
+        }
+        return (
+          `<tr><td class="mono">${e(o.order_no)}<div class="muted">${e(o.created_at)}</div></td>` +
+          `<td>${who}</td><td>${e(source)}</td>` +
+          `<td>${o.machines} 台 / ${o.cloud_pcs} 云电脑 / ${o.months} 个月</td>` +
+          `<td><strong>${moneyText(o.total_amount)}</strong><div class="muted" style="font-size:12px">` +
+          `月费 ${moneyText(o.monthly_amount)}（云 ${moneyText(o.cloud_monthly)} + 软件 ${moneyText(o.software_monthly)}）</div></td>` +
+          `<td>${e(o.note || "—")}</td><td>${orderStatusBadge(st)}</td>` +
+          `<td class="mono">${e(o.start_at && o.end_at ? `${o.start_at.slice(0, 10)} ~ ${o.end_at.slice(0, 10)}` : "—")}</td>` +
+          `<td>${action}</td></tr>`
+        );
+      })
+      .join("") || '<tr><td colspan="8" class="muted">还没有订阅订单。</td></tr>';
+  const body = `
+<h1>订阅订单</h1>
+<div class="sub">客户在「订阅授权」提交订单后出现在这里；线下确认收款后点击「确认收款并授权」即生效。平台不接入在线支付。含云电脑的订单确认后，请到「云电脑」页登记 IP / 账号 / 密码。</div>
+${msg ? `<div class="card"><b>${e(msg)}</b></div>` : ""}
+<div class="card nopad">
+  <table><thead><tr><th>订单</th><th>客户</th><th>来源</th><th>授权内容</th><th>金额</th><th>客户备注</th><th>状态</th><th>有效期</th><th>操作</th></tr></thead>
+  <tbody>${rows}</tbody></table>
+</div>`;
+  return page("订阅订单", "/admin/subscriptions", body, me);
+}
+
+export function viewAdminAgents(
+  agents: User[],
+  grants: GrantWithAgent[],
+  candidates: User[],
+  me: User,
+  msg = "",
+): string {
+  const agentRows =
+    agents
+      .map(
+        (a) =>
+          `<tr><td>${a.id}</td><td><strong>${e(a.name || "-")}</strong><div class="muted mono">${e(a.email)}</div></td>` +
+          `<td class="mono">${e(a.invite_code || "未生成")}</td>` +
+          `<td>${a.status === "active" ? '<span class="badge published">启用</span>' : '<span class="badge failed">停用</span>'}</td></tr>`,
+      )
+      .join("") || '<tr><td colspan="4" class="muted">还没有代理商，可在下方把已有用户设为代理商或新建代理商账号。</td></tr>';
+  const agentOptions = agents
+    .filter((a) => a.status === "active")
+    .map((a) => `<option value="${a.id}">${e(a.email)}（${e(a.name || "未命名")}）</option>`)
+    .join("");
+  const candidateOptions = candidates
+    .map((u) => `<option value="${u.id}">${e(u.email)}（${e(u.name || "未命名")}）</option>`)
+    .join("");
+  const grantRows =
+    grants
+      .map((g) => {
+        const mLeft = Math.max(0, g.machines_total - g.machines_used);
+        const cLeft = Math.max(0, g.cloud_pcs_total - g.cloud_pcs_used);
+        return (
+          `<tr><td>#${g.id}</td><td>${e(g.agent_email || g.agent_name || `#${g.agent_id}`)}</td>` +
+          `<td>${g.months} 个月</td>` +
+          `<td>${g.machines_used} / ${g.machines_total}<div class="muted" style="font-size:12px">剩余 ${mLeft} 台</div></td>` +
+          `<td>${g.cloud_pcs_used} / ${g.cloud_pcs_total}<div class="muted" style="font-size:12px">剩余 ${cLeft} 台</div></td>` +
+          `<td>${e(g.note || "—")}</td><td class="mono">${e(g.created_at)}</td></tr>`
+        );
+      })
+      .join("") || '<tr><td colspan="7" class="muted">还没有发放过批量授权。</td></tr>';
+  const body = `
+<h1>代理商管理</h1>
+<div class="sub">给代理商发放「授权台数 + 云电脑台数 + 授权月数」的批量授权；代理商在代理中心把额度分配给用其邀请码注册的客户，分配后立即生成生效的订阅订单。代理商的邀请码在「用户管理 / 设置」中可见。</div>
+${msg ? `<div class="card"><b>${e(msg)}</b></div>` : ""}
+<div class="card nopad">
+  <div style="padding:10px 12px" class="muted">代理商列表</div>
+  <table><thead><tr><th>ID</th><th>代理商</th><th>邀请码</th><th>状态</th></tr></thead>
+  <tbody>${agentRows}</tbody></table>
+</div>
+<div class="card">
+  <h2>发放批量授权</h2>
+  ${agentOptions
+    ? `<form method="post" action="/admin/agents/grants">
+        <div class="formrow">
+          <div style="grid-column:1/2"><label>代理商</label><select name="agent_id" required>${agentOptions}</select></div>
+          <div><label>授权台数</label><input name="machines_total" type="number" min="1" max="1000" value="5" required></div>
+          <div><label>云电脑台数</label><input name="cloud_pcs_total" type="number" min="0" max="1000" value="5"></div>
+          <div><label>授权月数</label><select name="months">
+            <option value="1">1 个月</option><option value="3">3 个月</option>
+            <option value="6">6 个月</option><option value="12">12 个月</option>
+          </select></div>
+          <div><label>备注（可选）</label><input name="note" maxlength="120" placeholder="批次说明 / 合同号"></div>
+        </div>
+        <div class="actions"><button class="btn primary" type="submit">发放批量授权</button></div>
+      </form>`
+    : '<div class="miss">还没有代理商账号，请先在「用户」页创建角色为代理商的账号，或在下方把现有用户设为代理商。</div>'}
+</div>
+<div class="card">
+  <h2>把已有用户设为代理商</h2>
+  ${candidateOptions
+    ? `<form method="post" action="/admin/agents/promote">
+        <div class="formrow">
+          <div style="grid-column:1/2"><label>用户</label><select name="user_id" required>${candidateOptions}</select></div>
+          <div><button class="btn" type="submit">设为代理商</button></div>
+        </div>
+      </form>`
+    : '<div class="muted">没有可设置的用户。</div>'}
+</div>
+<div class="card nopad">
+  <div style="padding:10px 12px" class="muted">批量发放记录</div>
+  <table><thead><tr><th>批次</th><th>代理商</th><th>授权月数</th><th>授权台数（已用/总量）</th><th>云电脑（已用/总量）</th><th>备注</th><th>发放时间</th></tr></thead>
+  <tbody>${grantRows}</tbody></table>
+</div>`;
+  return page("代理商管理", "/admin/agents", body, me);
+}
+
+export function viewAdminCloudPcs(
+  users: User[],
+  pcs: CloudPcWithUser[],
+  me: User,
+  msg = "",
+): string {
+  const userOptions = users
+    .map((u) => `<option value="${u.id}">${e(u.email)}（${e(u.name || "未命名")}，#${u.id}）</option>`)
+    .join("");
+  const rows =
+    pcs
+      .map(
+        (p) =>
+          `<tr><td>${p.id}</td><td>${e(p.user_name || "-")}<div class="muted mono">${e(p.user_email || `#${p.user_id}`)}</div></td>` +
+          `<td>${e(p.name || "—")}<div class="muted">${e(p.region || "香港")}</div></td>` +
+          `<td class="mono" style="user-select:all">${e(p.ip || "—")}</td>` +
+          `<td class="mono" style="user-select:all">${e(p.username || "—")}</td>` +
+          `<td class="mono" style="user-select:all">${e(p.password || "（未设置）")}</td>` +
+          `<td class="mono">${e(p.machine || "—")}</td>` +
+          `<td>${p.status === "active" ? '<span class="badge published">可用</span>' : '<span class="badge failed">停用</span>'}</td>` +
+          `<td>${e(p.note || "—")}</td><td class="mono">${e(p.created_at)}</td>` +
+          `<td><form method="post" action="/admin/cloud-pcs/${p.id}/delete" style="display:inline"` +
+          ' onsubmit="return confirm(\'确定删除这台云电脑记录？\')"><button class="btn sm danger">删除</button></form></td></tr>',
+      )
+      .join("") || '<tr><td colspan="11" class="muted">还没有云电脑记录。</td></tr>';
+  const body = `
+<h1>云电脑管理</h1>
+<div class="sub">登记分配给客户的香港区域云电脑；密码在服务端用 CRED_KEY 加密保存，客户在「我的云电脑」页查看自己的 IP / 账号 / 密码。请仅在确认收款/授权后分配。</div>
+${msg ? `<div class="card"><b>${e(msg)}</b></div>` : ""}
+<div class="card">
+  <h2>新增云电脑</h2>
+  ${userOptions
+    ? `<form method="post" action="/admin/cloud-pcs">
+        <div class="formrow">
+          <div style="grid-column:1/2"><label>归属客户</label><select name="user_id" required>${userOptions}</select></div>
+          <div><label>名称（可选）</label><input name="name" maxlength="60" placeholder="客户A-云电脑1"></div>
+          <div><label>区域</label><input name="region" value="香港" maxlength="30"></div>
+          <div><label>IP</label><input name="ip" required maxlength="80" placeholder="1.2.3.4"></div>
+          <div><label>账号</label><input name="username" required maxlength="80" placeholder="Administrator"></div>
+          <div><label>密码</label><input name="password" type="text" required maxlength="200" autocomplete="off"></div>
+          <div><label>绑定机器名（可选）</label><input name="machine" maxlength="64" placeholder="DESKTOP-XXXX"></div>
+          <div><label>备注（可选）</label><input name="note" maxlength="120"></div>
+        </div>
+        <div class="actions"><button class="btn primary" type="submit">保存云电脑</button></div>
+      </form>`
+    : '<div class="muted">没有可用用户。</div>'}
+</div>
+<div class="card nopad">
+  <div style="padding:10px 12px" class="muted">全部云电脑</div>
+  <table><thead><tr><th>ID</th><th>归属客户</th><th>名称/区域</th><th>IP</th><th>账号</th><th>密码</th>
+    <th>绑定机器</th><th>状态</th><th>备注</th><th>创建时间</th><th>操作</th></tr></thead>
+  <tbody>${rows}</tbody></table>
+</div>`;
+  return page("云电脑管理", "/admin/cloud-pcs", body, me);
 }
 
 // ---------------------------------------------------------------- 操作手册 / 运营方案 / 养号规范
