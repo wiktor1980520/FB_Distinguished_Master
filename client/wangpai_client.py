@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.9"
+CLIENT_VERSION = "2026-12-21.10"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -8710,6 +8710,15 @@ class App:
             'div[role="button"]:has-text("在想什么")',
             'div[role="button"]:has-text("分享你的想法")',
             'div[role="button"]:has-text("分享您的想法")',
+            'div[role="button"]:has-text("分享想法")',
+            'div[role="button"]:has-text("分享貼文")',
+            'div[role="button"]:has-text("撰寫貼文")',
+            'div[role="button"]:has-text("發佈貼文")',
+            'div[role="button"]:has-text("建立貼文")',
+            'div[role="button"]:has-text("寫些什麼")',
+            'div[role="button"]:has-text("Share something")',
+            'div[role="button"]:has-text("Write something")',
+            'div[role="button"]:has-text("Create post")',
             'div[role="button"]:has-text("有什麼新鮮事")',
             'div[role="button"]:has-text("有什么新鲜事")',
             'div[role="button"]:has-text("What\'s on your mind")',
@@ -8721,8 +8730,9 @@ class App:
         loc = self._first_visible(page, patterns)
         if loc is not None:
             return loc
-        for text in ("在想些什麼", "在想什麼", "在想什么", "分享你的想法",
-                     "What's on your mind", "Create post"):
+        for text in ("在想些什麼", "在想什麼", "在想什么", "分享你的想法", "分享想法",
+                     "分享貼文", "撰寫貼文", "發佈貼文", "建立貼文", "寫些什麼",
+                     "What's on your mind", "Create post", "Share something"):
             try:
                 cand = page.get_by_text(text, exact=False)
                 for i in range(min(cand.count(), 6)):
@@ -9219,11 +9229,16 @@ class App:
 
         composer = self._wait_composer(page, 20000)
         if composer is None:
-            self.log("[FB] 个人主页未找到发布框，尝试从 Facebook 首页发布…")
-            page.goto(fb_english_url("https://www.facebook.com/"), wait_until="domcontentloaded", timeout=60000)
-            composer = self._wait_composer(page, 20000)
-        if composer is None:
-            raise RuntimeError("未找到发布框（What's on your mind / 在想些什麼）")
+            # 绝不改发到 facebook.com 首页：那里是个人号身份，会发错账号
+            sample = ""
+            try:
+                sample = re.sub(r"\s+", " ", page.inner_text("body"))[:160]
+            except Exception:
+                pass
+            self.log(f"[FB] 未找到主页发布框 · 页面文案样本：{sample}")
+            raise RuntimeError(
+                "未找到主页发布框（分享想法 / 在想些什麼 / Create post 都没匹配到）"
+            )
         try:
             composer.scroll_into_view_if_needed()
         except Exception:
