@@ -935,6 +935,11 @@ app.post("/api/accounts/upsert", async (c) => {
 
   let account: Account | null | undefined = existing;
   if (existing) {
+    // 主页链接被客户端当成「个人号」同步回来时，只补环境/链接，不要把主页名改成「FB 个人号 xxx」
+    const keepName =
+      platform === "facebook_profile" &&
+      existing.platform !== "facebook_profile" &&
+      Boolean((existing.name ?? "").trim());
     await db
       .prepare(
         "UPDATE accounts SET name=?, handle=?, page_url=?, external_id=?," +
@@ -943,7 +948,7 @@ app.post("/api/accounts/upsert", async (c) => {
           " WHERE user_id=? AND id=?",
       )
       .bind(
-        name || existing.name,
+        keepName ? existing.name : name || existing.name,
         handle || existing.handle || "",
         pageUrl || existing.page_url || "",
         externalId || existing.external_id || "",

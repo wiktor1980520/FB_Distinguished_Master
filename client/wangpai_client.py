@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.12"
+CLIENT_VERSION = "2026-12-21.13"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -9396,6 +9396,9 @@ class App:
         if video:
             attach = self._first_visible(page, [
                 'div[role="dialog"] [aria-label*="Photo/video" i]',
+                'div[role="dialog"] [aria-label*="Ảnh/Video" i]',
+                'div[role="dialog"] [aria-label*="Ảnh/video" i]',
+                'div[role="dialog"] [aria-label*="Thêm ảnh" i]',
                 'div[role="dialog"] [aria-label*="相片/影片"]',
                 'div[role="dialog"] [aria-label*="照片/影片"]',
                 'div[role="dialog"] [aria-label*="相片/视频"]',
