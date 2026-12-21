@@ -163,7 +163,8 @@ export function parseAccountRows(rows: AccountRow[]): ParseResult {
       continue;
     }
     const cookie = cookieRaw.trim();
-    if (!cookie.includes(`c_user=${uid}`) || !/(?:^|;\s*)xs=/.test(cookie)) {
+    // 允许不带 Cookie 导入：客户端会用账号密码 + 2FA 自动登录并回传登录态
+    if (cookie && (!cookie.includes(`c_user=${uid}`) || !/(?:^|;\s*)xs=/.test(cookie))) {
       errors.push({ line, reason: `Cookie 缺少 c_user/xs 或与 uid 不一致（尾号 ${tail}）` });
       continue;
     }
@@ -180,6 +181,13 @@ export function parseAccountRows(rows: AccountRow[]): ParseResult {
       warnings.push(`2FA 密钥长度为 ${twofaClean.length}（常见为 32 位）`);
     }
     if (!(email || "").includes("@")) warnings.push("邮箱格式不完整");
+    if (!cookie) {
+      warnings.push(
+        twofaClean
+          ? "未提供 Cookie，客户端将用账号密码 + 2FA 自动登录"
+          : "未提供 Cookie 且无 2FA 密钥，客户端自动登录可能需人工确认",
+      );
+    }
     records.push({ line, uid, password, twofa: twofaClean, cookie, email: (email || "").trim(), warnings });
   }
   return { records, errors };

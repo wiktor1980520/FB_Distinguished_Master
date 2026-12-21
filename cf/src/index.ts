@@ -1244,6 +1244,7 @@ const AUTH_ERROR_KINDS = new Set([
   "cookie_invalid",
   "banned",
   "twofa_required",
+  "needs_human",
   "manual",
 ]);
 const isAuthFailureText = (text: string): boolean => Boolean(text) && AUTH_FAIL_RE.test(text);
@@ -1392,7 +1393,8 @@ app.get("/api/agent/provision", async (c) => {
         decryptCred(c.env, cred.twofa_enc),
         decryptCred(c.env, cred.cookie_enc),
       ]);
-      if (!cookie) throw new Error("Cookie 为空");
+      // 没有 Cookie 时允许下发，由客户端用账号密码 + 2FA 自动登录获取登录态
+      if (!cookie && !password) throw new Error("Cookie 与密码都为空，无法下发");
       const env = await ensureBrowserEnv(
         db,
         user.id,

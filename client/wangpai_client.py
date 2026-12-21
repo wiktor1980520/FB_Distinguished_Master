@@ -12,6 +12,7 @@
   python wangpai_client.py
 """
 import hashlib
+import hmac
 import base64
 import ctypes
 import json
@@ -48,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.18"
+CLIENT_VERSION = "2026-12-21.19"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -2657,6 +2658,213 @@ def verify_imported_cookie(env_dir: Path, fp_key, uid: str, cookie: str,
                     pass
     except Exception as exc:
         return False, f"校验异常：{str(exc).splitlines()[0][:150]}"
+
+
+# ---------------------------------------------------------------- FB 自动登录取 Cookie
+_FB_AUTO_LOGIN_LAST = {"at": 0.0}
+FB_AUTO_LOGIN_GAP = 35  # 同一机器两次自动登录的最小间隔（秒），避免连续登录被风控
+_FB_LOGIN_ERR_RE = re.compile(
+    r"(password you(?:'ve| have)? entered is incorrect|incorrect password|wrong password|"
+    r"not connected to an account|isn't connected to an account|didn't match any account|"
+    r"密碼不正確|密码不正确|密碼錯誤|密码错误|帳號或密碼錯誤|账号或密码错误|"
+    r"找不到帳號|找不到账号|no account found)",
+    re.I,
+)
+_FB_TWOFA_RE = re.compile(
+    r"(two[-\s]?factor|authentication code|login code|security code|enter the code|"
+    r"confirm your identity|6[-\s]?digit|驗證碼|验证码|雙重驗證|双重验证)",
+    re.I,
+)
+_FB_CHECKPOINT_RE = re.compile(
+    r"(checkpoint|we need to confirm|unusual activity|account has been locked|"
+    r"we suspect|suspicious|帳號已鎖定|账号已锁定|我們需要確認|我们需要确认|協助我們確認|协助我们确认)",
+    re.I,
+)
+
+
+def _totp_code(secret: str) -> str:
+    """按 RFC 6238 用 2FA 密钥生成 6 位动态验证码（30 秒步长）。"""
+    key = re.sub(r"[\s-]", "", str(secret or "")).upper()
+    if not key:
+        return ""
+    key += "=" * ((8 - len(key) % 8) % 8)
+    try:
+        raw = base64.b32decode(key, casefold=True)
+    except Exception:
+        return ""
+    digest = hmac.new(raw, int(time.time() // 30).to_bytes(8, "big"), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF
+    return f"{code % 1000000:06d}"
+
+
+def auto_login_fb(env_dir: Path, fp_key, uid: str, login_id: str, password: str,
+                  twofa: str, log=print, headless: bool = True) -> str:
+    """用账号密码 + 2FA 自动登录 Facebook，返回最新 Cookie 字符串。
+
+    失败抛 RuntimeError，消息以分类前缀开头：needs_human| / invalid| / network|。
+    """
+    from playwright.sync_api import sync_playwright
+
+    uid = str(uid or "").strip()
+    account_name = str(login_id or "").strip()
+    pwd = str(password or "")
+    tail = uid[-4:] if uid else "----"
+    if not uid or not pwd:
+        raise RuntimeError("invalid|缺少账号或密码，无法自动登录")
+    if not account_name:
+        raise RuntimeError("needs_human|缺少登录邮箱/手机号，无法自动登录")
+    if not ensure_chromium(log):
+        raise RuntimeError("network|Chromium 未就绪，请先点「修复浏览器」")
+    gap = FB_AUTO_LOGIN_GAP - (time.time() - _FB_AUTO_LOGIN_LAST["at"])
+    if gap > 0:
+        log(f"[自动登录] 排队 {gap:.0f} 秒后再登录，避免同一机器连续登录触发风控")
+        time.sleep(gap)
+    _FB_AUTO_LOGIN_LAST["at"] = time.time()
+
+    def _visible(page, selectors: list):
+        for sel in selectors:
+            try:
+                loc = page.locator(sel).first
+                if loc.count() and loc.is_visible():
+                    return loc
+            except Exception:
+                continue
+        return None
+
+    def _click(page, selectors: list) -> bool:
+        loc = _visible(page, selectors)
+        if not loc:
+            return False
+        try:
+            loc.click(timeout=5000)
+            return True
+        except Exception:
+            return False
+
+    def _body(page) -> str:
+        try:
+            return page.locator("body").inner_text(timeout=3000) or ""
+        except Exception:
+            return ""
+
+    def _cookie(ctx) -> str:
+        try:
+            jar = ctx.cookies("https://www.facebook.com")
+        except Exception:
+            return ""
+        pairs: dict = {}
+        for ck in jar:
+            name = str(ck.get("name") or "")
+            domain = str(ck.get("domain") or "")
+            if name and domain.endswith("facebook.com"):
+                pairs[name] = str(ck.get("value") or "")
+        if pairs.get("c_user") != uid or not pairs.get("xs"):
+            return ""
+        return "; ".join(f"{k}={v}" for k, v in pairs.items())
+
+    twofa_sent = False
+    try:
+        with sync_playwright() as p:
+            ctx = launch_fb_context(p, env_dir, fp_key, headless=headless)
+            try:
+                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                log(f"[自动登录] uid 尾号 {tail} 打开登录页…")
+                page.goto(
+                    fb_english_url("https://m.facebook.com/login"),
+                    wait_until="domcontentloaded",
+                    timeout=60000,
+                )
+                page.wait_for_timeout(1500)
+                reused = _cookie(ctx)
+                if reused:
+                    log(f"[自动登录] uid 尾号 {tail} 环境里已有有效登录态，直接复用")
+                    return reused
+                email_box = _visible(page, [
+                    'input[name="email"]', "#m_login_email", "#email",
+                    'input[type="email"]', 'input[name="username"]',
+                ])
+                pass_box = _visible(page, [
+                    'input[name="pass"]', "#m_login_password", "#pass",
+                    'input[type="password"]',
+                ])
+                if not email_box or not pass_box:
+                    raise RuntimeError("needs_human|未找到登录表单（页面可能要求安全验证），需人工处理")
+                email_box.fill(account_name)
+                pass_box.fill(pwd)
+                if not _click(page, [
+                    'button[name="login"]', 'input[name="login"]',
+                    'button[type="submit"]', 'input[type="submit"]',
+                    'button:has-text("Log in")', 'button:has-text("Log In")',
+                ]):
+                    try:
+                        pass_box.press("Enter")
+                    except Exception:
+                        pass
+                log(f"[自动登录] uid 尾号 {tail} 已提交账号密码，等待登录结果…")
+                deadline = time.time() + 60
+                while time.time() < deadline:
+                    page.wait_for_timeout(1200)
+                    cookie = _cookie(ctx)
+                    if cookie:
+                        log(f"[自动登录] uid 尾号 {tail} 登录成功，已取到 c_user/xs")
+                        return cookie
+                    low_url = (page.url or "").lower()
+                    text = _body(page)
+                    need_twofa = ("two_step" in low_url) or (
+                        bool(_FB_TWOFA_RE.search(text))
+                        and bool(_visible(page, [
+                            'input[name="approvals_code"]', 'input[name="code"]',
+                            'input[autocomplete="one-time-code"]', 'input[type="tel"]',
+                        ]))
+                    )
+                    if need_twofa:
+                        if twofa_sent:
+                            # 2FA 后常见「信任此设备」页，点继续/以后再说即可放行
+                            _click(page, [
+                                'button:has-text("Continue")', 'button:has-text("Next")',
+                                'button:has-text("Done")', 'button:has-text("Not Now")',
+                                'a:has-text("Continue")',
+                            ])
+                            page.wait_for_timeout(1500)
+                            continue
+                        secret = (twofa or "").strip()
+                        if not secret:
+                            raise RuntimeError("needs_human|账号要求 2FA 验证码，但没有可用的 2FA 密钥")
+                        code = _totp_code(secret)
+                        if not code:
+                            raise RuntimeError("needs_human|2FA 密钥无法解析，请人工确认")
+                        code_box = _visible(page, [
+                            'input[name="approvals_code"]', 'input[name="code"]',
+                            'input[autocomplete="one-time-code"]', 'input[type="tel"]',
+                            'input[type="text"]',
+                        ])
+                        if not code_box:
+                            raise RuntimeError("needs_human|未找到 2FA 输入框，需人工处理")
+                        code_box.fill(code)
+                        _click(page, [
+                            'button[type="submit"]', 'input[type="submit"]',
+                            'button:has-text("Continue")', 'button:has-text("Next")',
+                        ])
+                        twofa_sent = True
+                        log(f"[自动登录] uid 尾号 {tail} 已提交 2FA 验证码，等待校验…")
+                        page.wait_for_timeout(5000)
+                        continue
+                    if ("/checkpoint" in low_url) or _FB_CHECKPOINT_RE.search(text):
+                        raise RuntimeError("needs_human|账号触发 Facebook 安全验证（checkpoint），需人工处理")
+                    hit = _FB_LOGIN_ERR_RE.search(text)
+                    if hit:
+                        raise RuntimeError(f"invalid|账号密码错误或账号不可用：{hit.group(0)[:60]}")
+                raise RuntimeError("network|登录未完成（可能网络较慢），稍后自动重试")
+            finally:
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"network|自动登录异常：{str(exc).splitlines()[0][:150]}")
 
 
 def _to_float(value, default: float) -> float:
@@ -7408,7 +7616,52 @@ class App:
             )
             acct = _hydrate_account({"id": acct_id})
         env_dir = ensure_account_profile(acct)
-        ok, reason = verify_imported_cookie(env_dir, acct, uid, str(rec.get("cookie") or ""), self.log)
+        cookie = str(rec.get("cookie") or "")
+        if not cookie and str(rec.get("password") or ""):
+            # 服务端导入允许不带 Cookie：用账号密码 + 2FA 自动登录，成功后回传登录态
+            self.log(f"[导入] uid 尾号 {tail} 没有 Cookie，改用账号密码 + 2FA 自动登录…")
+            self.set_status("自动登录 FB")
+            try:
+                cookie = auto_login_fb(
+                    env_dir, acct, uid,
+                    str(rec.get("email") or ""),
+                    str(rec.get("password") or ""),
+                    str(rec.get("twofa") or ""),
+                    self.log,
+                )
+            except RuntimeError as exc:
+                raw = str(exc)
+                kind, _, reason = raw.partition("|")
+                reason = reason.strip() or "自动登录失败"
+                if kind not in ("needs_human", "invalid", "network"):
+                    kind, reason = "network", raw[:150]
+                status = {
+                    "needs_human": "checkpoint",
+                    "invalid": "invalid",
+                    "network": "login_required",
+                }[kind]
+                set_account_status(acct_id, status, reason)
+                update_fb_credential_state(acct_id, "failed", reason)
+                _fail(kind, reason)
+                self.log(f"[导入] uid 尾号 {tail} 自动登录失败（{kind}）：{reason}")
+                return None
+            rec["cookie"] = cookie
+            try:
+                update_fb_cookie(acct_id, cookie)
+            except Exception as exc:
+                self.log(f"[导入] uid 尾号 {tail} 保存自动登录 Cookie 失败：{exc}")
+            push_id = int(acct.get("server_account_id") or 0)
+            if push_id:
+                try:
+                    self._api_request(
+                        "POST", f"/api/agent/accounts/{push_id}/cookie",
+                        {"cookie": cookie, "fb_uid": uid},
+                    )
+                    self.log(f"[导入] uid 尾号 {tail} 自动登录的登录态已回传服务端")
+                except Exception as exc:
+                    self.log(f"[导入] uid 尾号 {tail} 登录态回传服务端失败（本次仅本机生效）：{exc}")
+            self.log(f"[导入] uid 尾号 {tail} 自动登录成功，开始校验登录态…")
+        ok, reason = verify_imported_cookie(env_dir, acct, uid, cookie, self.log)
         if not ok:
             status = "checkpoint" if ("验证" in reason or "checkpoint" in reason.lower()) else "login_required"
             set_account_status(acct_id, status, reason)
