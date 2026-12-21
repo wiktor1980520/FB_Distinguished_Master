@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.22"
+CLIENT_VERSION = "2026-12-21.23"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -3692,6 +3692,7 @@ class App:
         self._agent_enabled = bool(self.cfg.get("workflow_enabled", False))
         self._agent_next_at = 0.0
         self._agent_slots_active = 0
+        self._agent_slot_states: dict[int, str] = {}
         self._agent_slot_lock = threading.Lock()
         self._agent_account_next: dict[int, float] = {}
         self._agent_state_lock = threading.Lock()
@@ -3725,8 +3726,8 @@ class App:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
 
         root.title(f"海外短剧分发 · {ROLE_LABELS[self.role]}")
-        root.geometry("1000x900")
-        root.minsize(880, 700)
+        root.geometry("960x760")
+        root.minsize(860, 620)
 
         init_local_db()
         self._build_ui()
@@ -3842,6 +3843,23 @@ class App:
                 variable=self.auto_speed_var,
                 command=self._on_auto_speedtest_toggle,
             ).pack(side="left", padx=10)
+
+        if self.role == "publish":
+            # 主屏常驻：运行状态 + 并发槽位占用情况，不用切到「工作流」标签页
+            self.agent_status_var = tk.StringVar(value="")
+            slots_box = ttk.LabelFrame(self.root, text="运行状态与并发槽位")
+            slots_box.pack(fill="x", padx=12, pady=(2, 2))
+            ttk.Label(slots_box, textvariable=self.agent_status_var, foreground="#2f6f4f").grid(
+                row=0, column=0, columnspan=3, sticky="w", padx=8, pady=(4, 2)
+            )
+            self.slot_vars: list[tk.StringVar] = []
+            for i in range(5):
+                var = tk.StringVar(value="")
+                self.slot_vars.append(var)
+                ttk.Label(slots_box, textvariable=var).grid(
+                    row=1 + i // 3, column=i % 3, sticky="w", padx=8, pady=1
+                )
+            self._refresh_slot_vars()
 
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill="both", expand=True, padx=12, pady=(4, 2))
@@ -4163,7 +4181,6 @@ class App:
             side="left", padx=8
         )
 
-        self.agent_status_var = tk.StringVar(value="")
         ttk.Label(tab, textvariable=self.agent_status_var, foreground="#2f6f4f").pack(
             anchor="w", padx=12, pady=(2, 4)
         )
@@ -4183,9 +4200,9 @@ class App:
         bar = ttk.Frame(tab)
         bar.pack(fill="x", padx=8, pady=6)
         self.log_auto_clear_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            bar, text="超过 2000 行自动清屏（日志已存本地库）", variable=self.log_auto_clear_var
-        ).pack(side="left", padx=(0, 12))
+        ttk.Label(bar, text="只显示当前任务日志 · 新任务开始时自动清屏").pack(
+            side="left", padx=(0, 12)
+        )
         ttk.Button(bar, text="上传最近日志分析", command=self._upload_logs_clicked).pack(
             side="left", padx=4
         )
@@ -4195,12 +4212,12 @@ class App:
         ttk.Button(bar, text="打开日志目录", command=self._open_log_dir).pack(
             side="left", padx=4
         )
-        self.log_status_var = tk.StringVar(value="日志实时写入本地数据库，仅在后台请求或手动上传时才上传分析")
+        self.log_status_var = tk.StringVar(value="界面只保留当前运行日志；全量日志已写入本地数据库")
         ttk.Label(bar, textvariable=self.log_status_var, foreground="#8b9bb0").pack(
             side="left", padx=12
         )
         self.log_text = scrolledtext.ScrolledText(
-            tab, font=("Consolas", 9), state="disabled", wrap="word"
+            tab, font=("Consolas", 9), state="disabled", wrap="word", height=12
         )
         self.log_text.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
@@ -4561,9 +4578,16 @@ class App:
     def _drain_log(self) -> None:
         try:
             while True:
-                msg = self.q.get_nowait()
+                item = self.q.get_nowait()
+                if isinstance(item, tuple) and item and item[0] == "__clear__":
+                    # 新任务开始：清空界面只保留当前任务日志（本地数据库日志不受影响）
+                    self.log_text.configure(state="normal")
+                    self.log_text.delete("1.0", "end")
+                    self.log_text.configure(state="disabled")
+                    self._log_ui_lines = 0
+                    continue
                 self.log_text.configure(state="normal")
-                self.log_text.insert("end", msg + "\n")
+                self.log_text.insert("end", item + "\n")
                 self.log_text.see("end")
                 self.log_text.configure(state="disabled")
                 self._log_ui_lines += 1
@@ -4572,6 +4596,10 @@ class App:
         except queue.Empty:
             pass
         self.root.after(120, self._drain_log)
+
+    def _begin_task_log(self, label: str = "") -> None:
+        """新任务产生日志前清屏，界面只显示当前运行任务的日志。"""
+        self.q.put(("__clear__", label))
 
     def _log_level(self, msg: str) -> str:
         if any(k in msg for k in ("[错误]", "[失败]", "失败：", "错误：")):
@@ -5188,6 +5216,31 @@ class App:
         else:
             parts.append("机器凭证未注册")
         self.agent_status_var.set(" · ".join(parts))
+        self._refresh_slot_vars()
+
+    def _refresh_slot_vars(self) -> None:
+        """刷新主屏并发槽位：显示每个槽位当前在做什么，空闲/未启用一目了然。"""
+        if not hasattr(self, "slot_vars"):
+            return
+        try:
+            cfg_slots = max(1, min(5, int(float(str((self.cfg or {}).get("agent_slots") or 3)))))
+        except Exception:
+            cfg_slots = 3
+        with self._agent_slot_lock:
+            states = dict(self._agent_slot_states)
+        for idx, var in enumerate(self.slot_vars, start=1):
+            if idx > cfg_slots:
+                var.set(f"槽位{idx}：未启用")
+            elif idx in states:
+                var.set(f"槽位{idx}：{states[idx]}")
+            else:
+                var.set(f"槽位{idx}：空闲")
+
+    def _agent_plan_slots(self) -> int:
+        try:
+            return max(1, min(5, int(float(str((self.cfg or {}).get("agent_slots") or 3)))))
+        except Exception:
+            return 3
 
     def _on_agent_toggle(self) -> None:
         self._agent_enabled = bool(self.agent_var.get())
@@ -5544,9 +5597,17 @@ class App:
         with self._agent_slot_lock:
             return self._agent_slots_active
 
-    def _spawn_agent_slot(self, kind: str, fn) -> None:
+    def _spawn_agent_slot(self, kind: str, fn, label: str = "") -> None:
+        """占用一个空闲槽位执行任务，并在主屏槽位条显示当前任务。"""
         with self._agent_slot_lock:
-            self._agent_slots_active += 1
+            used = set(self._agent_slot_states)
+            slot = 1
+            max_slots = 5
+            while slot in used and slot <= max_slots:
+                slot += 1
+            self._agent_slot_states[slot] = (label or kind)[:36]
+            self._agent_slots_active = len(self._agent_slot_states)
+        self.ui(self._update_agent_status)
 
         def runner():
             try:
@@ -5555,7 +5616,8 @@ class App:
                 self.log(f"[工作流] {kind} 槽异常：{exc}")
             finally:
                 with self._agent_slot_lock:
-                    self._agent_slots_active = max(0, self._agent_slots_active - 1)
+                    self._agent_slot_states.pop(slot, None)
+                    self._agent_slots_active = len(self._agent_slot_states)
                 self.ui(self._update_agent_status)
 
         threading.Thread(target=runner, daemon=True).start()
@@ -5613,24 +5675,24 @@ class App:
         if now >= self._provision_next_at and not self._provision_running and active < slots:
             self._provision_next_at = now + 20
             self._provision_running = True
-            self._spawn_agent_slot("provision", self._agent_provision_slot_worker)
+            self._spawn_agent_slot("provision", self._agent_provision_slot_worker, "自动上号")
             active += 1
         # 服务端删除账号同步：定期拉取删除指令，自动清理本机账号、凭证和浏览器环境
         if now >= self._deletions_next_at and not self._deletions_running and active < slots:
             self._deletions_next_at = now + 60
             self._deletions_running = True
-            self._spawn_agent_slot("deletions", self._agent_deletions_slot_worker)
+            self._spawn_agent_slot("deletions", self._agent_deletions_slot_worker, "删除同步")
             active += 1
         # 互动采集占用一个槽位，避免额外浏览器挤占 4C/8G 机器内存
         if now >= self._metrics_next_at and not self._metrics_running and active < slots:
             self._metrics_next_at = now + 3600
             self._metrics_running = True
-            self._spawn_agent_slot("metrics", self._agent_metrics_slot_worker)
+            self._spawn_agent_slot("metrics", self._agent_metrics_slot_worker, "互动采集")
             active += 1
         if now >= self._page_jobs_next_at and not self._page_jobs_running and active < slots:
             self._page_jobs_next_at = now + 20 * 60
             self._page_jobs_running = True
-            self._spawn_agent_slot("pages", self._agent_page_job_slot_worker)
+            self._spawn_agent_slot("pages", self._agent_page_job_slot_worker, "创建主页")
             active += 1
         if active >= slots:
             self.ui(self._update_agent_status)
@@ -5681,13 +5743,15 @@ class App:
             active += 1
             job_id = job.get("id")
             ep_no = int(job.get("part") or 1)
+            self._begin_task_log(f"发布任务 {job_id}")
             self.log(
                 f"[工作流] 领取任务 {job_id}：{job.get('account_name') or ''} · "
                 f"{job.get('ep_title') or ''} EP{ep_no:02d}"
             )
             self.set_status(f"工作流发布 EP{ep_no:02d}")
+            slot_label = f"发布 {job.get('account_name') or ''} EP{ep_no:02d}".strip()
             self._spawn_agent_slot(
-                "publish", lambda j=job: self._agent_publish_slot_worker(cfg, j, token)
+                "publish", lambda j=job: self._agent_publish_slot_worker(cfg, j, token), slot_label
             )
         self.ui(self._update_agent_status)
 
@@ -5763,6 +5827,7 @@ class App:
         account_id = int(item.get("id") or 0)
         uid = str(item.get("uid") or "")
         tail = uid[-4:] if uid else "----"
+        self._begin_task_log("自动上号")
         self.log(f"[下发] 收到账号（uid 尾号 {tail}），开始注入 Cookie 校验登录态…")
         self.set_status("校验下发账号")
         rec = {
@@ -6087,6 +6152,7 @@ class App:
         if not items:
             return
         job = items[0]
+        self._begin_task_log("创建主页")
         self.ui(lambda: self.status_var.set("创建公共主页"))
         try:
             self._agent_create_page(job, token)
@@ -8934,6 +9000,7 @@ class App:
             if not posts:
                 self.log("[FB] 没有待发布的帖子。请先点「生成发布队列」。")
                 return
+            self._begin_task_log("本地发布")
             self.log(f"[FB] 待发布 {len(posts)} 条（本地队列）")
             self._fb_publish_flow(posts)
             self.ui(self.refresh_all)
