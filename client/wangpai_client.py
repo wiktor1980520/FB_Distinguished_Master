@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.10"
+CLIENT_VERSION = "2026-12-21.11"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -7813,6 +7813,8 @@ class App:
             )
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             try:
+                # 先把账号语言改成英文，避免建页表单是越南语/其它语言导致识别失败
+                self._try_switch_fb_language_english(page)
                 before_links = _managed_page_links(page)
                 before_names = {x["name"].strip().lower() for x in before_links}
                 if name.strip().lower() in before_names:
@@ -8141,6 +8143,87 @@ class App:
                 continue
         return clicked
 
+    def _try_switch_fb_language_english(self, page) -> bool:
+        """把账号自身的 Facebook 语言设为 English (US)。
+
+        URL 上的 locale=en_US 对已登录账号无效（账号语言优先），建页表单会变成越南语等
+        其它语言，导致类目/按钮识别失败，所以这里直接改账号语言设置，改完再建页。
+        """
+        try:
+            page.goto(fb_english_url("https://www.facebook.com/settings?tab=language"),
+                      wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(4000)
+        except Exception as exc:
+            self.log(f"[FB] 打开语言设置失败：{exc}")
+            return False
+        try:
+            body = page.inner_text("body")
+        except Exception:
+            body = ""
+        if "English (US)" in body and re.search(r"Facebook language|Ngôn ngữ Facebook|Facebook 語言|Facebook 语言", body, re.I):
+            self.log("[FB] 账号语言已是 English (US)，无需切换")
+            return True
+        # 找「Facebook language」那一行，再点旁边的编辑按钮
+        row = None
+        for kw in ("Facebook language", "Ngôn ngữ Facebook", "Facebook 語言", "Facebook 语言"):
+            try:
+                cand = page.get_by_text(kw, exact=False).first
+                if cand.count() and cand.is_visible():
+                    row = cand
+                    break
+            except Exception:
+                continue
+        if row is None:
+            self.log("[FB] 语言设置页结构未识别，跳过自动切换（继续按多语言文案识别）")
+            return False
+        try:
+            row.scroll_into_view_if_needed()
+        except Exception:
+            pass
+        for pat in (r"^編輯$", r"^编辑$", r"^Chỉnh sửa$", r"^Edit$", r"Chỉnh sửa", r"Edit"):
+            try:
+                btn = page.get_by_role("button", name=re.compile(pat, re.I)).first
+                if btn.count() and btn.is_visible():
+                    btn.click(timeout=8000)
+                    page.wait_for_timeout(2500)
+                    break
+            except Exception:
+                continue
+        # 在语言列表里选 English (US)
+        picked = False
+        for pat in (r"English \(US\)", r"English \(US\) "):
+            try:
+                opt = page.get_by_text(re.compile(pat)).first
+                if opt.count() and opt.is_visible():
+                    opt.click(timeout=8000)
+                    page.wait_for_timeout(2000)
+                    picked = True
+                    break
+            except Exception:
+                continue
+        if not picked:
+            self.log("[FB] 未能在语言列表中选中 English (US)")
+            return False
+        for pat in (r"^儲存$", r"^保存$", r"^Save$", r"^Lưu$", r"Save changes", r"Lưu thay đổi"):
+            try:
+                btn = page.get_by_role("button", name=re.compile(pat, re.I)).first
+                if btn.count() and btn.is_visible():
+                    btn.click(timeout=8000)
+                    page.wait_for_timeout(2500)
+                    break
+            except Exception:
+                continue
+        try:
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_timeout(3000)
+            body = page.inner_text("body")
+        except Exception:
+            body = ""
+        ok = "English (US)" in body
+        self.log("[FB] 账号语言已切换为 English (US)" if ok
+                 else "[FB] 语言切换结果未确认，继续按多语言文案识别")
+        return ok
+
     def _open_create_form(self, page, personal_url: str, job_id: int, token: str) -> bool:
         """打开建页表单并等到名称输入框出现；若入口不可用（主页身份），自动切回个人账号或等人工切回。"""
         def try_open() -> bool:
@@ -8192,18 +8275,20 @@ class App:
     def _find_page_name_input(self, page, wait_ms: int = 0):
         """按多套选择器轮询找主页名称输入框（兼容英文/繁简中文与改版后的占位文案）。"""
         label_re = re.compile(
-            r"Page name|主页名称|主頁名稱|專頁名稱|主页名稱|粉絲專頁名稱|粉丝专页名称", re.I
+            r"Page name|主页名称|主頁名稱|專頁名稱|主页名稱|粉絲專頁名稱|粉丝专页名称|Tên Trang", re.I
         )
         selectors = [
             'input[aria-label*="Page name" i]',
             'input[aria-label*="主页名称"]',
             'input[aria-label*="主頁名稱"]',
             'input[aria-label*="專頁名稱"]',
+            'input[aria-label*="Tên Trang" i]',
             'input[aria-label*="名稱"]',
             'input[placeholder*="Page name" i]',
             'input[placeholder*="主页名称"]',
             'input[placeholder*="主頁名稱"]',
             'input[placeholder*="專頁名稱"]',
+            'input[placeholder*="Tên Trang" i]',
             'input[placeholder*="名稱"]',
             'input[placeholder*="名称"]',
             'input[name="name"]',
@@ -8267,9 +8352,12 @@ class App:
             'input[placeholder*="搜尋類別"]',
             'input[placeholder*="搜索类别"]',
             'input[placeholder*="Search categories" i]',
+            'input[placeholder*="hạng mục" i]',
+            'input[placeholder*="danh mục" i]',
             'input[aria-label*="類別"]',
             'input[aria-label*="类别"]',
             'input[aria-label*="Category" i]',
+            'input[aria-label*="hạng mục" i]',
             'div[role="combobox"] input',
             'input[role="combobox"]',
         ])
@@ -8279,8 +8367,9 @@ class App:
         candidates = [
             category,
             "Reels 創作者", "Reels 创作者", "Reel creator", "Reels creator", "Reels",
-            "娛樂", "娱乐", "Entertainment",
-            "數碼創作者", "数字创作者", "Digital creator",
+            "Nhà sáng tạo Reels", "Người sáng tạo Reels",
+            "娛樂", "娱乐", "Entertainment", "Giải trí",
+            "數碼創作者", "数字创作者", "Digital creator", "Người sáng tạo kỹ thuật số",
         ]
         seen = set()
         for label in candidates:
@@ -8307,9 +8396,11 @@ class App:
                 continue
         # 热门类别快捷按钮（界面语言可能是繁体/简体/英文）
         for label in ("Reels 創作者", "Reels 创作者", "Reel creator", "Reels creator",
+                      "Nhà sáng tạo Reels",
                       "數碼創作者", "数字创作者", "Digital creator",
-                      "個人網站", "个人网站", "Personal website",
-                      "娛樂", "娱乐"):
+                      "Người sáng tạo kỹ thuật số",
+                      "個人網站", "个人网站", "Personal website", "Trang web cá nhân",
+                      "娛樂", "娱乐", "Giải trí"):
             try:
                 chip = page.get_by_role("button", name=re.compile(re.escape(label))).first
                 if chip.count() and chip.is_visible():
@@ -8326,6 +8417,8 @@ class App:
             'textarea[aria-label*="Bio" i]',
             'textarea[aria-label*="简介"]',
             'textarea[aria-label*="簡介"]',
+            'textarea[aria-label*="Tiểu sử" i]',
+            'textarea[placeholder*="Tiểu sử" i]',
             "textarea",
         ])
         if loc is None:
@@ -8338,6 +8431,7 @@ class App:
         patterns = [
             r"建立專頁", r"建立粉絲專頁", r"建立粉丝专页",
             r"Create Page", r"創建主頁", r"创建主页",
+            r"Tạo Trang", r"Tạo trang",
         ]
         for pat in patterns:
             try:
