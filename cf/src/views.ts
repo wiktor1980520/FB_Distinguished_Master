@@ -2697,7 +2697,7 @@ ${authCard}
       <button class="btn primary" type="submit">提交订阅订单</button>
       <span id="quote-preview" class="tag"></span>
     </div>
-    <div class="sub">云电脑台数不能超过授权机器数；提交后订单为「待收款确认」，联系管理员完成收款后由管理员点击确认授权。</div>
+    <div class="sub">云电脑台数不能超过授权机器数；授权台数同时是本账号可注册客户端机器数的上限（未授权或超过上限时客户端无法注册新机器）。提交后订单为「待收款确认」，联系管理员完成收款后由管理员点击确认授权。</div>
   </form>
 </div>
 <div class="card nopad">

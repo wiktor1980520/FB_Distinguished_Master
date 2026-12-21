@@ -2663,6 +2663,37 @@ app.post("/api/client/register", async (c) => {
       .run();
     return c.json({ ok: true, machine, token: existing.token, client_id: existing.id, reused: true });
   }
+  // 新机器注册硬性校验：普通用户/代理商必须有生效订阅，且已注册机器数不能超过授权台数
+  if (user.role !== "admin") {
+    const sub = await effectiveSubscription(db, user.id);
+    const licensed = sub.active ? sub.machines : 0;
+    const countRow = await db
+      .prepare("SELECT COUNT(*) AS c FROM clients WHERE user_id=?")
+      .bind(user.id)
+      .first<{ c: number }>();
+    const registered = Number(countRow?.c ?? 0);
+    if (!sub.active) {
+      return c.json(
+        {
+          error: "subscription_required",
+          message:
+            "当前账号未授权或订阅已到期，无法注册客户端机器；请到「订阅授权」下单并等待管理员/代理商确认授权",
+        },
+        403,
+      );
+    }
+    if (registered >= licensed) {
+      return c.json(
+        {
+          error: "machine_limit",
+          message:
+            `当前账号可注册机器数为 ${licensed} 台，已注册 ${registered} 台；` +
+            "请到「订阅授权」增加授权台数，或联系管理员/代理商，或在「设置」中移除不用的旧机器",
+        },
+        403,
+      );
+    }
+  }
   const token = randomToken(24);
   const res = await db
     .prepare(

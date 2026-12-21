@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.25"
+CLIENT_VERSION = "2026-12-21.26"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -5115,7 +5115,7 @@ class App:
                 msg = message or f"机器名「{machine}」已被另一台机器使用"
                 self._client_conflict = msg
                 return False, f"{msg}。建议改用：{tip}"
-            return False, f"注册失败：HTTP {exc.code}"
+            return False, message or f"注册失败：HTTP {exc.code}"
         except Exception as exc:
             return False, f"注册失败：{exc}"
         token = str(res.get("token") or "").strip()
