@@ -980,23 +980,27 @@ export async function publishPlan(
 
 export async function computeStats(db: D1Database, userId: number): Promise<Stats> {
   const d = todayStr();
+  const nextDay = new Date(Date.parse(`${d}T00:00:00Z`) + 86400_000).toISOString().slice(0, 10);
   const one = async (sql: string, ...args: unknown[]) =>
     (await db.prepare(sql).bind(...args).first<{ c: number }>())?.c ?? 0;
 
   const totalClicks = await one("SELECT COUNT(*) AS c FROM clicks WHERE user_id=?", userId);
   const todayClicks = await one(
-    "SELECT COUNT(*) AS c FROM clicks WHERE user_id=? AND ts LIKE ?",
+    "SELECT COUNT(*) AS c FROM clicks WHERE user_id=? AND ts>=? AND ts<?",
     userId,
-    d + "%",
+    d,
+    nextDay,
   );
   const publishedTotal = await one(
     "SELECT COUNT(*) AS c FROM posts WHERE user_id=? AND status='published'",
     userId,
   );
   const publishedToday = await one(
-    "SELECT COUNT(*) AS c FROM posts WHERE user_id=? AND status='published' AND published_at LIKE ?",
+    "SELECT COUNT(*) AS c FROM posts WHERE user_id=? AND status='published'" +
+      " AND published_at>=? AND published_at<?",
     userId,
-    d + "%",
+    d,
+    nextDay,
   );
 
   const byPlatform = await db
@@ -1008,24 +1012,33 @@ export async function computeStats(db: D1Database, userId: number): Promise<Stat
     .bind(userId)
     .all<{ platform: string | null; c: number }>();
 
+  // 账号/剧集统计改为先分组聚合再 LEFT JOIN，避免逐账号、逐剧重复扫描 links/clicks/posts
   const accountRows = await db
     .prepare(
       "SELECT a.id, a.platform, a.name," +
-        " (SELECT COUNT(*) FROM links l JOIN clicks k ON k.link_id=l.id WHERE l.account_id=a.id) AS clicks," +
-        " (SELECT COUNT(*) FROM posts p WHERE p.account_id=a.id AND p.status='published') AS published" +
-        " FROM accounts a WHERE a.user_id=? AND a.platform IN ('facebook','facebook_profile') ORDER BY clicks DESC, a.id",
+        " COALESCE(lc.c,0) AS clicks, COALESCE(pc.c,0) AS published" +
+        " FROM accounts a" +
+        " LEFT JOIN (SELECT l.account_id AS aid, COUNT(*) AS c FROM clicks k" +
+        "   JOIN links l ON l.id=k.link_id WHERE k.user_id=? GROUP BY l.account_id) lc ON lc.aid=a.id" +
+        " LEFT JOIN (SELECT account_id AS aid, COUNT(*) AS c FROM posts" +
+        "   WHERE user_id=? AND status='published' GROUP BY account_id) pc ON pc.aid=a.id" +
+        " WHERE a.user_id=? AND a.platform IN ('facebook','facebook_profile')" +
+        " ORDER BY clicks DESC, a.id",
     )
-    .bind(userId)
+    .bind(userId, userId, userId)
     .all<{ id: number; platform: string; name: string; clicks: number; published: number }>();
 
   const episodeRows = await db
     .prepare(
-      "SELECT e.id, e.title," +
-        " (SELECT COUNT(*) FROM clicks k JOIN links l ON k.link_id=l.id WHERE l.episode_id=e.id) AS clicks," +
-        " (SELECT COUNT(*) FROM posts p WHERE p.episode_id=e.id AND p.status='published') AS published" +
-        " FROM episodes e WHERE e.user_id=? ORDER BY e.id",
+      "SELECT e.id, e.title, COALESCE(ec.c,0) AS clicks, COALESCE(pc.c,0) AS published" +
+        " FROM episodes e" +
+        " LEFT JOIN (SELECT l.episode_id AS eid, COUNT(*) AS c FROM clicks k" +
+        "   JOIN links l ON l.id=k.link_id WHERE k.user_id=? GROUP BY l.episode_id) ec ON ec.eid=e.id" +
+        " LEFT JOIN (SELECT episode_id AS eid, COUNT(*) AS c FROM posts" +
+        "   WHERE user_id=? AND status='published' GROUP BY episode_id) pc ON pc.eid=e.id" +
+        " WHERE e.user_id=? ORDER BY e.id",
     )
-    .bind(userId)
+    .bind(userId, userId, userId)
     .all<{ id: number; title: string; clicks: number; published: number }>();
 
   const postClicks = await one(
@@ -1033,25 +1046,28 @@ export async function computeStats(db: D1Database, userId: number): Promise<Stat
     userId,
   );
   const appClicks = await one(
-    "SELECT COUNT(*) AS c FROM clicks k JOIN links l ON k.link_id=l.id WHERE k.user_id=? AND l.kind='app'",
+    "SELECT COUNT(*) AS c FROM clicks WHERE user_id=? AND link_id IN" +
+      " (SELECT id FROM links WHERE user_id=? AND kind='app')",
+    userId,
     userId,
   );
   const postRows = await db
     .prepare(
-      "SELECT p.id, e.title, p.part, a.name AS account_name, p.published_at, pl.scheduled_at, p.post_url," +
-        " (SELECT COUNT(*) FROM clicks k WHERE k.post_id=p.id) AS clicks," +
-        " (SELECT views FROM post_metrics m WHERE m.post_id=p.id ORDER BY m.id DESC LIMIT 1) AS views," +
-        " (SELECT likes FROM post_metrics m WHERE m.post_id=p.id ORDER BY m.id DESC LIMIT 1) AS likes," +
-        " (SELECT comments FROM post_metrics m WHERE m.post_id=p.id ORDER BY m.id DESC LIMIT 1) AS comments," +
-        " (SELECT shares FROM post_metrics m WHERE m.post_id=p.id ORDER BY m.id DESC LIMIT 1) AS shares" +
+      "WITH ca AS (SELECT post_id, COUNT(*) AS c FROM clicks" +
+        "   WHERE user_id=? AND post_id>0 GROUP BY post_id)," +
+        " ma AS (SELECT post_id, MAX(id) AS mid FROM post_metrics WHERE user_id=? GROUP BY post_id)" +
+        " SELECT p.id, e.title, p.part, a.name AS account_name, p.published_at, pl.scheduled_at, p.post_url," +
+        " COALESCE(ca.c,0) AS clicks, m.views, m.likes, m.comments, m.shares" +
         " FROM posts p" +
         " JOIN episodes e ON e.id=p.episode_id JOIN accounts a ON a.id=p.account_id" +
         " LEFT JOIN plans pl ON pl.id=p.plan_id" +
-        " WHERE p.user_id=? AND ((SELECT COUNT(*) FROM clicks k WHERE k.post_id=p.id)>0" +
-        "   OR EXISTS (SELECT 1 FROM post_metrics m WHERE m.post_id=p.id))" +
+        " LEFT JOIN ca ON ca.post_id=p.id" +
+        " LEFT JOIN ma ON ma.post_id=p.id" +
+        " LEFT JOIN post_metrics m ON m.id=ma.mid" +
+        " WHERE p.user_id=? AND (COALESCE(ca.c,0)>0 OR ma.post_id IS NOT NULL)" +
         " ORDER BY clicks DESC, p.id DESC LIMIT 12",
     )
-    .bind(userId)
+    .bind(userId, userId, userId)
     .all<{
       id: number;
       title: string;

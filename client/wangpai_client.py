@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.19"
+CLIENT_VERSION = "2026-12-21.20"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -4564,14 +4564,25 @@ class App:
         except Exception:
             pass
 
-    def _upload_logs_sync(self, quiet: bool = False) -> bool:
+    def _upload_logs_sync(self, quiet: bool = False, errors_only: bool = False) -> bool:
         with self._log_upload_lock:
-            return self._upload_logs_unlocked(quiet)
+            return self._upload_logs_unlocked(quiet, errors_only)
 
-    def _upload_logs_unlocked(self, quiet: bool = False) -> bool:
+    def _upload_logs_unlocked(self, quiet: bool = False, errors_only: bool = False) -> bool:
         lines = self._read_pending_logs()
         if not lines:
             return True
+        if errors_only:
+            # 自动上传只传警告/错误，普通 info 日志留在本地，减少服务端 D1 写入
+            selected = [
+                line for line in lines
+                if self._log_level(line[20:] if len(line) > 20 else line) in ("warn", "error")
+            ]
+            if not selected:
+                self._rewrite_pending_logs(len(lines))
+                return True
+        else:
+            selected = lines
         try:
             token = self._client_token()
         except Exception as exc:
@@ -4580,8 +4591,8 @@ class App:
             return False
         sent = 0
         try:
-            for i in range(0, len(lines), 400):
-                chunk = lines[i:i + 400]
+            for i in range(0, len(selected), 400):
+                chunk = selected[i:i + 400]
                 payload = {
                     "role": self.role,
                     "version": CLIENT_VERSION,
@@ -4596,7 +4607,10 @@ class App:
                 }
                 self._api_request("POST", "/api/client/logs", payload, token=token, timeout=25)
                 sent += len(chunk)
-            if sent:
+            if errors_only:
+                # 过滤模式下已处理全部待上传行（info 行不上传，直接丢弃）
+                self._rewrite_pending_logs(len(lines))
+            elif sent:
                 self._rewrite_pending_logs(sent)
             if not quiet:
                 self.log_status_var.set(f"已上传 {sent} 行日志")
@@ -4608,10 +4622,10 @@ class App:
 
     def _log_upload_loop(self) -> None:
         while True:
-            time.sleep(60)
+            time.sleep(300)
             try:
                 if self._read_pending_logs():
-                    self._upload_logs_sync(quiet=True)
+                    self._upload_logs_sync(quiet=True, errors_only=True)
             except Exception:
                 pass
 
@@ -5639,7 +5653,7 @@ class App:
                 self._agent_next_at = now + 300
                 self._note_outside_window()
             else:
-                self._agent_next_at = now + 30
+                self._agent_next_at = now + 300
             self.ui(self._update_agent_status)
             return
         self._agent_next_at = 0.0

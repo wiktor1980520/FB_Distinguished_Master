@@ -113,10 +113,10 @@ const requestIp = (c: Ctx): string =>
   (c.req.header("cf-connecting-ip") ?? "").trim() ||
   (c.req.header("x-forwarded-for") ?? "").split(",")[0].trim();
 
-/** 刷新机器凭证的最近活跃时间与 IP。同一机器 60 秒内只写一次，避免高频轮询放大 D1 写入。 */
+/** 刷新机器凭证的最近活跃时间与 IP。同一机器 300 秒内只写一次，避免高频轮询放大 D1 写入。 */
 async function touchClient(c: Ctx, client: ClientCred): Promise<void> {
   const last = Date.parse(client.last_seen_at ?? "");
-  if (Number.isFinite(last) && Date.now() - last < 60_000) return;
+  if (Number.isFinite(last) && Date.now() - last < 300_000) return;
   await c.env.DB.prepare("UPDATE clients SET last_ip=?, last_seen_at=? WHERE id=?")
     .bind(requestIp(c), new Date().toISOString(), client.id)
     .run();
@@ -1913,6 +1913,27 @@ app.post("/api/hitlist/ingest", async (c) => {
       row_count: Number(latest.row_count ?? 0),
     });
   }
+  // 10 分钟内已重建过快照时，即使内容有变化也只刷新采集时间，避免高频整表重插消耗写入额度
+  const recent = await db
+    .prepare(
+      "SELECT id, row_count FROM hit_snapshots WHERE user_id=? AND status='ok'" +
+        " AND created_at>=? ORDER BY id DESC LIMIT 1",
+    )
+    .bind(user.id, tsPlusMinutes(-10))
+    .first<{ id: number; row_count: number }>();
+  if (recent) {
+    await db
+      .prepare("UPDATE hit_snapshots SET fetched_at=?, doc_url=?, source=?, machine=? WHERE user_id=? AND id=?")
+      .bind(fetchedAt, docUrl, source, machine, user.id, recent.id)
+      .run();
+    return c.json({
+      ok: true,
+      unchanged: true,
+      throttled: true,
+      snapshot_id: recent.id,
+      row_count: Number(recent.row_count ?? 0),
+    });
+  }
 
   const created = await db
     .prepare(
@@ -2066,13 +2087,13 @@ app.get("/api/agent/jobs", async (c) => {
   const db = c.env.DB;
 
   // 客户端异常退出会遗留「发布中」占位，租约过期 2 小时仍无人回传则自动标记失败
+  // 直接比较时间字符串（统一 YYYY-MM-DD HH:MM:SS），避免 datetime() 包装导致索引失效
   await db
     .prepare(
       "UPDATE posts SET status='failed', error='客户端异常中断，已自动恢复' " +
-        "WHERE user_id=? AND status='processing' AND lease_until<>'' " +
-        "AND datetime(lease_until) < datetime(?, '-120 minutes')",
+        "WHERE user_id=? AND status='processing' AND lease_until<>'' AND lease_until<?",
     )
-    .bind(user.id, now)
+    .bind(user.id, tsPlusMinutes(-120))
     .run();
 
   const skipIds = (c.req.query("skip_accounts") ?? "")
@@ -2082,15 +2103,31 @@ app.get("/api/agent/jobs", async (c) => {
   const skipClause = skipIds.length
     ? ` AND a.id NOT IN (${skipIds.map(() => "?").join(",")})`
     : "";
+  // 今日已发布数改为一次分组聚合（走 user_id+status+published_at 索引），
+  // 不再在每一行上跑相关子查询扫 posts。
+  const todayKey = todayStr();
+  const nextDayKey = new Date(Date.parse(`${todayKey}T00:00:00Z`) + 86400_000)
+    .toISOString()
+    .slice(0, 10);
+  const publishedTodayRows = await db
+    .prepare(
+      "SELECT account_id, COUNT(*) AS c FROM posts" +
+        " WHERE user_id=? AND status='published' AND published_at>=? AND published_at<?" +
+        " GROUP BY account_id",
+    )
+    .bind(user.id, todayKey, nextDayKey)
+    .all<{ account_id: number; c: number }>();
+  const publishedTodayMap = new Map<number, number>();
+  for (const row of publishedTodayRows.results) {
+    publishedTodayMap.set(Number(row.account_id), Number(row.c ?? 0));
+  }
   const rows = await db
     .prepare(
       "SELECT p.id, p.plan_id, p.platform, p.part, p.caption, p.first_comment, p.link_url, p.video_file," +
         " p.status, pl.scheduled_at, e.external_id AS ep_folder, e.title AS ep_title," +
         " a.id AS account_id, a.name AS account_name, a.page_url AS account_page_url," +
         " a.created_at AS account_created_at, a.fail_streak, a.paused_until," +
-        " COALESCE(t.timezone,ap.timezone,'Asia/Shanghai') AS plan_tz," +
-        " (SELECT COUNT(*) FROM posts q WHERE q.user_id=p.user_id AND q.account_id=p.account_id" +
-        "   AND q.status='published' AND substr(q.published_at,1,10)=?) AS account_published_today" +
+        " COALESCE(t.timezone,ap.timezone,'Asia/Shanghai') AS plan_tz" +
         " FROM posts p JOIN plans pl ON p.plan_id=pl.id JOIN episodes e ON p.episode_id=e.id" +
         " JOIN accounts a ON p.account_id=a.id" +
         " LEFT JOIN account_plans ap ON ap.account_id=a.id AND ap.user_id=p.user_id" +
@@ -2098,15 +2135,15 @@ app.get("/api/agent/jobs", async (c) => {
         " WHERE p.user_id=? AND a.machine=? AND a.status='active'" +
         " AND e.status='active'" +
         " AND a.platform='facebook'" +
-        " AND (p.status='draft' OR (p.status IN ('failed','processing') AND datetime(p.lease_until)<datetime(?)))" +
-        " AND datetime(pl.scheduled_at)<=datetime(?)" +
-        " AND (a.paused_until='' OR datetime(a.paused_until)<=datetime(?))" +
+        " AND (p.status='draft' OR (p.status IN ('failed','processing') AND p.lease_until<?))" +
+        " AND pl.scheduled_at<=?" +
+        " AND (a.paused_until='' OR a.paused_until<=?)" +
         " AND NOT EXISTS (SELECT 1 FROM posts lk WHERE lk.user_id=p.user_id AND lk.account_id=p.account_id" +
-        "   AND lk.status='processing' AND lk.id<>p.id AND datetime(lk.lease_until)>datetime(?))" +
+        "   AND lk.status='processing' AND lk.id<>p.id AND lk.lease_until>?)" +
         skipClause +
         " ORDER BY pl.scheduled_at, p.part LIMIT 20",
     )
-    .bind(todayStr(), user.id, machine, now, now, now, now, ...skipIds)
+    .bind(user.id, machine, now, now, now, now, ...skipIds)
     .all<{
       id: number;
       plan_id: number;
@@ -2127,7 +2164,6 @@ app.get("/api/agent/jobs", async (c) => {
       fail_streak: number;
       paused_until: string;
       plan_tz: string;
-      account_published_today: number;
     }>();
 
   const origin = originOf(c);
@@ -2140,13 +2176,13 @@ app.get("/api/agent/jobs", async (c) => {
       continue;
     }
     const cap = Math.min(daily, accountDailyLimit(policy, row.account_created_at));
-    if ((row.account_published_today || 0) >= cap) continue;
+    if ((publishedTodayMap.get(Number(row.account_id)) || 0) >= cap) continue;
     const claimed = await db
       .prepare(
         "UPDATE posts SET status='processing', lease_until=? WHERE user_id=? AND id=?" +
-          " AND (status='draft' OR (status IN ('failed','processing') AND datetime(lease_until)<datetime(?)))" +
+          " AND (status='draft' OR (status IN ('failed','processing') AND lease_until<?))" +
           " AND NOT EXISTS (SELECT 1 FROM posts q WHERE q.user_id=? AND q.account_id=? AND q.id<>?" +
-          "   AND q.status='processing' AND datetime(q.lease_until)>datetime(?))",
+          "   AND q.status='processing' AND q.lease_until>?)",
       )
       .bind(lease, user.id, row.id, now, user.id, row.account_id, row.id, now)
       .run();
@@ -4268,12 +4304,12 @@ const clampInt = (v: unknown): number => {
 const clipText = (v: unknown, max: number): string => String(v ?? "").trim().slice(0, max);
 
 let lastLogCleanupAt = 0;
-/** 懒清理 30 天前的客户端日志（每小时最多一次，避免依赖 cron）。 */
+/** 懒清理 7 天前的客户端日志（每小时最多一次，避免依赖 cron）。 */
 async function cleanupOldLogs(db: D1Database): Promise<void> {
   const now = Date.now();
   if (now - lastLogCleanupAt < 3600_000) return;
   lastLogCleanupAt = now;
-  const cutoff = new Date(now + 8 * 3600_000 - 30 * 86400_000)
+  const cutoff = new Date(now + 8 * 3600_000 - 7 * 86400_000)
     .toISOString()
     .slice(0, 19)
     .replace("T", " ");
