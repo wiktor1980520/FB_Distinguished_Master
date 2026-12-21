@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.6"
+CLIENT_VERSION = "2026-12-21.7"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -8845,6 +8845,38 @@ class App:
                 continue
         return None
 
+    def _ensure_reel_page_identity(self, page, dialog, page_name: str) -> bool:
+        """确认建 Reel 弹窗是以主页身份发布；不是则尝试切换，返回最终是否为主页身份。"""
+        name = (page_name or "").strip()
+        if not name:
+            return False
+
+        def dialog_has_page() -> bool:
+            try:
+                return name in dialog.inner_text()
+            except Exception:
+                return False
+
+        if dialog_has_page():
+            return True
+        # 弹窗里通常有「發佈身分 / Publishing as」入口，点开后选中主页名
+        for label in ("發佈身分", "发布身份", "Publishing as", "Publish as", "切換", "切换", "Switch"):
+            try:
+                btn = dialog.get_by_role("button", name=re.compile(label, re.I)).first
+                if not btn.count() or not btn.is_visible():
+                    continue
+                btn.click(timeout=8000)
+                page.wait_for_timeout(1500)
+                opt = page.get_by_text(name, exact=False).first
+                if opt.count() and opt.is_visible():
+                    opt.click(timeout=8000)
+                    page.wait_for_timeout(2000)
+                    if dialog_has_page():
+                        return True
+            except Exception:
+                continue
+        return dialog_has_page()
+
     def _fb_post_reel(self, page, post: dict, video: Path) -> None:
         """通过主页的「Reel」入口发布竖版短视频。"""
         account_url = post.get("account_page_url") or ""
@@ -8875,10 +8907,12 @@ class App:
                 page.wait_for_timeout(2000)
                 page.reload(wait_until="domcontentloaded")
                 page.wait_for_timeout(6000)
+        direct_fallback = False
         if dialog is None and not saw_button:
             # 主页 Reels 标签页没有入口时，直接打开 Reels 建立页（带 page_id）
             compose = page_reel_compose_url(account_url)
             if compose:
+                direct_fallback = True
                 self.log(f"[FB] Reels 标签页无入口，改用建立页直连：{compose}")
                 try:
                     page.goto(fb_english_url(compose), wait_until="domcontentloaded", timeout=60000)
@@ -8908,6 +8942,24 @@ class App:
                 "主页 Reels 页没有「建立 Reel」入口（可能该主页暂未开放 Reels、语言不匹配或当前"
                 f"浏览器不在主页管理身份）。页面文案样本：{sample[:80]}"
             )
+        # 直连建立页时 FB 不会自动继承主页身份，会直接发到个人号，这里先确认再继续
+        page_name = str(post.get("account_name") or "").strip()
+        if direct_fallback and not self._ensure_reel_page_identity(page, dialog, page_name):
+            self.log(
+                f"[FB] 直连建 Reel 未出现主页身份「{page_name}」，继续发会落到个人号，改为发普通视频帖"
+            )
+            try:
+                dialog.get_by_role(
+                    "button", name=re.compile("取消|Cancel|關閉|关闭|Close", re.I)
+                ).first.click(timeout=5000)
+            except Exception:
+                try:
+                    page.keyboard.press("Escape")
+                except Exception:
+                    pass
+            page.wait_for_timeout(2000)
+            self._fb_post_one(page, post, video)
+            return
         try:
             add_btn = None
             for text in ("新增影片", "新增视频", "添加视频", "Add video", "Select video", "Upload video"):
