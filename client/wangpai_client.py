@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.7"
+CLIENT_VERSION = "2026-12-21.8"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -2361,6 +2361,26 @@ def update_fb_credential_state(account_id: int, state: str, note: str = "") -> N
         conn.close()
 
 
+def update_fb_cookie(account_id: int, cookie: str) -> None:
+    """重新登录成功后，把最新 Cookie 加密写回本地凭证表。"""
+    conn = local_db()
+    try:
+        conn.execute(
+            "INSERT INTO fb_credentials(account_id,uid,email,password_enc,twofa_enc,cookie_enc,"
+            "cookie_updated_at,verify_state,verify_note) VALUES(?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(account_id) DO UPDATE SET cookie_enc=excluded.cookie_enc,"
+            "cookie_updated_at=excluded.cookie_updated_at,verify_state=excluded.verify_state,"
+            "verify_note=excluded.verify_note",
+            (
+                int(account_id), "", "", _dpapi_protect(""), _dpapi_protect(""),
+                _dpapi_protect(cookie), now_text(), "ok", "",
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def find_account_by_fb_uid(uid: str) -> dict | None:
     """按 Facebook uid 找已导入的本地个人号，保证重复导入幂等。"""
     uid = (uid or "").strip()
@@ -3774,6 +3794,10 @@ class App:
             bar, text="FB 登录 / 登记主页", command=self.start_fb_login
         )
         self.btn_fb_login.pack(side="left", padx=4)
+        self.btn_fb_relogin = ttk.Button(
+            bar, text="重新登录 FB", command=self.start_fb_relogin
+        )
+        self.btn_fb_relogin.pack(side="left", padx=4)
         self.btn_fb_import = ttk.Button(
             bar, text="批量导入账号", command=self.start_batch_import_accounts
         )
@@ -7366,6 +7390,24 @@ class App:
         label = "登录账号环境" if target else "新建环境并登录"
         self._run(label, lambda: self._fb_login_flow(target))
 
+    def start_fb_relogin(self) -> None:
+        """对选中账号重新登录 FB：复用它的独立环境，登录成功后回传新 Cookie 到服务端。"""
+        if self.busy:
+            return
+        rows = self._selected_account_rows()
+        if not rows:
+            messagebox.showinfo(
+                "重新登录 FB",
+                "请先在列表里选中要重新登录的账号。\n"
+                "公共主页请选它所属的个人号——主页的登录态由个人号决定。",
+            )
+            return
+        target = rows[0]
+        self.log(
+            f"[FB] 重新登录：{account_display_name(target.get('name') or '', target.get('page_url') or '')}"
+        )
+        self._run("重新登录 FB", lambda: self._fb_login_flow(target))
+
     def _fb_login_flow(self, target: dict | None = None) -> None:
         from playwright.sync_api import sync_playwright
 
@@ -7403,6 +7445,17 @@ class App:
                     page.wait_for_timeout(800)
             except Exception:
                 pass
+            # 关闭前抓一份最新 Cookie，用于回写本地和服务端
+            try:
+                pairs = []
+                for ck in ctx.cookies("https://www.facebook.com"):
+                    name = str(ck.get("name") or "")
+                    domain = str(ck.get("domain") or "")
+                    if name and domain.endswith("facebook.com"):
+                        pairs.append(f"{name}={ck.get('value')}")
+                cookie_header = "; ".join(pairs)
+            except Exception:
+                cookie_header = ""
             try:
                 ctx.close()
             except Exception:
@@ -7435,6 +7488,38 @@ class App:
 
         # 缓存账号主题信息，供创建主页时自动生成名称/分类/简介
         _save_profile_cache(info)
+
+        # 重新登录成功后：新 Cookie 回写本地并同步给服务端，其他机器可直接复用
+        if cookie_header:
+            m_uid = re.search(r"(?:^|;\s*)c_user=(\d+)", cookie_header)
+            ck_uid = m_uid.group(1) if m_uid else ""
+            push_id = 0
+            if target and str(target.get("platform") or "") == "facebook_profile":
+                push_id = int(target.get("id") or 0)
+            if not push_id and ck_uid:
+                found = find_account_by_fb_uid(ck_uid)
+                if found:
+                    push_id = int(found.get("id") or 0)
+            if push_id:
+                try:
+                    update_fb_cookie(push_id, cookie_header)
+                    set_account_status(push_id, "active", "")
+                    self.log("[FB] 新登录态已保存到本地凭证")
+                except Exception as exc:
+                    self.log(f"[FB] 保存本地登录态失败：{exc}")
+                try:
+                    self._api_request(
+                        "POST",
+                        f"/api/agent/accounts/{push_id}/cookie",
+                        {"cookie": cookie_header, "fb_uid": ck_uid},
+                    )
+                    self.log("[FB] 新登录态已回传服务端，其它机器可直接复用")
+                except Exception as exc:
+                    self.log(f"[FB] 回传服务端失败（本次仅本机生效）：{exc}")
+            else:
+                self.log("[FB] 未能匹配到本地账号记录，登录态只保存在本机浏览器环境")
+        else:
+            self.log("[FB] 未取到 Facebook Cookie，登录态只保存在本机浏览器环境")
 
         # 检测名下的公共主页：个人号自身不算公共主页，二者分别登记
         page_entries = []

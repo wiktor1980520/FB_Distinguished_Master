@@ -1586,6 +1586,71 @@ app.post("/api/agent/provision/:id/result", async (c) => {
   return c.json({ ok: true, status: "pending", attempts });
 });
 
+/** 客户端重新登录 FB 后回传新 Cookie：更新加密凭证并恢复账号可用状态。 */
+app.post("/api/agent/accounts/:id/cookie", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请升级客户端，改用机器凭证回传" }, 401);
+  await touchClient(c, client);
+  const id = Number(c.req.param("id"));
+  if (!Number.isFinite(id)) return c.json({ error: "账号 ID 无效" }, 400);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    cookie?: string;
+    fb_uid?: string;
+  };
+  const cookie = (body.cookie ?? "").trim();
+  if (!cookie) return c.json({ error: "Cookie 为空" }, 400);
+  if (!/(?:^|;\s*)c_user=\d+/.test(cookie) || !/(?:^|;\s*)xs=/.test(cookie)) {
+    return c.json({ error: "Cookie 缺少 c_user 或 xs，不是有效登录态" }, 400);
+  }
+  const db = c.env.DB;
+  const acc = await db
+    .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<Account>();
+  if (!acc) return c.json({ error: "账号不存在" }, 404);
+  const ownerMachine = (acc.assigned_machine || acc.machine || "").trim();
+  if (ownerMachine && ownerMachine !== client.machine) {
+    return c.json({ error: "该账号未分配给当前机器" }, 403);
+  }
+  const now = nowTs();
+  const uid =
+    (body.fb_uid ?? "").trim() ||
+    (/(?:^|;\s*)c_user=(\d+)/.exec(cookie)?.[1] ?? "") ||
+    (acc.external_id ?? "").trim();
+  const cookieEnc = await encryptCred(c.env, cookie);
+  const exists = await db
+    .prepare("SELECT account_id FROM fb_credentials WHERE user_id=? AND account_id=?")
+    .bind(user.id, id)
+    .first<{ account_id: number }>();
+  if (exists) {
+    await db
+      .prepare(
+        "UPDATE fb_credentials SET cookie_enc=?, verify_state='ok', verify_note='', updated_at=?" +
+          " WHERE user_id=? AND account_id=?",
+      )
+      .bind(cookieEnc, now, user.id, id)
+      .run();
+  } else {
+    await db
+      .prepare(
+        "INSERT INTO fb_credentials(user_id,account_id,fb_uid,email,password_enc,twofa_enc,cookie_enc," +
+          "verify_state,verify_note,created_at,updated_at) VALUES(?,?,?,'','','',?,'ok','',?,?)",
+      )
+      .bind(user.id, id, uid, cookieEnc, now, now)
+      .run();
+  }
+  await db
+    .prepare(
+      "UPDATE accounts SET status='active', last_error='', manual_note='', fail_streak=0," +
+        " paused_until='' WHERE user_id=? AND id=?",
+    )
+    .bind(user.id, id)
+    .run();
+  await audit(c, "account_cookie_refresh", `account:${id}`, `机器 ${client.machine} 重新登录并回传登录态`);
+  return c.json({ ok: true, account_id: id });
+});
+
 /** 客户端人工登录后恢复账号：按 uid 找到服务端导入账号并重新激活。 */
 app.post("/api/agent/accounts/recover", async (c) => {
   const user = c.get("user");
