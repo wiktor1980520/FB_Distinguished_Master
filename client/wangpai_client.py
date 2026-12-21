@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.16"
+CLIENT_VERSION = "2026-12-21.17"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -9483,24 +9483,38 @@ class App:
                 'div[role="dialog"] [aria-label*="照片"]',
             ])
             if attach is None:
-                dialog = page.locator('div[role="dialog"]').last
-                # aria-label 拿不到时，再按按钮文字找一次（英文/繁体/越南语）
-                try:
-                    cand = dialog.get_by_role(
-                        "button",
-                        name=re.compile(
-                            r"Photo/Video|Ảnh/Video|Thêm ảnh|Add Photos?|照片/影片|相片/影片|"
-                            r"相片/视频|照片/视频",
-                            re.I,
-                        ),
-                    )
-                    for i in range(min(cand.count(), 5)):
-                        item = cand.nth(i)
-                        if item.is_visible():
-                            attach = item
-                            break
-                except Exception:
-                    attach = None
+                # 弹窗节点未必是「最后一个」，退到整页按 aria-label 找
+                attach = self._first_visible(page, [
+                    '[aria-label*="Photo/video" i]',
+                    '[aria-label*="Ảnh/Video" i]',
+                    '[aria-label*="Ảnh/video" i]',
+                    '[aria-label*="Thêm ảnh" i]',
+                    '[aria-label*="相片/影片"]',
+                    '[aria-label*="照片/影片"]',
+                    '[aria-label*="相片/视频"]',
+                    '[aria-label*="照片/视频"]',
+                ])
+            if attach is None:
+                # 再按按钮文字找（英文/繁体/越南语）
+                for role in ("button", "link"):
+                    try:
+                        cand = page.get_by_role(
+                            role,
+                            name=re.compile(
+                                r"Photo/Video|Ảnh/Video|Thêm ảnh|Add Photos?|照片/影片|相片/影片|"
+                                r"相片/视频|照片/视频",
+                                re.I,
+                            ),
+                        )
+                        for i in range(min(cand.count(), 12)):
+                            item = cand.nth(i)
+                            if item.is_visible():
+                                attach = item
+                                break
+                    except Exception:
+                        pass
+                    if attach is not None:
+                        break
             if attach is None:
                 # 新版发帖框可能没有 aria-label，直接找隐藏的文件输入上传
                 try:
@@ -9528,9 +9542,20 @@ class App:
                         html = page.locator('div[role="dialog"]').last.inner_html()[:300]
                     except Exception:
                         html = ""
+                    labels = ""
+                    try:
+                        labels = page.evaluate(
+                            "() => Array.from(document.querySelectorAll('[aria-label]'))"
+                            ".map(e => e.getAttribute('aria-label'))"
+                            ".filter(t => /photo|video|ảnh|照片|影片|相片/i.test(t))"
+                            ".slice(0, 10).join(' | ')"
+                        )
+                    except Exception:
+                        labels = ""
                     self.log(
                         f"[FB] 发帖框诊断：弹窗 {page.locator('div[role=\"dialog\"]').count()} 个 · "
-                        f"文件输入 0 个 · 文案：{sample or '（空）'} · HTML：{html}"
+                        f"文件输入 0 个 · 文案：{sample or '（空）'} · 相关按钮：{labels or '（无）'} · "
+                        f"HTML：{html}"
                     )
                     raise RuntimeError(
                         "未找到照片/视频按钮（发帖框里也没有文件输入，可能弹窗没打开或被限制）"
