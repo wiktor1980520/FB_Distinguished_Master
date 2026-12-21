@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.14"
+CLIENT_VERSION = "2026-12-21.15"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -3157,6 +3157,8 @@ BOGUS_FB_NAMES = (
 def _is_bogus_fb_name(name: str) -> bool:
     text = (name or "").strip().lower()
     if not text:
+        return True
+    if text.startswith(("profile picture for", "cover photo for", "大頭貼", "大头贴", "封面相片")):
         return True
     return text in BOGUS_FB_NAMES or text.startswith("管理") or text.endswith("專頁")
 
@@ -7525,22 +7527,28 @@ class App:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             page.goto(fb_english_url("https://www.facebook.com/"), wait_until="domcontentloaded", timeout=60000)
             self.log("[FB] 请在弹出的浏览器登录 Facebook。登录完成后直接关闭浏览器窗口即可保存登录态并自动登记主页。")
+            # 关闭前抓一份最新 Cookie，用于回写本地和服务端；用户直接关窗口时上下文可能已关闭，
+            # 所以循环里每 4 秒抓一次快照，保证能拿到登录态
+            cookie_header = ""
+            last_grab = 0.0
             try:
                 while not page.is_closed():
                     page.wait_for_timeout(800)
+                    if time.time() - last_grab >= 4:
+                        last_grab = time.time()
+                        try:
+                            pairs = []
+                            for ck in ctx.cookies("https://www.facebook.com"):
+                                name = str(ck.get("name") or "")
+                                domain = str(ck.get("domain") or "")
+                                if name and domain.endswith("facebook.com"):
+                                    pairs.append(f"{name}={ck.get('value')}")
+                            if pairs:
+                                cookie_header = "; ".join(pairs)
+                        except Exception:
+                            pass
             except Exception:
                 pass
-            # 关闭前抓一份最新 Cookie，用于回写本地和服务端
-            try:
-                pairs = []
-                for ck in ctx.cookies("https://www.facebook.com"):
-                    name = str(ck.get("name") or "")
-                    domain = str(ck.get("domain") or "")
-                    if name and domain.endswith("facebook.com"):
-                        pairs.append(f"{name}={ck.get('value')}")
-                cookie_header = "; ".join(pairs)
-            except Exception:
-                cookie_header = ""
             try:
                 ctx.close()
             except Exception:
@@ -9008,6 +9016,8 @@ class App:
                 return
         except Exception:
             pass
+        if attach is None:
+            raise RuntimeError("发帖框没有可用的文件输入，无法上传视频")
         # 2) 点击附件按钮，用 expect_file_chooser 接管系统文件选择框
         try:
             with page.expect_file_chooser(timeout=15000) as chooser_info:
@@ -9465,7 +9475,26 @@ class App:
                 'div[role="dialog"] [aria-label*="照片"]',
             ])
             if attach is None:
-                raise RuntimeError("未找到照片/视频按钮")
+                # 新版发帖框可能没有 aria-label，直接找隐藏的文件输入上传
+                try:
+                    file_inputs = page.locator('div[role="dialog"] input[type="file"]')
+                    has_input = file_inputs.count() > 0
+                except Exception:
+                    has_input = False
+                if has_input:
+                    self.log("[FB] 未找到照片/视频按钮，改用隐藏文件输入直接上传")
+                else:
+                    sample = ""
+                    try:
+                        sample = re.sub(
+                            r"\s+", " ", page.locator('div[role="dialog"]').last.inner_text()
+                        )[:160]
+                    except Exception:
+                        pass
+                    self.log(f"[FB] 发帖框诊断：没有文件输入 · 窗口文案：{sample}")
+                    raise RuntimeError(
+                        "未找到照片/视频按钮（发帖框里也没有文件输入，可能弹窗没打开或被限制）"
+                    )
             self._attach_video(page, attach, video)
             self.log("[FB] 视频上传中，等待上传完成…")
             for _ in range(30):
