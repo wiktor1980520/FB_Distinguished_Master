@@ -198,20 +198,27 @@ let bootstrapped = false;
  */
 export async function ensureBootstrapUser(env: AuthEnv): Promise<{ created: boolean }> {
   if (bootstrapped) return { created: false };
-  const row = await env.DB.prepare("SELECT COUNT(*) AS c FROM users").first<{ c: number }>();
-  if ((row?.c ?? 0) > 0) {
+  try {
+    const row = await env.DB.prepare("SELECT COUNT(*) AS c FROM users").first<{ c: number }>();
+    if ((row?.c ?? 0) > 0) {
+      bootstrapped = true;
+      return { created: false };
+    }
+    const email = (env.ADMIN_EMAIL || "admin@wp.local").toLowerCase();
+    const password = env.ADMIN_PASSWORD || env.UPLOAD_TOKEN || "admin123456";
+    const token = env.UPLOAD_TOKEN || randomToken();
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO users(email,name,role,password_hash,api_token,status,created_at)" +
+        " VALUES(?,?,?,?,?,?,?)",
+    )
+      .bind(email, "管理员", "admin", await hashPassword(password), token, "active", nowTs())
+      .run();
     bootstrapped = true;
+    return { created: true };
+  } catch (err) {
+    // D1 额度超限或暂时不可用时，不阻塞静态下载/短链等不依赖登录的请求；
+    // 依赖数据库的页面会各自报错，额度恢复后本函数自动重试。
+    console.error("ensureBootstrapUser skipped", err);
     return { created: false };
   }
-  const email = (env.ADMIN_EMAIL || "admin@wp.local").toLowerCase();
-  const password = env.ADMIN_PASSWORD || env.UPLOAD_TOKEN || "admin123456";
-  const token = env.UPLOAD_TOKEN || randomToken();
-  await env.DB.prepare(
-    "INSERT OR IGNORE INTO users(email,name,role,password_hash,api_token,status,created_at)" +
-      " VALUES(?,?,?,?,?,?,?)",
-  )
-    .bind(email, "管理员", "admin", await hashPassword(password), token, "active", nowTs())
-    .run();
-  bootstrapped = true;
-  return { created: true };
 }
