@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.2"
+CLIENT_VERSION = "2026-12-21.3"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -282,11 +282,36 @@ METRICS_JS = r"""() => {
     }
     return 0;
   };
+  // 新版帖子/Reel 页把数量直接放在「赞/评论/分享」按钮里，按钮文字只有数字，
+  // 标签落在 aria-label 上，正文里没有 views/reactions 这些词，所以再按按钮结构取一遍。
+  const actionNum = (re) => {
+    const nodes = Array.from(document.querySelectorAll('[role="button"],[role="link"]'));
+    for (const el of nodes) {
+      const label = clean(el.getAttribute("aria-label") || "");
+      const inner = clean(el.innerText || "");
+      if (!re.test(label) && !re.test(inner)) continue;
+      const m = new RegExp(NUM).exec(inner) || new RegExp(NUM).exec(label);
+      if (!m) continue;
+      const v = num(m[1]);
+      if (v) return v;
+    }
+    return 0;
+  };
+  const labels = clean(Array.from(document.querySelectorAll("[aria-label]"))
+    .map((el) => el.getAttribute("aria-label") || "").filter(Boolean).slice(0, 12).join(" | "));
+  const likes = pick(["個讚", "个赞", "人讚", "人赞", "reactions?", "likes?"]) ||
+    actionNum(/(like|reaction|讚|赞)/i) || pick(["讚", "赞"]);
+  const comments = pick(["則留言", "则留言", "則評論", "则评论", "comments?"]) ||
+    actionNum(/(comment|留言|評論|评论)/i);
+  const shares = pick(["次分享", "shares?"]) || actionNum(/(share|分享)/i);
+  const views = pick(["次觀看", "次观看", "觀看次數", "观看次数", "播放次數", "播放次数", "views?", "plays?"]) ||
+    actionNum(/(view|觀看|观看|播放)/i);
   return {
-    views: pick(["次觀看", "次观看", "觀看次數", "观看次数", "播放次數", "播放次数", "views?", "plays?"]),
-    likes: pick(["個讚", "个赞", "人讚", "人赞", "reactions?", "likes?", "讚", "赞"]),
-    comments: pick(["則留言", "则留言", "則評論", "则评论", "留言", "評論", "评论", "comments?"]),
-    shares: pick(["次分享", "分享", "shares?"]),
+    views,
+    likes,
+    comments,
+    shares,
+    labels: labels.slice(0, 400),
     raw: text.slice(0, 1200),
   };
 }"""
@@ -3387,6 +3412,10 @@ class App:
         self.tasks: list = []
         self._speedtest_running = False
         self._last_speed_text = ""
+        self._speed_mbps = None  # 最近一次测速的下载带宽（Mbps），用于判断是否需要延长上传等待
+        self._log_dedupe: dict[str, tuple[float, int]] = {}  # 重复日志抑制：消息 → (首次时间, 次数)
+        self._agent_fail_streak = 0  # 领取任务连续失败次数（用于指数退避）
+        self._provision_fail_streak = 0  # 下发账号连续失败次数
         self._agent_enabled = bool(self.cfg.get("workflow_enabled", False))
         self._agent_next_at = 0.0
         self._agent_slots_active = 0
@@ -4200,10 +4229,24 @@ class App:
         self._run("重试上传", task)
 
     def log(self, msg: str) -> None:
-        """写界面队列 + 本地日志文件 + 待上传队列。"""
+        """写界面队列 + 本地日志文件 + 待上传队列（同一条消息 60 秒内只记一次）。"""
         global APP_LOG
         if getattr(APP_LOG, "__self__", None) is not self:
             APP_LOG = self.log
+        # 服务端故障时同一个失败会每 10 秒重复一次，这里做抑制：
+        # 60 秒内同文案折叠为一条，满 50 次补一条汇总，避免刷爆本地日志和上传额度。
+        stamp = time.time()
+        state = self._log_dedupe.get(msg)
+        if state is not None and stamp - state[0] < 60:
+            count = state[1] + 1
+            self._log_dedupe[msg] = (state[0], count)
+            if count % 50:
+                return
+            msg = f"{msg}（近 60 秒重复 {count} 次）"
+        else:
+            if len(self._log_dedupe) > 200:
+                self._log_dedupe = {k: v for k, v in self._log_dedupe.items() if stamp - v[0] < 60}
+            self._log_dedupe[msg] = (stamp, 1)
         line = f"{now_text()} {msg}"
         self.q.put(line)
         try:
@@ -4211,7 +4254,8 @@ class App:
             machine = str(getattr(self, "machine_var", None).get() if hasattr(self, "machine_var") else MACHINE_NAME)
             machine = (machine or MACHINE_NAME).strip() or MACHINE_NAME
             day = time.strftime("%Y-%m-%d")
-            path = LOG_DIR / f"{machine}-{day}.log"
+            path = LOG_DIR / f"{machine}-{self.role}-{day}.log"
+            pending = self._pending_log_path()
             with self._log_lock:
                 if path.exists() and path.stat().st_size > LOG_FILE_MAX_BYTES:
                     try:
@@ -4220,10 +4264,21 @@ class App:
                         pass
                 with path.open("a", encoding="utf-8") as f:
                     f.write(line + "\n")
-                with LOG_PENDING.open("a", encoding="utf-8") as f:
+                with pending.open("a", encoding="utf-8") as f:
                     f.write(line + "\n")
         except Exception:
             pass
+
+    def _pending_log_path(self) -> Path:
+        """每个程序各自一份待上传日志，避免发布/选剧程序共用 .state 时日志串台。"""
+        path = LOG_DIR / f"pending-{self.role}.jsonl"
+        # 旧版共用 pending.jsonl，交由发布程序接管，避免历史日志丢失
+        if self.role == "publish" and not path.exists() and LOG_PENDING.exists():
+            try:
+                LOG_PENDING.replace(path)
+            except OSError:
+                pass
+        return path
 
     def _drain_log(self) -> None:
         try:
@@ -4249,7 +4304,7 @@ class App:
 
     def _read_pending_logs(self) -> list[str]:
         try:
-            with LOG_PENDING.open("r", encoding="utf-8") as f:
+            with self._pending_log_path().open("r", encoding="utf-8") as f:
                 return [line.rstrip("\n") for line in f if line.strip()]
         except FileNotFoundError:
             return []
@@ -4259,12 +4314,13 @@ class App:
     def _rewrite_pending_logs(self, uploaded: int) -> None:
         lines = self._read_pending_logs()
         rest = lines[uploaded:]
-        tmp = LOG_PENDING.with_suffix(".tmp")
+        target = self._pending_log_path()
+        tmp = target.with_suffix(".tmp")
         try:
             with tmp.open("w", encoding="utf-8") as f:
                 for line in rest:
                     f.write(line + "\n")
-            tmp.replace(LOG_PENDING)
+            tmp.replace(target)
         except Exception:
             pass
 
@@ -4495,6 +4551,7 @@ class App:
         jitter = metrics.get("jitter")
         mbps = metrics.get("mbps")
         grade, color = fb_quality_grade(metrics)
+        self._speed_mbps = float(mbps) if isinstance(mbps, (int, float)) else None
 
         def ms_text(value):
             return f"{value:.0f}ms" if value is not None else "-"
@@ -5199,16 +5256,21 @@ class App:
         try:
             res = self._api_request("GET", path, token=token)
         except Exception as exc:
-            self.log(f"[工作流] 领取任务失败：{exc}")
-            self._agent_next_at = now + 10
+            # 服务端 5xx / 断网时指数退避（10s→20s→…→最多 5 分钟），
+            # 避免故障期间 10 秒一次空转，把服务端写入额度进一步打满
+            self._agent_fail_streak += 1
+            delay = min(300, 10 * (2 ** min(self._agent_fail_streak - 1, 5)))
+            self._agent_next_at = now + delay
+            self.log(f"[工作流] 领取任务失败：{exc}（{delay:.0f} 秒后重试）")
             return
+        self._agent_fail_streak = 0
         jobs = res.get("jobs") or []
         if not jobs:
             if res.get("reason") == "outside_window":
                 self._agent_next_at = now + 300
                 self._note_outside_window()
             else:
-                self._agent_next_at = now + 10
+                self._agent_next_at = now + 30
             self.ui(self._update_agent_status)
             return
         self._agent_next_at = 0.0
@@ -5287,8 +5349,12 @@ class App:
         try:
             res = self._api_request("GET", "/api/agent/provision?limit=1", token=token)
         except Exception as exc:
-            self.log(f"[下发] 获取下发账号失败：{exc}")
+            self._provision_fail_streak += 1
+            delay = min(300, 20 * (2 ** min(self._provision_fail_streak - 1, 4)))
+            self._provision_next_at = time.time() + delay
+            self.log(f"[下发] 获取下发账号失败：{exc}（{delay:.0f} 秒后重试）")
             return
+        self._provision_fail_streak = 0
         items = res.get("items") or []
         if not items:
             return
@@ -5581,9 +5647,11 @@ class App:
                             row[key] = int(data.get(key) or 0)
                         if not any(row.get(k) for k in ("views", "likes", "comments", "shares")):
                             row["raw_text"] = str(data.get("raw") or "")[:1200]
+                            aria = str(data.get("labels") or "")[:140]
                             self.log(
                                 f"[工作流] 帖子 {row['post_id']} 互动解析为空，页面文本样本："
                                 f"{row['raw_text'][:160]}"
+                                + (f" ｜aria: {aria}" if aria else "")
                             )
                         saved.append(row)
                         self.log(
@@ -8802,11 +8870,22 @@ class App:
             inputs.last.set_input_files(str(video))
         self.log("[FB] Reel 上传中…")
         size_mb = max(1, video.stat().st_size // (1024 * 1024))
-        page.wait_for_timeout(min(90000, max(15000, size_mb * 2500)))
+        slow = self._speed_mbps is not None and self._speed_mbps < 3
+        if slow:
+            self.log(
+                f"[FB] 当前 FB 带宽约 {self._speed_mbps:.1f} Mbps，视频上传较慢，"
+                "已自动延长等待时间（最长约 8 分钟）"
+            )
+        # 上传后先给 FB 留出转码时间：慢网络按 12 秒/MB 估算，快网络 3 秒/MB
+        page.wait_for_timeout(min(180000, max(15000, size_mb * (12000 if slow else 3000))))
 
+        # 「下一頁 / Next」在上传完成前一直是禁用状态，慢网络要等更久
+        wait_sec = 420 if slow else 240
         for step in (1, 2):
             next_btn = None
-            for _ in range(60):
+            deadline = time.time() + wait_sec
+            note_at = 0.0
+            while time.time() < deadline:
                 dlg = page.locator('div[role="dialog"]').last
                 for text in ("下一頁", "下一页", "Next"):
                     try:
@@ -8822,9 +8901,25 @@ class App:
                         break
                 if next_btn is not None:
                     break
+                if time.time() - note_at >= 30:
+                    note_at = time.time()
+                    try:
+                        snippet = re.sub(r"\s+", " ", dlg.inner_text())[:90]
+                    except Exception:
+                        snippet = ""
+                    self.log(f"[FB] 等待 Reel 第 {step} 步就绪…窗口文案：{snippet}")
                 page.wait_for_timeout(2000)
             if next_btn is None:
-                raise RuntimeError(f"Reel 第 {step} 步未找到可用的「下一頁」")
+                try:
+                    snippet = re.sub(
+                        r"\s+", " ", page.locator('div[role="dialog"]').last.inner_text()
+                    )[:160]
+                except Exception:
+                    snippet = ""
+                raise RuntimeError(
+                    f"Reel 第 {step} 步未找到可用的「下一頁」（已等 {wait_sec} 秒，"
+                    f"通常是上传/转码没完成或主页被限制 Reels）。窗口文案样本：{snippet[:90]}"
+                )
             next_btn.click(timeout=20000)
             self.log(f"[FB] Reel 步骤 {step}/2 完成")
             page.wait_for_timeout(6000)

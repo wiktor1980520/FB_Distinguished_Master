@@ -113,8 +113,10 @@ const requestIp = (c: Ctx): string =>
   (c.req.header("cf-connecting-ip") ?? "").trim() ||
   (c.req.header("x-forwarded-for") ?? "").split(",")[0].trim();
 
-/** 刷新机器凭证的最近活跃时间与 IP。 */
+/** 刷新机器凭证的最近活跃时间与 IP。同一机器 60 秒内只写一次，避免高频轮询放大 D1 写入。 */
 async function touchClient(c: Ctx, client: ClientCred): Promise<void> {
+  const last = Date.parse(client.last_seen_at ?? "");
+  if (Number.isFinite(last) && Date.now() - last < 60_000) return;
   await c.env.DB.prepare("UPDATE clients SET last_ip=?, last_seen_at=? WHERE id=?")
     .bind(requestIp(c), new Date().toISOString(), client.id)
     .run();
@@ -1918,9 +1920,15 @@ app.get("/api/agent/jobs", async (c) => {
   if (!client) return c.json({ error: "请升级客户端，改用机器凭证领取任务" }, 401);
   const machine = client.machine;
   await touchClient(c, client);
-  // 每天首次轮询时生成次日账号计划任务（幂等，不阻塞领取）
-  await generatePlanPosts(c.env.DB, c.env.ASSETS, originOf(c), user.id);
-  // 每 2 小时检查一次策略与现有计划的差异，不一致则自动重排
+  // 计划生成不再每次轮询都跑：先用一次轻量查询判断是否真有账号计划缺任务，缺了才生成；
+  // 策略同步自带 2 小时节流。两者都不再读 R2，避免高频轮询把 D1 额度打满。
+  try {
+    if (await needsPlanGeneration(c.env.DB, user.id)) {
+      await generatePlanPosts(c.env.DB, c.env.ASSETS, originOf(c), user.id);
+    }
+  } catch (err) {
+    console.error("plan generate failed", user.id, err);
+  }
   await maybeSyncPolicySchedule(c.env.DB, c.env.ASSETS, originOf(c), user.id);
   const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 1) || 1, 5));
   const requestedDaily = Math.max(0, Math.min(Number(c.req.query("daily") ?? 0) || 0, 50));
@@ -4240,8 +4248,36 @@ app.get("/status", (c) => c.redirect("/#machines", 302));
 app.notFound((c) => c.html(notFoundPage("404", "页面不存在"), 404));
 
 app.onError((err, c) => {
-  console.error(err);
-  return c.html(notFoundPage("500", String(err)), 500);
+  // 原始错误只进 Workers 日志，不再把异常文本返回给客户端
+  console.error("request failed", c.req.method, c.req.path, err);
+  if (c.req.path.startsWith("/api/")) {
+    // 503 + Retry-After：客户端据此退避重试，而不是每 10 秒硬刷一次
+    return c.json({ error: "服务暂时不可用，请稍后重试", retry_after: 60 }, 503, {
+      "Retry-After": "60",
+    });
+  }
+  return c.html(notFoundPage("503", "服务暂时不可用，请稍后重试"), 503, {
+    "Retry-After": "60",
+  });
 });
+
+/** 北京时间的日期字符串（offsetDays=0 今天，1 明天）。 */
+function beijingDate(offsetDays: number): string {
+  return new Date(Date.now() + 8 * 3600_000 + offsetDays * 86400_000).toISOString().slice(0, 10);
+}
+
+/** 是否还有账号计划没生成目标日期的任务（只查库、不读 R2，成本极低）。 */
+async function needsPlanGeneration(db: D1Database, userId: number): Promise<boolean> {
+  const row = await db
+    .prepare(
+      "SELECT ap.id FROM account_plans ap JOIN accounts a ON a.id=ap.account_id" +
+        " WHERE ap.user_id=? AND ap.status='active' AND a.status='active' AND a.platform='facebook'" +
+        " AND (ap.last_generated IS NULL OR ap.last_generated='' OR ap.last_generated NOT IN (?,?))" +
+        " LIMIT 1",
+    )
+    .bind(userId, beijingDate(0), beijingDate(1))
+    .first<{ id: number }>();
+  return Boolean(row);
+}
 
 export default app;

@@ -29,6 +29,7 @@ export interface ClientCred {
   machine: string;
   instance_id: string;
   token: string;
+  last_seen_at?: string;
 }
 
 const enc = new TextEncoder();
@@ -176,7 +177,7 @@ export async function tokenIdentity(
   const user = await tokenUser(env, token);
   if (user) return { user, client: null };
   const client = await env.DB.prepare(
-    "SELECT id,user_id,machine,instance_id,token FROM clients WHERE token=?",
+    "SELECT id,user_id,machine,instance_id,token,last_seen_at FROM clients WHERE token=?",
   )
     .bind(token)
     .first<ClientCred>();
