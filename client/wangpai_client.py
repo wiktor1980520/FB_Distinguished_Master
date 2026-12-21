@@ -48,7 +48,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.15"
+CLIENT_VERSION = "2026-12-21.16"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -9016,6 +9016,14 @@ class App:
                 return
         except Exception:
             pass
+        # 1.5) 弹窗里没有时，整页找文件输入（新版发帖框的 input 可能挂在弹窗节点外）
+        try:
+            inputs = page.locator('input[type="file"]')
+            if inputs.count():
+                inputs.last.set_input_files(str(video))
+                return
+        except Exception:
+            pass
         if attach is None:
             raise RuntimeError("发帖框没有可用的文件输入，无法上传视频")
         # 2) 点击附件按钮，用 expect_file_chooser 接管系统文件选择框
@@ -9475,14 +9483,38 @@ class App:
                 'div[role="dialog"] [aria-label*="照片"]',
             ])
             if attach is None:
+                dialog = page.locator('div[role="dialog"]').last
+                # aria-label 拿不到时，再按按钮文字找一次（英文/繁体/越南语）
+                try:
+                    cand = dialog.get_by_role(
+                        "button",
+                        name=re.compile(
+                            r"Photo/Video|Ảnh/Video|Thêm ảnh|Add Photos?|照片/影片|相片/影片|"
+                            r"相片/视频|照片/视频",
+                            re.I,
+                        ),
+                    )
+                    for i in range(min(cand.count(), 5)):
+                        item = cand.nth(i)
+                        if item.is_visible():
+                            attach = item
+                            break
+                except Exception:
+                    attach = None
+            if attach is None:
                 # 新版发帖框可能没有 aria-label，直接找隐藏的文件输入上传
                 try:
                     file_inputs = page.locator('div[role="dialog"] input[type="file"]')
                     has_input = file_inputs.count() > 0
                 except Exception:
                     has_input = False
+                if not has_input:
+                    try:
+                        has_input = page.locator('input[type="file"]').count() > 0
+                    except Exception:
+                        has_input = False
                 if has_input:
-                    self.log("[FB] 未找到照片/视频按钮，改用隐藏文件输入直接上传")
+                    self.log("[FB] 未找到照片/视频按钮，改用文件输入直接上传")
                 else:
                     sample = ""
                     try:
@@ -9490,8 +9522,16 @@ class App:
                             r"\s+", " ", page.locator('div[role="dialog"]').last.inner_text()
                         )[:160]
                     except Exception:
-                        pass
-                    self.log(f"[FB] 发帖框诊断：没有文件输入 · 窗口文案：{sample}")
+                        sample = ""
+                    html = ""
+                    try:
+                        html = page.locator('div[role="dialog"]').last.inner_html()[:300]
+                    except Exception:
+                        html = ""
+                    self.log(
+                        f"[FB] 发帖框诊断：弹窗 {page.locator('div[role=\"dialog\"]').count()} 个 · "
+                        f"文件输入 0 个 · 文案：{sample or '（空）'} · HTML：{html}"
+                    )
                     raise RuntimeError(
                         "未找到照片/视频按钮（发帖框里也没有文件输入，可能弹窗没打开或被限制）"
                     )
