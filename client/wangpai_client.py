@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.23"
+CLIENT_VERSION = "2026-12-21.24"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -3865,6 +3865,8 @@ class App:
         self.notebook.pack(fill="both", expand=True, padx=12, pady=(4, 2))
         self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self._refresh_current_tab())
 
+        # 运行日志放在第一个标签页，打开即可看到当前任务日志
+        self._build_logs_tab(pad)
         if self.role == "pull":
             self._build_pull_tab(pad)
             self._build_upload_tab(pad)
@@ -3874,7 +3876,6 @@ class App:
             self._build_account_tab(pad)
             self._build_post_tab(pad)
             self._build_agent_tab(pad)
-        self._build_logs_tab(pad)
 
         progress = ttk.Frame(self.root)
         progress.pack(fill="x", padx=12, pady=2)
