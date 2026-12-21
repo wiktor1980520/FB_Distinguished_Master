@@ -2386,7 +2386,15 @@ export function viewLogin(error?: string, siteKey = ""): string {
   return page("登录", "", body, null);
 }
 
-export function viewRegister(error?: string, email = "", name = "", siteKey = ""): string {
+export function viewRegister(
+  error?: string,
+  email = "",
+  name = "",
+  siteKey = "",
+  contactName = "",
+  contactPhone = "",
+  contactEmail = "",
+): string {
   const body = `
 <div class="card" style="max-width:420px;margin:60px auto">
   <h1 style="font-size:20px">注册新用户</h1>
@@ -2395,7 +2403,16 @@ export function viewRegister(error?: string, email = "", name = "", siteKey = ""
   <form method="post" action="/register">
     <div style="margin-bottom:10px"><label>邀请码（6 位）</label>
       <input name="invite" required maxlength="32" autocomplete="off" placeholder="填写 6 位邀请码"></div>
-    <div style="margin-bottom:10px"><label>邮箱</label>
+    <div style="margin-bottom:10px"><label>联系人（必填）</label>
+      <input name="contact_name" required maxlength="40" autocomplete="name"
+        value="${e(contactName)}" placeholder="联系人姓名"></div>
+    <div style="margin-bottom:10px"><label>联系电话（必填）</label>
+      <input name="contact_phone" type="tel" required maxlength="20" autocomplete="tel"
+        value="${e(contactPhone)}" placeholder="手机号或固定电话"></div>
+    <div style="margin-bottom:10px"><label>联系邮箱（必填）</label>
+      <input name="contact_email" type="email" required maxlength="120" autocomplete="email"
+        value="${e(contactEmail)}" placeholder="contact@example.com"></div>
+    <div style="margin-bottom:10px"><label>登录邮箱（必填，用于登录系统）</label>
       <input name="email" type="email" required autocomplete="username"
         value="${e(email)}" placeholder="you@example.com"></div>
     <div style="margin-bottom:10px"><label>名称（可选）</label>
@@ -2571,7 +2588,8 @@ export function viewUsers(users: User[], me: User, inviteCode = ""): string {
     .map(
       (u) =>
         `<tr><td>${u.id}</td><td><strong>${e(u.name || "-")}</strong>` +
-        `<div class="muted mono">${e(u.email)}</div></td>` +
+        `<div class="muted mono">${e(u.email)}</div>` +
+        `<div class="muted" style="font-size:12px">联系人：${e(u.contact_name || "-")} · 电话：${e(u.contact_phone || "-")} · 联系邮箱：${e(u.contact_email || "-")}</div></td>` +
         `<td>${u.role === "admin" ? '<span class="badge published">管理员</span>' : u.role === "agent" ? '<span class="badge draft">代理商</span>' : '<span class="badge planned">用户</span>'}</td>` +
         `<td class="mono muted">${e(u.api_token.slice(0, 8))}…${e(u.api_token.slice(-4))}</td>` +
         `<td>${u.status === "active" ? '<span class="badge published">启用</span>' : '<span class="badge failed">停用</span>'}</td>` +

@@ -18,6 +18,9 @@ export interface User {
   role: string;
   api_token: string;
   invite_code?: string | null;
+  contact_name?: string;
+  contact_phone?: string;
+  contact_email?: string;
   status: string;
   created_at: string;
 }

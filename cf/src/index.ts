@@ -3640,8 +3640,12 @@ app.post("/register", async (c) => {
   const invite = f("invite").trim().toUpperCase();
   const email = f("email").trim().toLowerCase();
   const name = f("name").trim().slice(0, 40);
+  const contactName = f("contact_name").trim().slice(0, 40);
+  const contactPhone = f("contact_phone").trim().slice(0, 20);
+  const contactEmail = f("contact_email").trim().toLowerCase().slice(0, 120);
   const password = f("password");
   const confirm = f("confirm");
+  const keep = [email, name, siteKey, contactName, contactPhone, contactEmail] as const;
   const masterInvite = (c.env.INVITE_CODE ?? "").trim().toUpperCase();
   let inviteOk = Boolean(masterInvite) && invite === masterInvite;
   let inviterId = 0;
@@ -3655,27 +3659,36 @@ app.post("/register", async (c) => {
     if (owner) inviterId = Number(owner.id);
   }
   if (!inviteOk) {
-    return c.html(viewRegister("邀请码不正确或已失效", email, name, siteKey), 403);
+    return c.html(viewRegister("邀请码不正确或已失效", ...keep), 403);
+  }
+  if (!contactName) {
+    return c.html(viewRegister("请填写联系人", ...keep), 400);
+  }
+  if (!/^[0-9+\-\s()]{5,20}$/.test(contactPhone)) {
+    return c.html(viewRegister("请填写有效的联系电话（5～20 位数字，可含 + - 空格括号）", ...keep), 400);
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactEmail)) {
+    return c.html(viewRegister("请填写有效的联系邮箱", ...keep), 400);
   }
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    return c.html(viewRegister("请输入有效的邮箱地址", email, name, siteKey), 400);
+    return c.html(viewRegister("请输入有效的登录邮箱地址", ...keep), 400);
   }
   if (password.length < 8) {
-    return c.html(viewRegister("密码至少需要 8 位", email, name, siteKey), 400);
+    return c.html(viewRegister("密码至少需要 8 位", ...keep), 400);
   }
   if (password !== confirm) {
-    return c.html(viewRegister("两次输入的密码不一致", email, name, siteKey), 400);
+    return c.html(viewRegister("两次输入的密码不一致", ...keep), 400);
   }
   const exists = await c.env.DB.prepare("SELECT id FROM users WHERE email=?")
     .bind(email)
     .first();
   if (exists) {
-    return c.html(viewRegister("该邮箱已注册，请直接登录", email, name, siteKey), 409);
+    return c.html(viewRegister("该邮箱已注册，请直接登录", ...keep), 409);
   }
   try {
     const res = await c.env.DB.prepare(
-      "INSERT INTO users(email,name,role,password_hash,api_token,status,created_at,invited_by)" +
-        " VALUES(?,?,?,?,?,?,?,?)",
+      "INSERT INTO users(email,name,role,password_hash,api_token,status,created_at,invited_by," +
+        "contact_name,contact_phone,contact_email) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
     )
       .bind(
         email,
@@ -3686,6 +3699,9 @@ app.post("/register", async (c) => {
         "active",
         nowTs(),
         inviterId,
+        contactName,
+        contactPhone,
+        contactEmail,
       )
       .run();
     const newUserId = Number(res.meta.last_row_id);
@@ -3693,7 +3709,7 @@ app.post("/register", async (c) => {
     setSessionCookie(c, await createSession(newUserId, c.env));
   } catch (err) {
     console.error("register failed", err);
-    return c.html(viewRegister("注册失败，请稍后重试", email, name, siteKey), 500);
+    return c.html(viewRegister("注册失败，请稍后重试", ...keep), 500);
   }
   return c.redirect("/", 303);
 });
@@ -3880,7 +3896,8 @@ const isAdmin = (c: Ctx) => c.get("user").role === "admin";
 app.get("/admin/users", async (c) => {
   if (!isAdmin(c)) return c.redirect("/", 303);
   const rows = await c.env.DB.prepare(
-    "SELECT id,email,name,role,api_token,status,created_at FROM users ORDER BY id",
+    "SELECT id,email,name,role,api_token,status,created_at,contact_name,contact_phone,contact_email" +
+      " FROM users ORDER BY id",
   ).all<User>();
   return c.html(viewUsers(rows.results, c.get("user"), c.env.INVITE_CODE ?? ""));
 });
