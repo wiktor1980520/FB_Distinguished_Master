@@ -438,22 +438,6 @@ ${body}
 </html>`;
 }
 
-function banner(): string {
-  return (
-    '<div class="banner">' +
-    '<div><strong>发布通道</strong> <span class="muted">AI 规划 → 客户端领取任务 → 浏览器自动发布；公共主页全部由客户端发布，个人账号只负责建页。</span></div>' +
-    '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-    '<form method="post" action="/plans/ai-generate">' +
-    `<input type="hidden" name="date" value="${todayStr()}">` +
-    '<input type="hidden" name="per_account" value="1">' +
-    '<button class="btn primary" type="submit">AI 规划今日发布</button></form>' +
-    '<form method="post" action="/package/generate">' +
-    '<button class="btn" type="submit">补充今日文案</button></form>' +
-    "</div>" +
-    "</div>"
-  );
-}
-
 function envStatus(env: Env): Array<[string, boolean]> {
   const items: Array<[string, string]> = [
     ["META_PAGE_ID", "Facebook 主页 ID"],
@@ -1156,7 +1140,6 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
     .join("");
 
   const body = `
-${banner()}
 <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:4px">
   <h1>主页账号</h1>
   <div class="actions"><a class="btn" href="/envs">浏览器环境</a><a class="btn primary" href="/accounts/import">导入 FB 账号</a></div>
@@ -1618,7 +1601,6 @@ export async function viewEpisodes(env: Env, origin: string, user: User): Promis
     .join("");
 
   const body = `
-${banner()}
 <h1>选剧与素材</h1>
 <div class="sub">点击剧卡片进入「剧内容」查看封面、推广文案与分发短链。素材由客户端拉取上传后自动登记；每个注册账号最多保留 100 部剧，超量后自动删除最旧的已发布旧剧并清理 R2 素材。</div>
 <div class="searchbar">
@@ -1949,7 +1931,6 @@ export async function viewQueue(env: Env, user: User, note = ""): Promise<string
     ? `<div class="card" style="border-color:#2f6f4f"><strong>${e(note)}</strong></div>`
     : "";
   const body = `
-${banner()}
 <h1>发布队列</h1>
 <div class="sub">生成文案 → 检查链接 → 由绑定机器的客户端浏览器自动发布。</div>
 ${aiNote}
@@ -2123,7 +2104,6 @@ export async function viewPackage(env: Env, user: User): Promise<string> {
   }
 
   const body = `
-${banner()}
 <h1>今日发布包 · ${e(todayStr())}</h1>
 <div class="sub">共 ${posts.length} 条 · 已发布 ${s.published_today} 条 · 下载后可交给任何发布执行人直接使用</div>
 <div class="card">
@@ -2450,7 +2430,6 @@ export function viewSettings(
   } = { webhook: "", notify_offline: 1, notify_fail: 1, offline_minutes: 20 },
 ): string {
   const body = `
-${banner()}
 <h1>账号设置</h1>
 <div class="sub">${e(user.email)} · ${user.role === "admin" ? "管理员" : "普通用户"}</div>
 <div class="card">
@@ -4039,7 +4018,6 @@ async function renderLogAnalysis(env: Env, user: User, requestId: number): Promi
       )
       .join("") || '<tr><td colspan="3" class="muted">没有符合条件的日志。</td></tr>';
   const body = `
-${banner()}
 <h1>日志分析 · 请求 #${req.id}</h1>
 <div class="sub">
   机器 <b class="mono">${e(req.machine)}</b> · 程序 ${e(req.role || "全部")} · 最近 ${e(String(req.hours))} 小时` +
@@ -4137,7 +4115,6 @@ export async function viewLogs(
       .join("") || '<tr><td colspan="9" class="muted">还没有拉取请求。</td></tr>';
 
   const body = `
-${banner()}
 <h1>运行日志</h1>
 <div class="sub">客户端日志全量保存在客户端本机 SQLite 数据库，平时不上传；服务端数据库不存储日志正文。
 需要排查时在这里发起拉取，客户端下次状态上报（约 5 分钟内）会按所选时段上传到 R2 临时目录，点「分析并清理」后立即删除临时文件。</div>
