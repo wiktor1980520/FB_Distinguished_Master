@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.3"
+CLIENT_VERSION = "2026-12-22.4"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -3725,7 +3725,7 @@ class App:
         self._hitlist_login_prompt_at = 0.0
         LOG_DIR.mkdir(parents=True, exist_ok=True)
 
-        root.title(f"海外短剧分发 · {ROLE_LABELS[self.role]}")
+        root.title(f"海外短剧分发 · {ROLE_LABELS[self.role]} · v{CLIENT_VERSION}")
         root.geometry("960x760")
         root.minsize(860, 620)
 

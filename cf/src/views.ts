@@ -91,7 +91,6 @@ const NAV: Array<[string, string]> = [
   ["/page-jobs", "主页创建"],
   ["/episodes", "剧集素材"],
   ["/queue", "发布队列"],
-  ["/package", "今日发布包"],
   ["/logs", "运行日志"],
   ["/manual", "操作手册"],
 ];
@@ -236,6 +235,11 @@ document.addEventListener('click', function (e) {
     navigator.clipboard.writeText(text).then(done, function () { el.select && el.select(); });
   } else if (el.select) { el.select(); document.execCommand('copy'); done(); }
 });
+
+if (location.hash === '#package') {
+  var pkg = document.getElementById('package');
+  if (pkg && pkg.tagName === 'DETAILS') pkg.open = true;
+}
 
 (function () {
   var KEY = 'wp_dash_autorefresh';
@@ -892,7 +896,7 @@ main.dash-main [style*="font-size:12px"]{font-size:15px!important}
   <h2>今日发布计划</h2>
   <table><thead><tr><th>时间</th><th>平台</th><th>主页</th><th>状态</th></tr></thead>
   <tbody>${planRows}</tbody></table>
-  <div class="actions"><a class="btn sm" href="/queue">去发布队列</a><a class="btn sm" href="/package">查看发布包</a></div>
+  <div class="actions"><a class="btn sm" href="/queue">去发布队列</a><a class="btn sm" href="/queue#package">查看发布包</a></div>
 </div>
 <div class="card">
   <h2>按主页归因</h2>
@@ -1958,7 +1962,7 @@ export async function viewQueue(
           `<button class="btn sm danger" type="submit">重发失败 ${p.failed_parts} 条</button></form> `
         : "";
     const action = retryFailed + (p.post_status
-      ? `<a class="btn sm" href="/package">查看文案</a> ` +
+      ? `<a class="btn sm" href="/queue#package">查看文案</a> ` +
         `<form method="post" action="/plans/${p.id}/regenerate" style="display:inline">` +
         `<button class="btn sm" type="submit">重新生成</button></form> ` +
         (p.post_parts > 1 ? markAll : markOne)
@@ -2062,6 +2066,7 @@ export async function viewQueue(
 <h1>发布队列</h1>
 <div class="sub">生成文案 → 检查链接 → 由绑定机器的客户端浏览器自动发布。</div>
 ${aiNote}
+${await packageSection(env, user)}
 <div class="card" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
   <form method="post" action="/plans/reschedule" onsubmit="return confirm('按当前发布窗口、间隔和各账号时区重新编排未来未发布计划的发布时间？已发布、发布中计划不受影响。')">
     <button class="btn primary" type="submit">重排待发布队列</button>
@@ -2154,10 +2159,10 @@ export async function packagePosts(db: D1Database, userId: number): Promise<Pack
   return rows.results;
 }
 
-export async function viewPackage(env: Env, user: User): Promise<string> {
-  const s = await computeStats(env.DB, user.id);
+/** 今日发布包：已合并进「发布队列」页，用可折叠区块承载。 */
+export async function packageSection(env: Env, user: User): Promise<string> {
   const posts = await packagePosts(env.DB, user.id);
-
+  const published = posts.filter((p) => p.status === "published").length;
   let cards = "";
   for (const p of posts) {
     const epLabel = `EP${String(p.part).padStart(2, "0")}`;
@@ -2249,18 +2254,15 @@ export async function viewPackage(env: Env, user: User): Promise<string> {
       "点上方「一键生成今日发布包」按今日计划生成 Facebook / Instagram 文案。</div></div>";
   }
 
-  const body = `
-<h1>今日发布包 · ${e(todayStr())}</h1>
-<div class="sub">共 ${posts.length} 条 · 已发布 ${s.published_today} 条 · 下载后可交给任何发布执行人直接使用</div>
-<div class="card">
-  <div class="actions" style="margin-top:0">
-    <form method="post" action="/package/generate"><button class="btn primary" type="submit">一键生成 / 补充今日发布包</button></form>
-    <a class="btn" href="/package/download">下载发布包 (.txt)</a>
-  </div>
+  return `<details class="card" id="package">
+<summary style="cursor:pointer;font-weight:600;font-size:15px">今日发布包 · ${e(todayStr())}（${posts.length} 条 · 已发布 ${published} 条）</summary>
+<div class="sub">下载后可交给发布执行人直接使用；也可在这里复制文案、打开 Facebook 手动补发。</div>
+<div class="actions" style="margin-top:12px">
+  <form method="post" action="/package/generate"><button class="btn primary" type="submit">一键生成 / 补充今日发布包</button></form>
+  <a class="btn" href="/package/download">下载发布包 (.txt)</a>
 </div>
-<div class="card">${cards}</div>
-`;
-  return page("今日发布包", "/package", body, user);
+${cards}
+</details>`;
 }
 
 export async function packageText(db: D1Database, userId: number): Promise<string> {
@@ -3271,8 +3273,7 @@ export function viewManual(user: User): string {
           <tr><td>运营看板</td><td class="mono">/</td><td>点击与发布数据、发布计划概览、客户端机器状态（含 IP/位置与离线清理）；全屏宽度左右两屏翻页，支持自动刷新、全屏与字号缩放</td></tr>
           <tr><td>主页账号</td><td class="mono">/accounts</td><td>登记 Facebook 主页与个人主页，查看所属机器与账号短链</td></tr>
           <tr><td>剧集素材</td><td class="mono">/episodes</td><td>管理剧集、封面、视频、语言、官方推广文案与素材扫描</td></tr>
-          <tr><td>发布队列</td><td class="mono">/queue</td><td>为「账号 × 剧集」建计划、生成文案、发布或标记</td></tr>
-          <tr><td>今日发布包</td><td class="mono">/package</td><td>集中下载视频、复制文案、打开 Facebook，用于人工补发与备份</td></tr>
+          <tr><td>发布队列</td><td class="mono">/queue</td><td>为「账号 × 剧集」建计划、生成文案、发布或标记；页面内折叠区「今日发布包」集中下载视频、复制文案、打开 Facebook，用于人工补发与备份</td></tr>
           <tr><td>设置</td><td class="mono">/settings</td><td>API Token、发布策略、客户端机器凭证、邀请码与密码</td></tr>
           <tr><td>运行日志</td><td class="mono">/logs</td><td>客户端日志全量存本地数据库，按需发起拉取到 R2 临时分析，分析后立即删除</td></tr>
           <tr><td>操作审计</td><td class="mono">/audit</td><td>关键操作留痕：策略、模板、账号计划、手动发布、机器凭证</td></tr>

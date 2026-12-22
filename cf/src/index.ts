@@ -105,7 +105,6 @@ import {
   viewLogin,
   viewLogs,
   viewManual,
-  viewPackage,
   viewPageJobs,
   viewQueue,
   viewRegister,
@@ -3533,7 +3532,7 @@ app.get("/queue", async (c) => {
   return c.html(await viewQueue(c.env, c.get("user"), note, new URL(c.req.url).searchParams));
 });
 
-app.get("/package", async (c) => c.html(await viewPackage(c.env, c.get("user"))));
+app.get("/package", (c) => c.redirect("/queue#package", 302));
 
 app.get("/manual", (c) => c.html(viewManual(c.get("user"))));
 
@@ -4810,7 +4809,7 @@ app.post("/plans/:id/generate", async (c) => {
     .bind(user.id, Number(c.req.param("id")))
     .first<Plan>();
   if (plan) await generatePost(c.env.DB, c.env.ASSETS, plan, originOf(c));
-  return c.redirect(f("to") === "package" ? "/package" : "/queue", 303);
+  return c.redirect(f("to") === "package" ? "/queue#package" : "/queue", 303);
 });
 
 app.post("/plans/:id/regenerate", async (c) => {
@@ -4855,7 +4854,7 @@ app.post("/plans/:id/publish", async (c) => {
   }
   const origin = originOf(c);
   const referer = c.req.header("referer") ?? "";
-  return c.redirect(referer.startsWith(origin) ? referer : "/package", 303);
+  return c.redirect(referer.startsWith(origin) ? referer : "/queue#package", 303);
 });
 
 app.post("/posts/:id/publish", async (c) => {
@@ -4874,7 +4873,7 @@ app.post("/posts/:id/publish", async (c) => {
   await audit(c, "手动发布帖子", `post#${postId}`, "立即发布");
   const origin = originOf(c);
   const referer = c.req.header("referer") ?? "";
-  return c.redirect(referer.startsWith(origin) ? referer : "/package", 303);
+  return c.redirect(referer.startsWith(origin) ? referer : "/queue#package", 303);
 });
 
 app.post("/plans/:id/mark-published", async (c) => {
@@ -4882,19 +4881,19 @@ app.post("/plans/:id/mark-published", async (c) => {
   if (Number.isFinite(planId)) await markPlanPublished(c.env.DB, planId, c.get("user").id, "manual");
   const origin = originOf(c);
   const referer = c.req.header("referer") ?? "";
-  return c.redirect(referer.startsWith(origin) ? referer : "/package", 303);
+  return c.redirect(referer.startsWith(origin) ? referer : "/queue#package", 303);
 });
 
 app.post("/posts/:id/mark-published", async (c) => {
   await markPostPublished(c.env.DB, Number(c.req.param("id")), c.get("user").id, "manual");
   const origin = originOf(c);
   const referer = c.req.header("referer") ?? "";
-  return c.redirect(referer.startsWith(origin) ? referer : "/package", 303);
+  return c.redirect(referer.startsWith(origin) ? referer : "/queue#package", 303);
 });
 
 app.post("/package/generate", async (c) => {
   await generateTodayPosts(c.env.DB, c.env.ASSETS, originOf(c), c.get("user").id);
-  return c.redirect("/package", 303);
+  return c.redirect("/queue#package", 303);
 });
 
 app.post("/demo/click", async (c) => {
