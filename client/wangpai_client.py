@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.1"
+CLIENT_VERSION = "2026-12-22.2"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -6246,6 +6246,12 @@ class App:
 
                 form_ok = True
                 if not result:
+                    # 建页表单按账号语言渲染，先统一成英文，类别与按钮文案才稳定可识别
+                    try:
+                        self._try_switch_fb_language_english(page)
+                    except Exception as exc:
+                        self.log(f"[建页] 切换英文界面失败（继续建页）：{exc}")
+                if not result:
                     form_ok = self._open_create_form(
                         page, str(account.get("page_url") or ""), job_id, token)
                     if not form_ok:
@@ -8839,6 +8845,18 @@ class App:
                     page.wait_for_timeout(900)
                     self.log(f"[FB] 已选择类别：{label}")
                     return
+                # 部分版本的类别下拉不是 role=option，改在 listbox 里按文字点
+                try:
+                    box = page.locator('div[role="listbox"]').first
+                    if box.count() and box.is_visible():
+                        item = box.get_by_text(re.compile(re.escape(label), re.I)).first
+                        if item.count() and item.is_visible():
+                            item.click(timeout=3000)
+                            page.wait_for_timeout(900)
+                            self.log(f"[FB] 已选择类别：{label}")
+                            return
+                except Exception:
+                    pass
                 page.keyboard.press("Escape")
                 page.wait_for_timeout(300)
             except Exception:
@@ -8876,51 +8894,110 @@ class App:
         loc.click()
         loc.fill(bio)
 
-    def _find_create_button(self, page):
-        patterns = [
-            r"建立專頁", r"建立粉絲專頁", r"建立粉丝专页",
-            r"Create Page", r"創建主頁", r"创建主页",
-            r"Tạo Trang", r"Tạo trang",
-        ]
-        for pat in patterns:
-            try:
-                loc = page.get_by_role("button", name=re.compile(pat, re.I))
-                if loc.count():
-                    return loc.first
-            except Exception:
-                continue
-        for text in ("建立專頁", "建立粉絲專頁", "建立粉丝专页",
-                     "Create Page", "創建主頁", "创建主页"):
-            try:
-                loc = page.locator(f'div[role="button"]:has-text("{text}")').first
-                if loc.count():
-                    return loc
-            except Exception:
-                continue
-        for text in ("建立專頁", "Create Page", "創建主頁", "创建主页"):
-            try:
-                loc = page.get_by_text(text, exact=True).last
-                if loc.count():
-                    return loc
-            except Exception:
-                continue
+    # 建页提交按钮文案：FB 在「一步建页」与「多步向导」之间改过版本，这里都覆盖。
+    PAGE_SUBMIT_BUTTONS = (
+        r"^建立專頁$", r"^建立粉絲專頁$", r"^建立粉丝专页$", r"^建立主頁$", r"^创建主页$",
+        r"^建立新的專頁$", r"^Create Page$", r"^Create a Page$",
+        r"^Tạo Trang$", r"^Tạo trang$",
+        r"^完成$", r"^Done$", r"^Finish$", r"^建立$", r"^Create$", r"^Xong$", r"^Hoàn tất$",
+    )
+    PAGE_NEXT_BUTTONS = (
+        r"^下一步$", r"^下一步驟$", r"^Next$", r"^Continue$",
+        r"^繼續$", r"^继续$", r"^Tiếp tục$",
+    )
+
+    @staticmethod
+    def _button_enabled(btn) -> bool:
+        try:
+            if (btn.get_attribute("aria-disabled") or "").lower() == "true":
+                return False
+            return btn.is_enabled()
+        except Exception:
+            return True
+
+    @staticmethod
+    def _button_roots(page) -> list:
+        """建页表单可能被放进弹窗 iframe，主文档找不到时同时搜子框架。"""
+        roots = [page]
+        try:
+            for frame in page.frames:
+                if frame != page.main_frame:
+                    roots.append(frame)
+        except Exception:
+            pass
+        return roots
+
+    def _find_button(self, page, patterns: tuple, enabled_only: bool = False):
+        """按文案正则找可见按钮（含 iframe），返回第一个匹配元素。"""
+        for root in self._button_roots(page):
+            for pat in patterns:
+                rx = re.compile(pat, re.I)
+                try:
+                    loc = root.get_by_role("button", name=rx)
+                    for i in range(min(loc.count(), 5)):
+                        cand = loc.nth(i)
+                        if not cand.is_visible():
+                            continue
+                        if enabled_only and not self._button_enabled(cand):
+                            continue
+                        return cand
+                except Exception:
+                    pass
+                try:
+                    loc = root.get_by_text(rx)
+                    for i in range(min(loc.count(), 5)):
+                        cand = loc.nth(i)
+                        if not cand.is_visible():
+                            continue
+                        if enabled_only and not self._button_enabled(cand):
+                            continue
+                        return cand
+                except Exception:
+                    pass
         return None
 
+    def _wait_button(self, page, patterns: tuple, wait_ms: int = 6000, enabled_only: bool = False):
+        """在限定时间内轮询等待按钮出现（界面异步渲染时用）。"""
+        deadline = time.time() + wait_ms / 1000.0
+        while True:
+            btn = self._find_button(page, patterns, enabled_only=enabled_only)
+            if btn is not None:
+                return btn
+            if time.time() >= deadline:
+                return None
+            try:
+                page.wait_for_timeout(600)
+            except Exception:
+                return None
+
     def _click_create_page(self, page) -> None:
-        btn = self._find_create_button(page)
+        """点击建页提交按钮：兼容「一步建页」与「下一步…提交」的多步向导两种情况。"""
+        for _ in range(3):
+            if self._find_button(page, self.PAGE_SUBMIT_BUTTONS) is not None:
+                break
+            nav = self._wait_button(page, self.PAGE_NEXT_BUTTONS, wait_ms=6000)
+            if nav is None:
+                break
+            self.log("[FB] 建页流程为多步向导，点击「下一步」")
+            try:
+                nav.scroll_into_view_if_needed()
+            except Exception:
+                pass
+            nav.click()
+            page.wait_for_timeout(2500)
+
+        btn = self._wait_button(page, self.PAGE_SUBMIT_BUTTONS, wait_ms=12000)
         if btn is None:
-            raise RuntimeError("未找到「建立專頁 / Create Page」按钮，Facebook 页面可能已改版")
+            self.log(f"[FB] 页面诊断：{self._page_probe(page)[:900]}")
+            raise RuntimeError(
+                f"未找到建页提交按钮（当前地址 {page.url}），Facebook 建页表单可能已改版"
+            )
         waiting_msg = False
         for _ in range(60):  # 最多等 2 分钟，留时间手动选类别
-            try:
-                aria = (btn.get_attribute("aria-disabled") or "").lower()
-                enabled = aria != "true" and btn.is_enabled()
-            except Exception:
-                enabled = True
-            if enabled:
+            if self._button_enabled(btn):
                 break
             if not waiting_msg:
-                self.log("[FB] 「建立專頁」按钮仍不可用：请先在浏览器里选择类别。")
+                self.log("[FB] 建页按钮仍不可用：请先在浏览器里选择类别。")
                 self.set_status("请在浏览器选择类别")
                 waiting_msg = True
             page.wait_for_timeout(2000)
@@ -8929,6 +9006,15 @@ class App:
         except Exception:
             pass
         btn.click()
+        page.wait_for_timeout(2000)
+        # 少数流程提交后还要再点一次「完成」收尾
+        done = self._find_button(page, (r"^完成$", r"^Done$", r"^Finish$", r"^Hoàn tất$"))
+        if done is not None:
+            try:
+                done.click()
+                self.log("[FB] 已点击「完成」收尾")
+            except Exception:
+                pass
 
     def _wait_page_created(self, page, name: str, before_links: list,
                            timeout: int = 600) -> dict | None:
