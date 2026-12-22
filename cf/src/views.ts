@@ -2425,7 +2425,7 @@ ${
   return page("爆款参考", "/hitlist", body, user);
 }
 
-export function viewDownload(): string {
+export function viewDownload(user?: User | null): string {
   const body = `
 <div class="hero">
   <div>
@@ -2478,7 +2478,7 @@ export function viewDownload(): string {
   </ul>
 </div>
 `;
-  return page("客户端下载", "", body, null);
+  return page("客户端下载", "/download", body, user ?? null);
 }
 
 // ---------------------------------------------------------------- 登录 / 账号 / 用户管理

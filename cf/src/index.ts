@@ -2958,7 +2958,8 @@ app.get("/download/wangpai-pull.exe", (c) =>
 app.get("/download/wangpai-hitlist.exe", (c) =>
   exeResponse(c, "downloads/wangpai-hitlist.exe", "wangpai-hitlist.exe"),
 );
-app.get("/download", (c) => c.html(viewDownload()));
+// 下载页对未登录也开放；已登录时带上用户，右侧账号菜单才完整
+app.get("/download", async (c) => c.html(viewDownload(await cookieUser(c))));
 
 // 素材：R2 直出，支持 Range 便于拖动视频进度
 app.get("/assets/*", async (c) => {
