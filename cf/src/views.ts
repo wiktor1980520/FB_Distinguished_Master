@@ -2410,6 +2410,13 @@ export function viewRegister(
   return page("注册", "", body, null);
 }
 
+/** 用户身份展示：新注册为普通用户，有生效订阅后显示为订阅用户。 */
+function userRoleLabel(role: string, hasActiveSub = false): string {
+  if (role === "admin") return "管理员";
+  if (role === "agent") return "代理商";
+  return hasActiveSub ? "订阅用户" : "普通用户";
+}
+
 export function viewSettings(
   user: User,
   policy: PublishPolicy,
@@ -2427,10 +2434,11 @@ export function viewSettings(
     notify_fail: number;
     offline_minutes: number;
   } = { webhook: "", notify_offline: 1, notify_fail: 1, offline_minutes: 20 },
+  subscribed = false,
 ): string {
   const body = `
 <h1>账号设置</h1>
-<div class="sub">${e(user.email)} · ${user.role === "admin" ? "管理员" : "普通用户"}</div>
+<div class="sub">${e(user.email)} · ${userRoleLabel(user.role, subscribed)}</div>
 <div class="card">
   <h2>客户端主 Token（注册机器用）</h2>
   <div class="sub">客户端首次连接时用这个 Token 注册，服务端会给每台机器发一个独立 Token；主 Token 不要填到日常发布机器上共用。</div>
@@ -2558,7 +2566,7 @@ export function viewSettings(
   <h2>当前数据范围</h2>
   <div class="tiles">
     <div class="tile"><div class="k">用户 ID</div><div class="v">${user.id}</div></div>
-    <div class="tile"><div class="k">角色</div><div class="v">${e(user.role)}</div></div>
+    <div class="tile"><div class="k">角色</div><div class="v">${e(userRoleLabel(user.role, subscribed))}</div></div>
     <div class="tile"><div class="k">R2 素材目录</div><div class="v mono">assets/u${user.id}/</div></div>
     <div class="tile"><div class="k">短链</div><div class="v">/l/&lt;code&gt;（全局唯一，点击按用户归因）</div></div>
   </div>
@@ -2566,14 +2574,24 @@ export function viewSettings(
   return page("账号设置", "/settings", body, user);
 }
 
-export function viewUsers(users: User[], me: User, inviteCode = ""): string {
+export function viewUsers(
+  users: Array<User & { has_active_sub?: number }>,
+  me: User,
+  inviteCode = "",
+): string {
   const rows = users
     .map(
       (u) =>
         `<tr><td>${u.id}</td><td><strong>${e(u.name || "-")}</strong>` +
         `<div class="muted mono">${e(u.email)}</div>` +
         `<div class="muted" style="font-size:12px">联系人：${e(u.contact_name || "-")} · 电话：${e(u.contact_phone || "-")} · 联系邮箱：${e(u.contact_email || "-")}</div></td>` +
-        `<td>${u.role === "admin" ? '<span class="badge published">管理员</span>' : u.role === "agent" ? '<span class="badge draft">代理商</span>' : '<span class="badge planned">用户</span>'}</td>` +
+        `<td>${u.role === "admin"
+          ? '<span class="badge published">管理员</span>'
+          : u.role === "agent"
+            ? '<span class="badge draft">代理商</span>'
+            : u.has_active_sub
+              ? '<span class="badge published">订阅用户</span>'
+              : '<span class="badge planned">普通用户</span>'}</td>` +
         `<td class="mono muted">${e(u.api_token.slice(0, 8))}…${e(u.api_token.slice(-4))}</td>` +
         `<td>${u.status === "active" ? '<span class="badge published">启用</span>' : '<span class="badge failed">停用</span>'}</td>` +
         `<td>${u.id === me.id ? '<span class="tag">当前账号</span>' :

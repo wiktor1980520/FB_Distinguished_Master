@@ -3735,7 +3735,8 @@ app.get("/settings", async (c) => {
       created_at: string;
     }>();
   const alerts = await getAlertSettings(c.env, user.id);
-  return c.html(viewSettings(user, policy, clients.results, alerts));
+  const summary = await effectiveSubscription(c.env.DB, user.id);
+  return c.html(viewSettings(user, policy, clients.results, alerts, summary.active));
 });
 
 /** 重置某台机器的 Token：旧 Token 立即失效，客户端下次请求会自动重新注册。 */
@@ -3896,9 +3897,12 @@ const isAdmin = (c: Ctx) => c.get("user").role === "admin";
 app.get("/admin/users", async (c) => {
   if (!isAdmin(c)) return c.redirect("/", 303);
   const rows = await c.env.DB.prepare(
-    "SELECT id,email,name,role,api_token,status,created_at,contact_name,contact_phone,contact_email" +
-      " FROM users ORDER BY id",
-  ).all<User>();
+    "SELECT u.id,u.email,u.name,u.role,u.api_token,u.status,u.created_at," +
+      " u.contact_name,u.contact_phone,u.contact_email," +
+      " EXISTS(SELECT 1 FROM subscription_orders o WHERE o.user_id=u.id AND o.status='active'" +
+      " AND o.end_at>datetime('now','+8 hours')) AS has_active_sub" +
+      " FROM users u ORDER BY u.id",
+  ).all<User & { has_active_sub?: number }>();
   return c.html(viewUsers(rows.results, c.get("user"), c.env.INVITE_CODE ?? ""));
 });
 
