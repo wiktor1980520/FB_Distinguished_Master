@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.15"
+CLIENT_VERSION = "2026-12-22.16"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -3511,6 +3511,15 @@ BOGUS_FB_NAMES = (
 )
 
 
+_FB_UI_HEADING_RE = re.compile(
+    r"^(?:finish setting up|set up your page|complete your page|your page is ready|"
+    r"manage (?:this )?page|pages you manage|page setup|create a page|add a page|"
+    r"edit page|page transparency|professional dashboard|page access|"
+    r"完成主[页頁]设置|完成[专專][页頁]設定|設定你的[专專][页頁]|管理[主专專][页頁])",
+    re.I,
+)
+
+
 def _is_bogus_fb_name(name: str) -> bool:
     text = (name or "").strip().lower()
     # 浏览器标题可能带未读通知角标：如「(1) Facebook」「(20+) 首页」
@@ -3520,6 +3529,8 @@ def _is_bogus_fb_name(name: str) -> bool:
     if text.startswith(("profile picture for", "cover photo for", "大頭貼", "大头贴", "封面相片")):
         return True
     if re.match(r"^facebook(\s*[-–—|｜].*)?$", text):
+        return True
+    if _FB_UI_HEADING_RE.match(text):
         return True
     return text in BOGUS_FB_NAMES or text.startswith("管理") or text.endswith("專頁")
 
@@ -3692,7 +3703,8 @@ _FB_PAGE_STRUCTURE_JS = r"""() => {
     } catch (e) { return null; }
   };
 
-  // 1) 主区域标题候选：语义标题标签优先，没有时取主区域最大字号文本
+  // 1) 主区域标题候选：同时收集语义标题与主区域大字号文本，
+  //    新版主页后台的真实主页名可能是 strong/[dir=auto]，不能只信卡片里的 h2 文案
   const seenHeading = new Set();
   const addHeading = (el, semantic) => {
     if (!el || seenHeading.has(el)) return;
@@ -3709,14 +3721,22 @@ _FB_PAGE_STRUCTURE_JS = r"""() => {
       weight = parseInt(st.fontWeight || "0", 10) || 0;
     } catch (e) {}
     if (!semantic && size < 16) return;
-    out.headings.push({ text: text, size: size, weight: weight, top: rect.top, left: rect.left, semantic: semantic });
+    out.headings.push({
+      text: text, size: size, weight: weight, top: rect.top, left: rect.left, semantic: semantic,
+      rect: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height },
+    });
   };
   for (const el of main.querySelectorAll('h1,h2,h3,[role="heading"]')) addHeading(el, true);
-  if (!out.headings.length) {
-    for (const el of main.querySelectorAll('strong,[dir="auto"]')) addHeading(el, false);
+  for (const el of main.querySelectorAll('span,div,p,strong,b,[dir="auto"]')) {
+    try {
+      if (el.children && el.children.length > 0) continue;
+      const size = parseFloat(window.getComputedStyle(el).fontSize || "0") || 0;
+      if (size < 18) continue;
+      addHeading(el, false);
+    } catch (e) {}
   }
   out.headings.sort((a, b) => (b.size - a.size) || ((b.weight || 0) - (a.weight || 0)) || (a.top - b.top));
-  out.headings = out.headings.slice(0, 12);
+  out.headings = out.headings.slice(0, 16);
 
   // 标题几何：优先可见 h1，其次主区域最大字号标题
   try {
@@ -3861,9 +3881,10 @@ def _resolve_fb_page_identity(snap: dict, current_url: str = "") -> dict:
                 meta_name, meta_source = cleaned, src
                 break
 
-    # 主区域最大标题：语义标题优先，其次主区域大字号文本（需 >= 18px）
+    # 主区域标题：按字号/字重排序后取首个可信候选项（语义标题与大字号文本一起参与）
     heading_text = ""
     heading_size = 0.0
+    heading_rect = None
     for row in snap.get("headings") or []:
         raw = str(row.get("text") or "").strip()
         if not raw:
@@ -3880,6 +3901,17 @@ def _resolve_fb_page_identity(snap: dict, current_url: str = "") -> dict:
         if not semantic and size < 18:
             continue
         heading_text, heading_size = cleaned, size
+        rect = row.get("rect") or {}
+        if rect and float(rect.get("width") or 0) > 0:
+            heading_rect = {
+                "text": cleaned,
+                "left": float(rect.get("left") or 0),
+                "top": float(rect.get("top") or 0),
+                "right": float(rect.get("right") or 0),
+                "bottom": float(rect.get("bottom") or 0),
+                "width": float(rect.get("width") or 0),
+                "height": float(rect.get("height") or 0),
+            }
         break
 
     name, source, consistent = "", "", True
@@ -3921,6 +3953,7 @@ def _resolve_fb_page_identity(snap: dict, current_url: str = "") -> dict:
         "og_image": str(snap.get("og_image") or "").strip(),
         "heading": heading_text,
         "heading_size": heading_size,
+        "heading_rect": heading_rect,
         "meta_name": meta_name,
     }
 
@@ -3939,13 +3972,26 @@ _FB_LOCATE_PHOTO_CONTROL_JS = r"""(kind) => {
   });
   let target = { x: kind === "avatar" ? 220 : 520, y: kind === "avatar" ? 330 : 180 };
   try {
-    const h = main.querySelector("h1") || main.querySelector('[role="heading"]');
-    if (h) {
-      const r = h.getBoundingClientRect();
-      if (r && r.width > 0) {
-        if (kind === "avatar") target = { x: Math.max(24, r.left - 70), y: (r.top + r.bottom) / 2 };
-        else target = { x: r.left + 200, y: Math.max(24, r.top - 110) };
-      }
+    let best = null;
+    for (const h of main.querySelectorAll('h1,h2,h3,[role="heading"],span,div,p,strong,b,[dir="auto"]')) {
+      try {
+        if (h.closest('[role="dialog"],[role="navigation"]')) continue;
+        if (h.children && h.children.length > 0 && !/^(H1|H2|H3)$/i.test(h.tagName) && h.getAttribute("role") !== "heading") continue;
+        const r = h.getBoundingClientRect();
+        if (!r || r.width <= 0 || r.height <= 0) continue;
+        const text = clean(h.innerText || h.textContent || "");
+        if (!text || text.length > 80 || text.indexOf("\n") >= 0) continue;
+        const st = window.getComputedStyle(h);
+        const size = parseFloat(st.fontSize || "0") || 0;
+        const weight = parseInt(st.fontWeight || "0", 10) || 0;
+        if (!best || size > best.size || (size === best.size && weight > best.weight)) {
+          best = { size: size, weight: weight, left: r.left, top: r.top, bottom: r.bottom };
+        }
+      } catch (e) {}
+    }
+    if (best) {
+      if (kind === "avatar") target = { x: Math.max(24, best.left - 70), y: (best.top + best.bottom) / 2 };
+      else target = { x: best.left + 200, y: Math.max(24, best.top - 110) };
     }
   } catch (e) {}
   const pick = [];
@@ -4099,6 +4145,8 @@ def read_fb_page_structure(page) -> dict:
     except Exception:
         pass
     identity = _resolve_fb_page_identity(snap, cur_url)
+    # 头像/封面几何以“已校验的主页名标题”为锚点，避免把后台卡片标题当成主页标题导致图片匹配偏移
+    snap["heading"] = identity.get("heading_rect")
     photos = {
         "avatar": _resolve_fb_photo_state(snap, "avatar"),
         "cover": _resolve_fb_photo_state(snap, "cover"),
@@ -7566,16 +7614,17 @@ class App:
             return False
 
     def _fb_choose_photo_in_dialog(self, page, image: Path) -> bool:
-        """点击入口后，优先使用弹窗内图片 file input，其次找上传图片入口并选中本地文件。"""
+        """点击入口后，在弹窗/浮层里先点上传入口进入上传流程，再选中本地文件。"""
         deadline = time.time() + 10
         while time.time() < deadline:
             dialogs = self._visible_dialogs(page)
-            # 1) 弹窗内优先：现成的图片 file input，其次上传入口按钮
+            # 1) 弹窗内优先：先点击「Upload from computer / 选择文件」等上传入口建立上传流程，
+            #    没有入口时再退回到弹窗内的隐藏 file input（避免直接写 input 但未触发 FB 上传逻辑）
             for dlg in dialogs:
-                if self._fb_set_file_input_in(dlg, image):
-                    return True
                 trigger = self._find_upload_trigger(dlg, self.PAGE_UPLOAD_PATTERNS)
                 if trigger is not None and self._click_and_choose(page, trigger, image):
+                    return True
+                if self._fb_set_file_input_in(dlg, image):
                     return True
             # 2) 浮层菜单可能不是 role=dialog，退回整页找上传入口
             trigger = self._find_upload_trigger(page, self.PAGE_UPLOAD_PATTERNS)
