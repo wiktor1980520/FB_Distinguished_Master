@@ -1874,8 +1874,8 @@ export async function viewQueue(
     .first<{ c: number }>();
   const total = Number(totalRow?.c ?? 0);
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
-  const page = Math.min(pageReq, totalPages);
-  const offset = (page - 1) * pageSize;
+  const currentPage = Math.min(pageReq, totalPages);
+  const offset = (currentPage - 1) * pageSize;
   const plans = await env.DB.prepare(
     "SELECT p.*, a.name AS account_name, e.title AS ep_title" +
       " FROM plans p JOIN accounts a ON p.account_id=a.id JOIN episodes e ON p.episode_id=e.id" +
@@ -2013,16 +2013,16 @@ export async function viewQueue(
     return s ? `/queue?${s}` : "/queue";
   };
   const prevPage =
-    page > 1
-      ? `<a class="btn sm" href="${makePageLink(page - 1)}">上一页</a>`
+    currentPage > 1
+      ? `<a class="btn sm" href="${makePageLink(currentPage - 1)}">上一页</a>`
       : '<span class="btn sm" style="opacity:.4;pointer-events:none">上一页</span>';
   const nextPage =
-    page < totalPages
-      ? `<a class="btn sm" href="${makePageLink(page + 1)}">下一页</a>`
+    currentPage < totalPages
+      ? `<a class="btn sm" href="${makePageLink(currentPage + 1)}">下一页</a>`
       : '<span class="btn sm" style="opacity:.4;pointer-events:none">下一页</span>';
   const pagerBar =
     `<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 12px">` +
-    `<span class="muted" style="font-size:13px">共 ${total} 条 · 第 ${page}/${totalPages} 页（每页 ${pageSize} 条）</span>` +
+    `<span class="muted" style="font-size:13px">共 ${total} 条 · 第 ${currentPage}/${totalPages} 页（每页 ${pageSize} 条）</span>` +
     `<div style="display:flex;gap:8px;align-items:center">${prevPage}${nextPage}</div></div>`;
   const statusOpts = [
     ["", "全部状态"],
