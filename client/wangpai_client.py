@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.6"
+CLIENT_VERSION = "2026-12-22.7"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -3402,6 +3402,12 @@ BOGUS_FB_NAMES = (
     "管理專頁", "管理主页", "管理粉絲專頁", "管理粉丝专页",
     "manage pages", "manage page", "pages", "facebook", "home",
     "首頁", "首页", "通知", "notifications", "messenger", "log in", "login",
+    # 个人主页的页签/栏目名，容易被正文解析误当成账号名称
+    "about", "about me", "intro", "details", "posts", "photos", "videos", "reels",
+    "friends", "followers", "following", "groups", "mentions", "reviews", "more",
+    "see more", "community", "about the page",
+    "關於", "关于", "簡介", "简介", "相片", "影片", "帖子", "朋友", "追蹤者", "追踪者",
+    "追蹤中", "追踪中", "粉絲", "粉丝", "更多", "社群", "評論", "评论",
 )
 
 
@@ -3536,11 +3542,17 @@ def _profile_name_from_page(page) -> str:
     stat_re = re.compile(
         r"^[\d.,萬万KkMm\+ ]*\s*(位朋友|friends?|位追蹤者|人追蹤|followers?)$", re.I
     )
+    def good(line: str) -> bool:
+        text = (line or "").strip()
+        if not text or len(text) > 60:
+            return False
+        cleaned = _clean_fb_name(text)
+        return bool(cleaned) and not _is_bogus_fb_name(cleaned)
     for i, line in enumerate(lines):
-        if i > 0 and stat_re.match(line):
+        if i > 0 and stat_re.match(line) and good(lines[i - 1]):
             return lines[i - 1]
     for i, line in enumerate(lines):
-        if line in ("新增至限時動態", "Add to story") and i >= 2:
+        if line in ("新增至限時動態", "Add to story") and i >= 2 and good(lines[i - 2]):
             return lines[i - 2]
     return ""
 
@@ -8816,8 +8828,9 @@ class App:
             pass
         loc.fill(name)
 
-    def _pick_page_category(self, page, category: str) -> None:
-        loc = self._first_visible(page, [
+    def _find_category_input(self, page):
+        """找到建页表单里的类别搜索/下拉输入框（不同语言、不同表单结构）。"""
+        return self._first_visible(page, [
             'input[placeholder*="搜尋類別"]',
             'input[placeholder*="搜索类别"]',
             'input[placeholder*="Search categories" i]',
@@ -8830,6 +8843,10 @@ class App:
             'div[role="combobox"] input',
             'input[role="combobox"]',
         ])
+
+    def _pick_page_category(self, page, category: str) -> None:
+        """选择主页类别：优先在搜索下拉里点文字匹配项；再试热门类别按钮/菜单项。"""
+        loc = self._find_category_input(page)
         if loc is None:
             self.log("[FB] 未找到类别搜索框，稍后可在浏览器手动选择")
             return
@@ -8840,6 +8857,43 @@ class App:
             "娛樂", "娱乐", "Entertainment", "Giải trí",
             "數碼創作者", "数字创作者", "Digital creator", "Người sáng tạo kỹ thuật số",
         ]
+
+        def click_matching_option(label: str) -> bool:
+            """只点文字匹配的选项；没有匹配就不点，避免选成别的类别。"""
+            try:
+                options = page.locator('[role="option"]')
+                n = options.count()
+                for i in range(min(n, 12)):
+                    opt = options.nth(i)
+                    try:
+                        if not opt.is_visible():
+                            continue
+                        txt = (opt.inner_text() or "").strip()
+                        if txt and label.lower() in txt.lower():
+                            opt.click(timeout=3000)
+                            return True
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+            try:
+                box = page.locator('div[role="listbox"]').first
+                if box.count() and box.is_visible():
+                    item = box.get_by_text(re.compile(re.escape(label), re.I)).first
+                    if item.count() and item.is_visible():
+                        item.click(timeout=3000)
+                        return True
+            except Exception:
+                pass
+            try:
+                item = page.get_by_role("menuitem", name=re.compile(re.escape(label), re.I)).first
+                if item.count() and item.is_visible():
+                    item.click(timeout=3000)
+                    return True
+            except Exception:
+                pass
+            return False
+
         seen = set()
         for label in candidates:
             label = (label or "").strip()
@@ -8848,50 +8902,54 @@ class App:
             seen.add(label)
             try:
                 loc.click()
+            except Exception:
+                pass
+            try:
                 page.keyboard.press("Control+A")
                 page.keyboard.press("Backspace")
+            except Exception:
+                pass
+            try:
                 loc.fill("")
-                page.keyboard.type(label, delay=50)
-                page.wait_for_timeout(1600)
-                options = page.locator('div[role="option"]')
-                if options.count():
-                    options.first.click(timeout=3000)
-                    page.wait_for_timeout(900)
-                    self.log(f"[FB] 已选择类别：{label}")
-                    return
-                # 部分版本的类别下拉不是 role=option，改在 listbox 里按文字点
-                try:
-                    box = page.locator('div[role="listbox"]').first
-                    if box.count() and box.is_visible():
-                        item = box.get_by_text(re.compile(re.escape(label), re.I)).first
-                        if item.count() and item.is_visible():
-                            item.click(timeout=3000)
-                            page.wait_for_timeout(900)
-                            self.log(f"[FB] 已选择类别：{label}")
-                            return
-                except Exception:
-                    pass
-                page.keyboard.press("Escape")
-                page.wait_for_timeout(300)
+            except Exception:
+                pass
+            try:
+                page.keyboard.type(label, delay=60)
             except Exception:
                 continue
-        # 热门类别快捷按钮（界面语言可能是繁体/简体/英文）
+            picked = False
+            for _ in range(5):  # 等下拉结果渲染，最长约 3 秒
+                page.wait_for_timeout(600)
+                if click_matching_option(label):
+                    picked = True
+                    break
+            if picked:
+                page.wait_for_timeout(900)
+                self.log(f"[FB] 已选择类别：{label}")
+                return
+            try:
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(250)
+            except Exception:
+                pass
+        # 热门类别快捷按钮/菜单项（界面语言可能是繁体/简体/英文/越南文）
         for label in ("Reels 創作者", "Reels 创作者", "Reel creator", "Reels creator",
                       "Nhà sáng tạo Reels",
                       "數碼創作者", "数字创作者", "Digital creator",
                       "Người sáng tạo kỹ thuật số",
                       "個人網站", "个人网站", "Personal website", "Trang web cá nhân",
                       "娛樂", "娱乐", "Giải trí"):
-            try:
-                chip = page.get_by_role("button", name=re.compile(re.escape(label))).first
-                if chip.count() and chip.is_visible():
-                    chip.click()
-                    page.wait_for_timeout(900)
-                    self.log(f"[FB] 已选择类别（快捷）：{label}")
-                    return
-            except Exception:
-                continue
-        self.log("[FB] 未能自动选中类别，请在浏览器里手动选择一个类别")
+            for role in ("button", "menuitem"):
+                try:
+                    chip = page.get_by_role(role, name=re.compile(re.escape(label), re.I)).first
+                    if chip.count() and chip.is_visible():
+                        chip.click(timeout=5000)
+                        page.wait_for_timeout(900)
+                        self.log(f"[FB] 已选择类别（快捷）：{label}")
+                        return
+                except Exception:
+                    continue
+        self.log("[FB] 未能自动选中类别，继续走建页流程（可稍后在主页设置里补选）")
 
     def _fill_page_bio(self, page, bio: str) -> None:
         loc = self._first_visible(page, [
@@ -8952,21 +9010,25 @@ class App:
         只认真正可点的节点：role=button/可点击祖先。之前用裸文本匹配会命中
         表单标题（如 <h1>建立專頁</h1>），点它没有任何反应，导致向导卡在第一步。
         """
-        clickable_js = """(el) => !!(el.closest && el.closest('[role="button"],button,a,[role="link"]'))"""
+        clickable_js = (
+            "(el) => !!(el.closest && el.closest("
+            "'[role=\"button\"],button,a,[role=\"link\"],[role=\"menuitem\"],[role=\"option\"]'))"
+        )
         for root in self._button_roots(page):
             for pat in patterns:
                 rx = re.compile(pat, re.I)
-                try:
-                    loc = root.get_by_role("button", name=rx)
-                    for i in range(min(loc.count(), 5)):
-                        cand = loc.nth(i)
-                        if not cand.is_visible():
-                            continue
-                        if enabled_only and not self._button_enabled(cand):
-                            continue
-                        return cand
-                except Exception:
-                    pass
+                for role in ("button", "menuitem"):
+                    try:
+                        loc = root.get_by_role(role, name=rx)
+                        for i in range(min(loc.count(), 5)):
+                            cand = loc.nth(i)
+                            if not cand.is_visible():
+                                continue
+                            if enabled_only and not self._button_enabled(cand):
+                                continue
+                            return cand
+                    except Exception:
+                        pass
                 try:
                     loc = root.get_by_text(rx)
                     for i in range(min(loc.count(), 5)):
@@ -9077,12 +9139,25 @@ class App:
         clicked_step = 0
         submit_clicks = 0
         last_note = 0.0
+        category_retried = False
         deadline = time.time() + 300  # 自动推进最多 5 分钟，期间人工操作也能被接住
         while time.time() < deadline:
             if not self._on_create_form(page):
                 return
             if bio:
                 self._fill_bio_if_present(page, bio)
+            # 新版向导可能把类别放到后续步骤：进入下一步后再试一次类别选择
+            if category and clicked_step > 0 and not category_retried:
+                cat_input = self._find_category_input(page)
+                if cat_input is not None:
+                    category_retried = True
+                    cur = ""
+                    try:
+                        cur = (cat_input.input_value() or "").strip()
+                    except Exception:
+                        pass
+                    if not cur:
+                        self._pick_page_category(page, category)
 
             # 1) 可用的提交按钮
             btn = self._find_button(page, self.PAGE_SUBMIT_BUTTONS, enabled_only=True)
