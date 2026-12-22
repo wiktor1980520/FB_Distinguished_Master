@@ -27,6 +27,10 @@ export interface Account {
   manual_note?: string | null;
   provision_lease_until?: string | null;
   provision_attempts?: number | null;
+  avatar_ok?: number | null;
+  cover_ok?: number | null;
+  profile_checked_at?: string | null;
+  profile_note?: string | null;
 }
 
 export interface Episode {

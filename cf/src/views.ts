@@ -1075,7 +1075,32 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
             ? `<div class="mono" style="font-size:12px">所属个人号：#${ownerId} ${e(nameById.get(ownerId) ?? "")}</div>`
             : '<div class="muted" style="font-size:11px">所属个人号未关联 · 客户端同步后自动回填</div>';
 
+      const profileCell =
+        r.platform === "facebook_profile"
+          ? ""
+          : (() => {
+              const av = Number(r.avatar_ok || 0);
+              const cv = Number(r.cover_ok || 0);
+              if (!r.profile_checked_at) {
+                return '<div class="muted" style="font-size:11px;margin-top:4px">主页资料：待巡检</div>';
+              }
+              const avText = av ? "头像✓" : '<span style="color:#b45309">缺头像</span>';
+              const cvText = cv ? "封面✓" : '<span style="color:#b45309">缺封面</span>';
+              return (
+                `<div class="muted" style="font-size:11px;margin-top:4px">主页资料：${avText} · ${cvText}</div>` +
+                (r.profile_note
+                  ? `<div class="muted" style="font-size:11px">${e(r.profile_note)}</div>`
+                  : "")
+              );
+            })();
+
       const actions: string[] = [];
+      if (r.platform !== "facebook_profile") {
+        actions.push(
+          `<form method="post" action="/accounts/${r.id}/profile-reset" style="display:inline">` +
+            '<button class="btn sm" type="submit" title="让客户端重新检查并补全头像/封面">巡检资料</button></form>',
+        );
+      }
       if (cred) {
         actions.push(`<a class="btn sm" href="/accounts/${r.id}/credentials">更新凭证</a>`);
         actions.push(
@@ -1115,6 +1140,7 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
         `<td class="mono muted" style="max-width:200px">${e(r.page_url ?? "")}</td>` +
         `<td>${r.published}</td><td>${r.clicks}</td>` +
         `<td><span class="badge ${stateCls}">${e(stateLabel)}</span>` +
+        profileCell +
         `${errText ? `<div class="muted" style="max-width:200px;font-size:11px;margin-top:4px">${e(errText)}</div>` : ""}` +
         `${cred && cred.cred_updated_at ? `<div class="muted mono" style="font-size:11px">凭证更新 ${e(fmtOrDash(cred.cred_updated_at))}</div>` : ""}</td>` +
         `<td><div class="actions">${actions.join("")}</div></td></tr>`

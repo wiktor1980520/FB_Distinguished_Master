@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.8"
+CLIENT_VERSION = "2026-12-22.9"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -3792,6 +3792,8 @@ class App:
         self._metrics_running = False
         self._page_jobs_next_at = 0.0
         self._page_jobs_running = False
+        self._profile_next_at = 0.0
+        self._profile_running = False
         self._provision_next_at = 0.0
         self._provision_running = False
         self._deletions_next_at = 0.0
@@ -5789,6 +5791,12 @@ class App:
             self._page_jobs_running = True
             self._spawn_agent_slot("pages", self._agent_page_job_slot_worker, "创建主页")
             active += 1
+        # 主页资料巡检：补全缺头像/封面的主页，并周期性复检（占用一个槽位）
+        if now >= self._profile_next_at and not self._profile_running and active < slots:
+            self._profile_next_at = now + 10 * 60
+            self._profile_running = True
+            self._spawn_agent_slot("profile", self._agent_profile_slot_worker, "主页巡检")
+            active += 1
         if active >= slots:
             self.ui(self._update_agent_status)
             return
@@ -5883,6 +5891,238 @@ class App:
             self.log(f"[建页] 处理建页任务异常：{exc}")
         finally:
             self._page_jobs_running = False
+
+    def _agent_profile_slot_worker(self) -> None:
+        did = False
+        try:
+            did = self._agent_process_page_profiles()
+        except Exception as exc:
+            self.log(f"[巡检] 主页资料巡检异常：{exc}")
+        finally:
+            self._profile_running = False
+            self._profile_next_at = time.time() + (300 if did else 900)
+
+    def _report_page_profile(self, account_id: int, token: str, avatar_ok=None,
+                             cover_ok=None, name: str = "", note: str = "") -> dict:
+        """回传主页资料巡检结果到服务端（头像/封面是否就绪、真实主页名）。"""
+        if not account_id:
+            return {}
+        payload: dict = {"note": (note or "")[:180]}
+        if avatar_ok is not None:
+            payload["avatar_ok"] = int(avatar_ok)
+        if cover_ok is not None:
+            payload["cover_ok"] = int(cover_ok)
+        if name:
+            payload["name"] = name
+        try:
+            res = self._api_request(
+                "POST", f"/api/agent/accounts/{int(account_id)}/profile", payload, token=token
+            )
+            return res if isinstance(res, dict) else {}
+        except Exception as exc:
+            self.log(f"[巡检] 回传主页资料失败：{exc}")
+            return {}
+
+    def _download_profile_asset(self, account_id: int, kind: str, url: str) -> Path | None:
+        """下载用于补全主页资料的封面素材图，失败返回 None。"""
+        url = (url or "").strip()
+        if not url:
+            return None
+        ext = os.path.splitext(urllib.parse.urlparse(url).path)[1].lower()
+        if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+            ext = ".jpg"
+        folder = BASE_DIR / ".state" / "page_assets"
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"profile_{account_id}_{kind}{ext}"
+        if target.exists() and target.stat().st_size >= 1024:
+            return target
+        tmp = target.with_suffix(target.suffix + ".part")
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as fh:
+                shutil.copyfileobj(resp, fh)
+            if tmp.stat().st_size < 1024:
+                try:
+                    tmp.unlink()
+                except Exception:
+                    pass
+                return None
+            tmp.replace(target)
+            return target
+        except Exception as exc:
+            self.log(f"[巡检] 下载{ '头像' if kind == 'avatar' else '封面' }素材失败：{exc}")
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
+            return None
+
+    @staticmethod
+    def _page_photo_presence(page, kind: str) -> str:
+        """判断主页的头像/封面是已有（present）、缺失（missing）还是无法判断（unknown）。"""
+        try:
+            text = page.evaluate(
+                """() => {
+                  const parts = [];
+                  for (const el of document.querySelectorAll('[aria-label],[title],button,[role="button"]')) {
+                    const a = el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title') || '');
+                    if (a) parts.push(a);
+                    if (el.innerText) parts.push(el.innerText);
+                  }
+                  return parts.join('\\n').slice(0, 60000);
+                }"""
+            ) or ""
+        except Exception:
+            text = ""
+        low = str(text).lower()
+        if kind == "avatar":
+            missing = ("add profile picture", "add profile photo", "upload profile picture",
+                       "upload profile photo", "新增頭像", "新增头像", "添加头像", "上傳頭像", "上传头像")
+            present = ("edit profile picture", "edit profile photo", "change profile picture",
+                       "change profile photo", "update profile picture", "update profile photo",
+                       "編輯大頭貼", "編輯頭像", "更换头像", "更換頭像", "編輯個人頭像")
+        else:
+            missing = ("add cover photo", "add cover picture", "upload cover photo",
+                       "新增封面", "添加封面", "上傳封面", "上传封面")
+            present = ("edit cover photo", "edit cover picture", "change cover photo",
+                       "update cover photo", "編輯封面", "更换封面", "更換封面")
+        if any(w in low for w in missing):
+            return "missing"
+        if any(w in low for w in present):
+            return "present"
+        return "unknown"
+
+    def _agent_process_page_profiles(self) -> bool:
+        """主页资料巡检：补全缺失的头像/封面，并把页面真实名称回传服务端。"""
+        from playwright.sync_api import sync_playwright
+        try:
+            token = self._client_token()
+        except Exception as exc:
+            self.log(f"[巡检] 机器凭证不可用：{exc}")
+            return False
+        try:
+            res = self._api_request("GET", "/api/agent/page-profile/tasks?limit=1", token=token)
+        except Exception as exc:
+            self.log(f"[巡检] 获取主页巡检任务失败：{exc}")
+            return False
+        items = res.get("items") or []
+        if not items:
+            return False
+        item = items[0]
+        account_id = int(item.get("account_id") or 0)
+        page_url = str(item.get("page_url") or "")
+        account = self._agent_find_account(page_url)
+        if not account and account_id:
+            account = next(
+                (a for a in list_accounts_local()
+                 if int(a.get("server_account_id") or 0) == account_id),
+                None,
+            )
+        if not account:
+            self.log(f"[巡检] 本机找不到主页环境：{item.get('name') or page_url}")
+            self._report_page_profile(account_id, token, note="本机缺少该主页环境")
+            return True
+        env_dir = ensure_account_profile(account, create=False)
+        if not Path(env_dir).exists():
+            self.log(f"[巡检] 主页环境不存在：{item.get('name') or account_id}")
+            self._report_page_profile(account_id, token, note="本机缺少主页浏览器环境")
+            return True
+        name = str(item.get("name") or account.get("name") or "")
+        self._begin_task_log("主页巡检")
+        self.log(f"[巡检] 检查主页：{name}（{page_url}）")
+        avatar = self._download_profile_asset(account_id, "avatar", str(item.get("avatar_url") or ""))
+        cover = self._download_profile_asset(account_id, "cover", str(item.get("cover_url") or ""))
+        avatar_ok = 0
+        cover_ok = 0
+        page_name = ""
+        notes: list = []
+        cfg = load_config()
+        headless = bool(cfg.get("agent_headless", True))
+        with sync_playwright() as p:
+            try:
+                ctx = launch_fb_context(p, env_dir, account, headless=headless)
+            except Exception as exc:
+                self.log(f"[巡检] 打开主页环境失败：{exc}")
+                self._report_page_profile(account_id, token, note=f"打开环境失败：{str(exc)[:80]}")
+                return True
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            try:
+                page.goto(fb_english_url(page_url), wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(4500)
+                # 读取页面实际显示的主页名称，用于修正占位名（如「个人主页 574500」）
+                try:
+                    h1_text = ""
+                    h1 = page.locator("h1").first
+                    if h1.count():
+                        h1_text = _clean_fb_name((h1.inner_text() or "").strip())
+                    title_text = _clean_fb_name((page.title() or "").split("|")[0].strip())
+                    for cand in (h1_text, title_text):
+                        if cand and not _is_bogus_fb_name(cand) and not cand.lower().startswith(("facebook", "log in")):
+                            page_name = cand
+                            break
+                except Exception:
+                    page_name = ""
+                state_avatar = self._page_photo_presence(page, "avatar")
+                state_cover = self._page_photo_presence(page, "cover")
+                need_avatar = state_avatar == "missing" or (
+                    state_avatar == "unknown" and not int(item.get("avatar_ok") or 0))
+                need_cover = state_cover == "missing" or (
+                    state_cover == "unknown" and not int(item.get("cover_ok") or 0))
+                avatar_ok = 1 if state_avatar == "present" else 0
+                cover_ok = 1 if state_cover == "present" else 0
+                if need_avatar:
+                    if avatar and avatar.exists():
+                        avatar_ok = 1 if self._set_page_photo(page, avatar, "avatar") else 0
+                        notes.append("头像已补" if avatar_ok else "头像补全失败")
+                    else:
+                        notes.append("缺头像但无可下载素材")
+                elif avatar_ok:
+                    notes.append("头像已有")
+                if need_cover:
+                    page.wait_for_timeout(1200)
+                    if cover and cover.exists():
+                        cover_ok = 1 if self._set_page_photo(page, cover, "cover") else 0
+                        notes.append("封面已补" if cover_ok else "封面补全失败")
+                    else:
+                        notes.append("缺封面但无可下载素材")
+                elif cover_ok:
+                    notes.append("封面已有")
+                # 重新加载主页复检一次，避免提交失败却误报完成
+                if avatar_ok or cover_ok:
+                    page.wait_for_timeout(2500)
+                    try:
+                        page.goto(fb_english_url(page_url), wait_until="domcontentloaded", timeout=60000)
+                        page.wait_for_timeout(3500)
+                        after_avatar = self._page_photo_presence(page, "avatar")
+                        after_cover = self._page_photo_presence(page, "cover")
+                        if after_avatar == "missing":
+                            avatar_ok = 0
+                        elif after_avatar == "present":
+                            avatar_ok = 1
+                        if after_cover == "missing":
+                            cover_ok = 0
+                        elif after_cover == "present":
+                            cover_ok = 1
+                    except Exception:
+                        pass
+            except Exception as exc:
+                notes.append(f"巡检异常：{str(exc)[:80]}")
+                self.log(f"[巡检] 主页巡检异常：{exc}")
+            finally:
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+        note = "，".join(notes)[:180]
+        self.log(
+            f"[巡检] {name} 结果：头像={'✓' if avatar_ok else '×'} 封面={'✓' if cover_ok else '×'}（{note}）"
+        )
+        self._report_page_profile(
+            account_id, token, avatar_ok, cover_ok,
+            name=page_name if page_name and page_name != name else "",
+            note=note,
+        )
+        return True
 
     def _agent_provision_slot_worker(self) -> None:
         try:
@@ -6322,6 +6562,7 @@ class App:
         result: dict | None = None
         error = ""
         verified = False
+        brand_note = ""
         with sync_playwright() as p:
             ctx = launch_fb_context(p, env_dir, account, headless=False)
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
@@ -6474,6 +6715,14 @@ class App:
                     reported = True
                     server_env = report_res.get("env") if isinstance(report_res, dict) else None
                     server_acc_id = int((report_res or {}).get("account_id") or 0) or None
+                    if server_acc_id:
+                        av_ok = 1 if "头像已设置" in brand_note else 0
+                        cv_ok = 1 if "封面已设置" in brand_note else 0
+                        self._report_page_profile(
+                            server_acc_id, token, av_ok, cv_ok,
+                            name=str(result.get("name") or ""),
+                            note=f"建页后资料：{brand_note or '未设置头像/封面'}",
+                        )
                     page_env = None
                     if isinstance(server_env, dict) and server_env.get("env_id"):
                         page_env = adopt_server_env(
@@ -6699,6 +6948,7 @@ class App:
             entry_patterns = [
                 r"^(Edit|Change|Update|Replace)\s+profile\s+(picture|photo)",
                 r"^(Add|Upload)\s+profile\s+(picture|photo)",
+                r"^Add\s+(a\s+)?photo$",
                 r"^(編輯|變更|更換|修改|更新)(大頭貼照|大頭貼|頭像|头像|個人大頭貼|个人头像|專頁頭像|主页头像)",
                 r"^(新增|添加|上傳|上传)(大頭貼照|大頭貼|頭像|头像)",
             ]
@@ -6709,6 +6959,7 @@ class App:
                 '[aria-label*="Upload profile picture" i]',
                 '[aria-label*="Edit profile photo" i]',
                 '[aria-label*="Add profile photo" i]',
+                '[aria-label*="Add photo" i]',
                 '[aria-label*="編輯大頭貼"]',
                 '[aria-label*="更換大頭貼"]',
                 '[aria-label*="新增大頭貼"]',
