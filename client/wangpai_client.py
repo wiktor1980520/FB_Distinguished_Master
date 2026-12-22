@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.17"
+CLIENT_VERSION = "2026-12-22.20"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -3801,8 +3801,8 @@ _FB_PAGE_STRUCTURE_JS = r"""() => {
   // 3) 语义控件（供结构化定位头像/封面入口，不依赖固定 xpath）
   const controlSelector = '[role="button"],button,a,[role="link"],[role="menuitem"],[tabindex="0"]';
   const seenCtrl = new Set();
-  for (const el of main.querySelectorAll(controlSelector)) {
-    if (seenCtrl.has(el) || inNoise(el)) continue;
+  for (const el of document.querySelectorAll(controlSelector)) {
+    if (seenCtrl.has(el) || el.closest('[role="dialog"]')) continue;
     seenCtrl.add(el);
     const rect = rectOf(el);
     if (!rect || rect.top > 1600) continue;
@@ -4070,7 +4070,7 @@ _FB_LOCATE_PHOTO_CONTROL_JS = r"""(kind) => {
   const pick = [];
   const sel = '[role="button"],button,a,[role="link"],[role="menuitem"],[tabindex="0"]';
   const seen = new Set();
-  for (const el of main.querySelectorAll(sel)) {
+  for (const el of document.querySelectorAll(sel)) {
     if (seen.has(el)) continue;
     seen.add(el);
     try {
@@ -6414,12 +6414,7 @@ class App:
             self._page_jobs_running = True
             self._spawn_agent_slot("pages", self._agent_page_job_slot_worker, "创建主页")
             active += 1
-        # 主页资料巡检：补全缺头像/封面的主页，并周期性复检（占用一个槽位）
-        if now >= self._profile_next_at and not self._profile_running and active < slots:
-            self._profile_next_at = now + 10 * 60
-            self._profile_running = True
-            self._spawn_agent_slot("profile", self._agent_profile_slot_worker, "主页巡检")
-            active += 1
+        # 主页资料巡检已取消：头像在创建主页时处理，不再后台巡检/周期复检
         if active >= slots:
             self.ui(self._update_agent_status)
             return
@@ -7206,17 +7201,38 @@ class App:
             ctx = launch_fb_context(p, env_dir, account, headless=False)
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             try:
-                try:
-                    before = _managed_page_links(page)
-                except Exception:
-                    before = []
-                for row in before:
-                    same = (row.get("name") or "").strip().lower() == name.lower()
-                    if same and row.get("url"):
-                        self.log(f"[建页] 已存在同名主页，直接登记：{row.get('url')}")
-                        result = {"name": row.get("name") or name, "url": row.get("url"),
-                                  "id": row.get("id") or ""}
-                        break
+                # 任务已绑定建好的主页（人工恢复/重试）：跳过新建，切到目标主页身份后直接补资料
+                pre_page_url = str(job.get("page_url") or "").strip()
+                if pre_page_url.startswith("http"):
+                    self.log(f"[建页] 任务已绑定已建好的主页，跳过新建：{pre_page_url}")
+                    try:
+                        self._try_switch_to_personal(page, pre_page_url, name)
+                        self.log("[建页] 已切换到目标主页身份")
+                    except Exception as exc:
+                        self.log(f"[建页] 切换目标主页身份异常（继续打开主页）：{exc}")
+                    result = {"name": name, "url": pre_page_url,
+                              "id": _fb_entity_token(pre_page_url) or ""}
+                # 上一次建页后浏览器可能停留在新主页身份，先切回绑定个人账号，
+                # 否则「你管理的主页」列表读不到已建好的同名主页，会误触发重复建页。
+                if not result:
+                    try:
+                        personal_url = str(account.get("page_url") or "")
+                        personal_name = str(account.get("name") or "")
+                        self.log("[建页] 先确认浏览器的绑定个人账号身份…")
+                        self._try_switch_to_personal(page, personal_url, personal_name)
+                    except Exception as exc:
+                        self.log(f"[建页] 切换个人账号身份异常（继续检查已有主页）：{exc}")
+                    try:
+                        before = _managed_page_links(page)
+                    except Exception:
+                        before = []
+                    for row in before:
+                        same = (row.get("name") or "").strip().lower() == name.lower()
+                        if same and row.get("url"):
+                            self.log(f"[建页] 已存在同名主页，直接登记：{row.get('url')}")
+                            result = {"name": row.get("name") or name, "url": row.get("url"),
+                                      "id": row.get("id") or ""}
+                            break
 
                 form_ok = True
                 if not result:
@@ -7895,18 +7911,10 @@ class App:
                 notes.append(f"头像设置异常：{exc}")
                 self.log(f"[建页] 设置头像异常：{exc}")
         page.wait_for_timeout(1500)
+        # 巡检功能已取消：创建主页阶段只要求头像设置成功，背景封面有难度直接忽略
         if cover and cover.exists():
-            try:
-                self.set_status("设置主页封面")
-                self.log("[建页] 开始设置主页封面…")
-                if self._set_page_photo(page, cover, "cover"):
-                    notes.append("封面已设置")
-                else:
-                    notes.append("封面未设置")
-            except Exception as exc:
-                notes.append(f"封面设置异常：{exc}")
-                self.log(f"[建页] 设置封面异常：{exc}")
-        # 重新打开主页核对是否真正生效，避免上传了却未保存仍上报成功
+            self.log("[建页] 跳过主页封面设置（创建阶段只处理头像）")
+        # 重新打开主页核对头像是否真正生效，避免上传了却未保存仍上报成功
         if notes:
             page.wait_for_timeout(2500)
             try:
@@ -7914,8 +7922,6 @@ class App:
                 page.wait_for_timeout(4500)
                 if "头像已设置" in notes and self._page_photo_presence(page, "avatar") == "missing":
                     notes = ["头像未设置" if n == "头像已设置" else n for n in notes]
-                if "封面已设置" in notes and self._page_photo_presence(page, "cover") == "missing":
-                    notes = ["封面未设置" if n == "封面已设置" else n for n in notes]
             except Exception as exc:
                 self.log(f"[建页] 核对主页资料失败（按上传结果记录）：{exc}")
         return "，".join(notes)

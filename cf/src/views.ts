@@ -1145,7 +1145,7 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
               const cv = Number(r.cover_ok || 0);
               const prof =
                 !r.profile_checked_at
-                  ? '<div class="muted" style="font-size:11px;margin-top:2px">主页资料：待巡检</div>'
+                  ? '<div class="muted" style="font-size:11px;margin-top:2px">主页资料：未登记</div>'
                   : `<div class="muted" style="font-size:11px;margin-top:2px">主页资料：${
                       av ? "头像✓" : '<span style="color:#b45309">缺头像</span>'
                     } · ${cv ? "封面✓" : '<span style="color:#b45309">缺封面</span>'}</div>` +
@@ -1156,12 +1156,6 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
             })();
 
       const actions: string[] = [];
-      if (r.platform !== "facebook_profile") {
-        actions.push(
-          `<form method="post" action="/accounts/${r.id}/profile-reset" style="display:inline">` +
-            '<button class="btn sm" type="submit" title="让客户端重新检查并补全头像/封面">巡检资料</button></form>',
-        );
-      }
       if (cred) {
         actions.push(`<a class="btn sm" href="/accounts/${r.id}/credentials">更新凭证</a>`);
         actions.push(

@@ -2476,6 +2476,7 @@ app.get("/api/agent/page-jobs", async (c) => {
         category: r.category,
         bio: r.bio,
         attempts: r.attempts,
+        page_url: r.page_url ?? "",
         avatar_url: pickCover(avatarIdx),
         cover_url: pickCover(coverIdx),
       };
@@ -2639,75 +2640,12 @@ app.post("/api/agent/page-jobs/:id/result", async (c) => {
 });
 
 // ---------------------------------------------------------------- 主页资料巡检（头像 / 封面）
-/** 客户端领取需要巡检/补全资料的主页任务：优先缺头像/封面的主页，其次到期复检。 */
+/** 主页资料巡检已取消：头像在创建主页时处理，不再下发巡检/补全任务。 */
 app.get("/api/agent/page-profile/tasks", async (c) => {
-  const user = c.get("user");
   const client = c.get("client");
   if (!client) return c.json({ error: "请使用机器凭证访问" }, 401);
   await touchClient(c, client);
-  const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 1) || 1, 3));
-  const db = c.env.DB;
-  const now = nowTs();
-  const before = (minutesAgo: number) =>
-    new Date(Date.now() + 8 * 3600_000 - minutesAgo * 60_000)
-      .toISOString()
-      .slice(0, 19)
-      .replace("T", " ");
-  const retryBefore = before(30);
-  const fullBefore = before(7 * 24 * 60);
-  const rows = await db
-    .prepare(
-      "SELECT id,name,page_url,machine,avatar_ok,cover_ok,profile_checked_at FROM accounts" +
-        " WHERE user_id=? AND platform IN ('facebook','facebook_page') AND status='active'" +
-        " AND machine=?" +
-        " AND (profile_checked_at=''" +
-        " OR ((avatar_ok=0 OR cover_ok=0) AND datetime(profile_checked_at)<datetime(?))" +
-        " OR (avatar_ok=1 AND cover_ok=1 AND datetime(profile_checked_at)<datetime(?)))" +
-        " ORDER BY CASE WHEN avatar_ok=0 OR cover_ok=0 THEN 0 ELSE 1 END, profile_checked_at, id" +
-        " LIMIT ?",
-    )
-    .bind(user.id, client.machine, retryBefore, fullBefore, limit)
-    .all<Account>();
-  const items = rows.results;
-  for (const a of items) {
-    await db
-      .prepare("UPDATE accounts SET profile_checked_at=? WHERE user_id=? AND id=?")
-      .bind(now, user.id, a.id)
-      .run();
-  }
-  const covers = await db
-    .prepare(
-      "SELECT id,external_id,cover_file FROM episodes" +
-        " WHERE user_id=? AND cover_file IS NOT NULL AND cover_file<>'' ORDER BY id DESC LIMIT 60",
-    )
-    .bind(user.id)
-    .all<{ id: number; external_id: string | null; cover_file: string }>();
-  const origin = originOf(c);
-  const coverUrls = covers.results.map((ep) => {
-    const folder = [`u${user.id}`, ep.external_id || String(ep.id)]
-      .map(encodeURIComponent)
-      .join("/");
-    return `${origin}/assets/${folder}/${encodeURIComponent(ep.cover_file)}`;
-  });
-  const pickCover = (index: number) =>
-    coverUrls.length ? coverUrls[index % coverUrls.length] : "";
-  return c.json({
-    ok: true,
-    items: items.map((a) => {
-      const n = coverUrls.length;
-      const avatarIdx = n ? Math.abs(a.id) % n : 0;
-      const coverIdx = n > 1 ? (avatarIdx + 1) % n : avatarIdx;
-      return {
-        account_id: a.id,
-        name: a.name,
-        page_url: a.page_url ?? "",
-        avatar_ok: Number(a.avatar_ok ?? 0),
-        cover_ok: Number(a.cover_ok ?? 0),
-        avatar_url: pickCover(avatarIdx),
-        cover_url: pickCover(coverIdx),
-      };
-    }),
-  });
+  return c.json({ ok: true, items: [], disabled: true });
 });
 
 /** 客户端回报主页资料巡检/补全结果（头像/封面状态、实际主页名称）。 */
@@ -2727,7 +2665,7 @@ app.post("/api/agent/accounts/:id/profile", async (c) => {
   };
   const db = c.env.DB;
   const row = await db
-    .prepare("SELECT id FROM accounts WHERE user_id=? AND id=? AND machine=?")
+    .prepare("SELECT id FROM accounts WHERE user_id=? AND id=? AND (machine=? OR machine='' OR machine IS NULL)")
     .bind(user.id, id, client.machine)
     .first<{ id: number }>();
   if (!row) return c.json({ error: "账号不存在或未绑定本机" }, 404);
@@ -4516,19 +4454,10 @@ app.post("/admin/cloud-pcs/:id/delete", async (c) => {
 
 // ---------------------------------------------------------------- 写操作
 // 主页账号主要由客户端上报或服务端导入，服务端不提供手动新增入口
-/** 手动触发主页资料巡检：清除巡检时间与标记，客户端下一轮（约几分钟内）会检查并补全头像/封面。 */
+/** 主页资料巡检已取消：保留旧入口并给出提示，不再下发巡检任务。 */
 app.post("/accounts/:id/profile-reset", async (c) => {
-  const user = c.get("user");
-  const id = Number(c.req.param("id"));
-  if (!Number.isFinite(id)) return c.redirect("/accounts", 303);
-  await c.env.DB.prepare(
-    "UPDATE accounts SET profile_checked_at='', avatar_ok=0, cover_ok=0, profile_note=''" +
-      " WHERE user_id=? AND id=? AND platform IN ('facebook','facebook_page')",
-  )
-    .bind(user.id, id)
-    .run();
   return c.redirect(
-    `/accounts?msg=${encodeURIComponent("已加入主页资料巡检，客户端会在几分钟内检查并补全头像/封面")}`,
+    `/accounts?msg=${encodeURIComponent("主页巡检功能已取消，头像在创建主页时处理")}`,
     303,
   );
 });
