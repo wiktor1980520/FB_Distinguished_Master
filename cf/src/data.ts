@@ -1837,6 +1837,16 @@ export async function topUpPlanQuotas(
  * 为每个启用中的账号计划生成「次日」任务：按剧集顺序追更，定额受阶段与策略双重约束。
  * 通过 last_generated 保证每个计划每天只生成一次；帖子 source='account_plan'。
  */
+/** FNV-1a 稳定哈希：用于让不同主页、不同日期打散素材顺序，避免内容聚集。 */
+function stableOrderScore(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
 export async function generatePlanPosts(
   db: D1Database,
   bucket: R2Bucket,
@@ -1886,6 +1896,22 @@ export async function generatePlanPosts(
     | Array<{ episode: Episode; file: string; epNo: number; total: number; epOrder: number }>
     | null = null;
   let created = 0;
+
+  // 全平台已排/已发素材统计（按账号去重）：用于优先从未被任何主页使用过的素材，
+  // 让多个主页的排期尽量错开，避免内容过于一致、聚集。
+  const globalUseRows = await db
+    .prepare(
+      "SELECT episode_id, COALESCE(video_file,'') AS video_file, COUNT(DISTINCT account_id) AS c" +
+        " FROM posts WHERE user_id=? GROUP BY episode_id, COALESCE(video_file,'')",
+    )
+    .bind(userId)
+    .all<{ episode_id: number; video_file: string; c: number }>();
+  const globalUse = new Map<string, number>();
+  for (const row of globalUseRows.results) {
+    globalUse.set(`${row.episode_id}|${row.video_file || ""}`, Number(row.c ?? 0));
+  }
+  const itemKey = (episodeId: number, file: string | null | undefined) =>
+    `${episodeId}|${file ?? ""}`;
 
   for (const plan of plans.results) {
     // 新建主页的启动冷却期（4–8 小时）内不排任何帖子
@@ -1951,24 +1977,29 @@ export async function generatePlanPosts(
             .prepare("SELECT episode_id, video_file FROM posts WHERE user_id=? AND account_id=?")
             .bind(userId, plan.account_id)
             .all<{ episode_id: number; video_file: string | null }>()
-        ).results.map((r) => `${r.episode_id}|${r.video_file ?? ""}`),
+        ).results.map((r) => itemKey(r.episode_id, r.video_file)),
       );
-      const lastPosted = await db
-        .prepare("SELECT episode_id FROM posts WHERE user_id=? AND account_id=? ORDER BY id DESC LIMIT 1")
-        .bind(userId, plan.account_id)
-        .first<{ episode_id: number }>();
       const pool =
         scope === "selected"
           ? content.filter((item) => dramaIds.includes(item.episode.id))
           : content;
-      // 按剧追更：先续更最近一次发布的剧（集号升序），该剧追完后按拉取顺序换下一部剧，不跨剧交叉
-      const ordered = lastPosted
-        ? [...pool].sort((a, b) => {
-            const aLast = a.episode.id === lastPosted.episode_id ? 0 : 1;
-            const bLast = b.episode.id === lastPosted.episode_id ? 0 : 1;
-            return aLast - bLast || a.epOrder - b.epOrder || a.epNo - b.epNo;
-          })
-        : pool;
+      // 排剧规则：
+      // 1) 先过滤该主页已经排过/发过的素材（同账号不重复）；
+      // 2) 优先选全平台使用次数最少的素材，没人排过的（次数 0）最先发布；
+      // 3) 使用次数相同时按「日期 + 主页账号 + 剧集」做稳定打散，不再按素材库顺序，
+      //    不同主页用不同顺序，避免多主页内容一致聚集；同一部剧内仍按集号升序。
+      const seedBase = `${target}|${plan.account_id}`;
+      const ordered = pool
+        .filter((item) => !used.has(itemKey(item.episode.id, item.file)))
+        .sort((a, b) => {
+          const ua = globalUse.get(itemKey(a.episode.id, a.file)) ?? 0;
+          const ub = globalUse.get(itemKey(b.episode.id, b.file)) ?? 0;
+          if (ua !== ub) return ua - ub;
+          const sa = stableOrderScore(`${seedBase}|${a.episode.id}`);
+          const sb = stableOrderScore(`${seedBase}|${b.episode.id}`);
+          if (sa !== sb) return sa - sb;
+          return a.epNo - b.epNo || a.episode.id - b.episode.id || a.file.localeCompare(b.file);
+        });
       const account: Account = {
         id: plan.account_id,
         user_id: userId,
@@ -2031,6 +2062,9 @@ export async function generatePlanPosts(
           part: item.epNo,
           total: item.total,
         });
+        // 立即累计使用次数，保证同一轮里后续主页能错开本次刚排过的素材
+        const key = itemKey(item.episode.id, item.file);
+        globalUse.set(key, (globalUse.get(key) ?? 0) + 1);
         created += 1;
         need -= 1;
       }
