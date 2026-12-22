@@ -3745,13 +3745,13 @@ export async function viewPageJobs(env: Env, user: User, msg = ""): Promise<stri
     <div class="kpi"><div class="label">失败</div><div class="val${failedCount ? " bad" : " zero"}">${failedCount}</div></div>
   </div>
   <div class="muted" style="font-size:12px;margin-top:8px">
-    自动建页全天 0-24 点执行，每台机器每天最多 3 个、单号每天最多 1 个、用户不限总量；个人号在客户端激活后 30 分钟内即可开始建页，需要发布客户端在线。
+    自动建页全天 0-24 点执行，每台机器每天最多 3 个、单号每天最多 1 个、用户不限总量；每个个人号累计最多自动创建 3 个主页，超出需手动点「创建公共主页」触发；个人号在客户端激活后 30 分钟内即可开始建页，需要发布客户端在线。
   </div>
 </div>
 <div class="card">
   <h2>个人号</h2>
   <div class="muted" style="font-size:12px;margin-bottom:8px">点「创建公共主页」立即排队，不必等自动窗口。已有公共主页的个人号会显示已建数量。</div>
-  <table><thead><tr><th>账号</th><th>建页方式</th><th>主页状态</th><th>已建主页</th><th>操作</th></tr></thead>
+  <table><thead><tr><th>账号</th><th>建页方式</th><th>主页状态</th><th>已建主页（自动最多 3）</th><th>操作</th></tr></thead>
   <tbody>${profileRows}</tbody></table>
 </div>
 <div class="card">

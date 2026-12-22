@@ -19,6 +19,7 @@ const WARMUP_MAX_HOURS = 8;
 const MAX_ATTEMPTS = 3;
 const MACHINE_DAILY_PAGES = 3;
 const DAILY_PER_ACCOUNT = 1;
+const MAX_AUTO_PAGES_PER_PROFILE = 3;
 
 export interface PageJob {
   id: number;
@@ -99,8 +100,8 @@ export async function generatePageIdentity(
 }
 
 /**
- * 给「已登录个人号、但还没有公共主页」的账号排队建页任务。
- * 约束：全天 0-24 点自动排期、每台机器每天最多 3 个、单账号每天最多 1 个、暂停期内不建。
+ * 给「已登录个人号」排队建页任务。
+ * 约束：全天 0-24 点自动排期、每台机器每天最多 3 个、单账号每天最多 1 个、每个个人号累计最多自动建 3 个主页（超出只能手动触发）、暂停期内不建。
  */
 export async function ensurePageJobs(db: D1Database, userId: number): Promise<number> {
   const now = nowTs();
@@ -125,11 +126,12 @@ export async function ensurePageJobs(db: D1Database, userId: number): Promise<nu
         " AND (a.page_block_until='' OR datetime(a.page_block_until)<=datetime(?))" +
         " AND NOT EXISTS (SELECT 1 FROM page_jobs j WHERE j.account_id=a.id" +
         " AND j.status IN ('queued','creating','verify_required'))" +
-        " AND NOT EXISTS (SELECT 1 FROM accounts p WHERE p.user_id=a.user_id" +
+        " AND (SELECT COUNT(*) FROM accounts p WHERE p.user_id=a.user_id" +
         " AND p.platform IN ('facebook','facebook_page') AND p.source_account_id=a.id)" +
+        " < ?" +
         " ORDER BY a.id",
     )
-    .bind(userId, now)
+    .bind(userId, now, MAX_AUTO_PAGES_PER_PROFILE)
     .all<{ id: number; name: string; machine: string }>();
 
   let created = 0;
