@@ -12,8 +12,8 @@ import {
   todayStr,
 } from "./data";
 
-/** 新建主页使用的分类、时区与建页窗口。 */
-export const PAGE_CATEGORY = "Entertainment";
+/** 新建主页统一使用的分类、时区与建页窗口。 */
+export const PAGE_CATEGORY = "Reels creator";
 export const PAGE_TZ = "America/New_York";
 const PAGE_WINDOW = "10:00-20:00";
 const WARMUP_MIN_HOURS = 4;

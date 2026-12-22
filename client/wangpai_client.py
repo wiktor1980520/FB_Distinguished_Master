@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-21.26"
+CLIENT_VERSION = "2026-12-22.1"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -3490,7 +3490,7 @@ def _save_profile_cache(info: dict) -> None:
 
 
 PAGE_BIO_EN = "Daily picks of trending overseas short dramas. New episodes every day."
-PAGE_CATEGORY = "Reel creator"
+PAGE_CATEGORY = "Reels creator"
 
 
 def _generate_page_variants(profile: dict) -> dict:
@@ -6192,7 +6192,7 @@ class App:
 
         job_id = int(job.get("id") or 0)
         name = str(job.get("name") or "").strip()
-        category = str(job.get("category") or "Entertainment").strip()
+        category = str(job.get("category") or PAGE_CATEGORY).strip()
         bio = str(job.get("bio") or "").strip()
         account = self._agent_find_account(str(job.get("account_page_url") or ""))
         if not name:
