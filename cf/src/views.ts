@@ -502,7 +502,7 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
       "SELECT cs.machine, cs.version, cs.speed, cs.last_error, cs.last_publish_at," +
         " cs.updated_at, cs.pages, cs.role, cs.last_ip, cs.last_country, cs.last_city, cs.last_colo," +
         " (SELECT COUNT(*) FROM accounts a WHERE a.user_id=cs.user_id AND a.machine=cs.machine" +
-        "   AND a.status='active') AS accounts," +
+        "   AND a.status='active' AND a.platform IN ('facebook','facebook_page')) AS accounts," +
         " (SELECT COUNT(*) FROM posts p JOIN accounts a ON p.account_id=a.id" +
         "   WHERE p.user_id=cs.user_id AND a.machine=cs.machine" +
         "   AND p.status IN ('draft','failed')) AS pending," +
@@ -831,9 +831,9 @@ main.dash-main [style*="font-size:12px"]{font-size:15px!important}
 </div>
 <div class="card" id="machines">
   <h2>客户端机器</h2>
-  <div class="muted" style="font-size:12px;margin-bottom:8px">账号 / 待发 / 今日已发 / 失败由服务端实时统计；版本、FB 网络、最近错误与在线状态来自客户端上报（5 分钟一次，10 分钟内算在线）。</div>
+  <div class="muted" style="font-size:12px;margin-bottom:8px">主页 / 待发 / 今日已发 / 失败由服务端实时统计（主页只计可用于发布的公共主页）；版本、FB 网络、最近错误与在线状态来自客户端上报（5 分钟一次，10 分钟内算在线）。</div>
   <div style="overflow-x:auto">
-  <table><thead><tr><th>机器</th><th>状态</th><th>版本</th><th>IP / 位置</th><th>账号</th><th>待发</th><th>今日已发</th><th>失败</th><th>FB 网络</th><th>最近错误</th><th>更新时间</th></tr></thead>
+  <table><thead><tr><th>机器</th><th>状态</th><th>版本</th><th>IP / 位置</th><th>主页</th><th>待发</th><th>今日已发</th><th>失败</th><th>FB 网络</th><th>最近错误</th><th>更新时间</th></tr></thead>
   <tbody>${machineRows}</tbody></table>
   </div>
   <div class="muted" style="font-size:11px;margin-top:6px">离线超过 30 分钟的机器不再展示旧的网络与错误信息；超过 48 小时未上报的机器自动隐藏。</div>
