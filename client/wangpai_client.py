@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.13"
+CLIENT_VERSION = "2026-12-22.14"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -3676,17 +3676,19 @@ def read_fb_page_display_name(page) -> str:
                   if (!st || st.visibility === 'hidden' || st.display === 'none') return;
                   const text = (el.innerText || '').trim();
                   if (!text || text.length > 80 || text.indexOf('\\n') >= 0) return;
+                  const size = parseFloat(st.fontSize || '0') || 0;
+                  if (size < 16) return;
                   out.push({
                     text: text,
-                    size: parseFloat(st.fontSize || '0') || 0,
+                    size: size,
                     weight: parseInt(st.fontWeight || '0', 10) || 0,
                     top: r.top,
                   });
                 } catch (e) {}
               };
-              for (const el of document.querySelectorAll('h1,h2,h3,[role="heading"],strong')) push(el);
+              for (const el of document.querySelectorAll('h1,h2,h3,[role="heading"],strong,[dir="auto"]')) push(el);
               out.sort((a, b) => (b.size - a.size) || ((b.weight || 0) - (a.weight || 0)) || (a.top - b.top));
-              return out.slice(0, 40);
+              return out.slice(0, 60);
             }"""
         ) or []
         for row in rows:
