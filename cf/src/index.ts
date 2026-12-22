@@ -3530,7 +3530,7 @@ app.get("/queue", async (c) => {
     note = `AI 规划完成：新增 ${Number(added) || 0} 条计划并生成文案。`;
     if (warn) note += ` ${warn}`;
   }
-  return c.html(await viewQueue(c.env, c.get("user"), note));
+  return c.html(await viewQueue(c.env, c.get("user"), note, new URL(c.req.url).searchParams));
 });
 
 app.get("/package", async (c) => c.html(await viewPackage(c.env, c.get("user"))));

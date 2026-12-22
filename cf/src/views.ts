@@ -1824,35 +1824,120 @@ function datetimeLocalValue(ts: string): string {
   return m ? `${m[1]}T${m[2]}` : "";
 }
 
-export async function viewQueue(env: Env, user: User, note = ""): Promise<string> {
-  const plans = await env.DB.prepare(
-    "SELECT p.*, a.name AS account_name, e.title AS ep_title," +
-      " (SELECT id FROM posts x WHERE x.plan_id=p.id) AS post_id," +
-      " (SELECT status FROM posts x WHERE x.plan_id=p.id) AS post_status," +
-      " (SELECT COUNT(*) FROM posts x WHERE x.plan_id=p.id) AS post_parts," +
-      " (SELECT COUNT(*) FROM posts x WHERE x.plan_id=p.id" +
-      "   AND x.status IN ('published','processing','duplicate')) AS locked_parts," +
-      " (SELECT COUNT(*) FROM posts x WHERE x.plan_id=p.id AND x.status='failed') AS failed_parts," +
-      " (SELECT group_concat(x.video_file, ',') FROM posts x WHERE x.plan_id=p.id) AS post_files" +
-      " FROM plans p JOIN accounts a ON p.account_id=a.id JOIN episodes e ON p.episode_id=e.id" +
-      " WHERE p.user_id=? ORDER BY p.scheduled_at DESC, p.id DESC",
+export async function viewQueue(
+  env: Env,
+  user: User,
+  note = "",
+  params?: URLSearchParams,
+): Promise<string> {
+  const q = (params?.get("q") ?? "").trim().slice(0, 80);
+  const statusRaw = (params?.get("status") ?? "").trim();
+  const status = ["pending", "processing", "published", "failed", "duplicate"].includes(statusRaw)
+    ? statusRaw
+    : "";
+  const fromRaw = (params?.get("from") ?? "").trim();
+  const toRaw = (params?.get("to") ?? "").trim();
+  const from = /^\d{4}-\d{2}-\d{2}$/.test(fromRaw) ? fromRaw : "";
+  const to = /^\d{4}-\d{2}-\d{2}$/.test(toRaw) ? toRaw : "";
+  const pageSize = 50;
+  const pageReq = Math.max(1, Number(params?.get("page") ?? 1) || 1);
+
+  // 计划状态口径与列表展示一致：有帖子时取第一帖状态，否则取计划状态
+  const effStatus = "COALESCE((SELECT x.status FROM posts x WHERE x.plan_id=p.id ORDER BY x.id LIMIT 1), p.status)";
+  const where: string[] = ["p.user_id=?"];
+  const whereBinds: Array<string | number> = [user.id];
+  if (q) {
+    where.push("(a.name LIKE ? OR e.title LIKE ? OR COALESCE(p.note,'') LIKE ?)");
+    whereBinds.push(`%${q}%`, `%${q}%`, `%${q}%`);
+  }
+  if (status === "pending") {
+    where.push(`${effStatus} IN ('draft','planned','generated')`);
+  } else if (status) {
+    where.push(`${effStatus}=?`);
+    whereBinds.push(status);
+  }
+  if (from) {
+    where.push("substr(p.scheduled_at,1,10)>=?");
+    whereBinds.push(from);
+  }
+  if (to) {
+    where.push("substr(p.scheduled_at,1,10)<=?");
+    whereBinds.push(to);
+  }
+  const whereSql = where.join(" AND ");
+  const totalRow = await env.DB.prepare(
+    "SELECT COUNT(*) AS c FROM plans p JOIN accounts a ON p.account_id=a.id" +
+      " JOIN episodes e ON p.episode_id=e.id WHERE " +
+      whereSql,
   )
-    .bind(user.id)
-    .all<
-    Plan & {
-      account_name: string;
-      ep_title: string;
-      post_id: number | null;
-      post_status: string | null;
-      post_parts: number;
-      locked_parts: number;
-      failed_parts: number;
-      post_files: string | null;
+    .bind(...whereBinds)
+    .first<{ c: number }>();
+  const total = Number(totalRow?.c ?? 0);
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.min(pageReq, totalPages);
+  const offset = (page - 1) * pageSize;
+  const plans = await env.DB.prepare(
+    "SELECT p.*, a.name AS account_name, e.title AS ep_title" +
+      " FROM plans p JOIN accounts a ON p.account_id=a.id JOIN episodes e ON p.episode_id=e.id" +
+      " WHERE " +
+      whereSql +
+      " ORDER BY p.scheduled_at DESC, p.id DESC LIMIT ? OFFSET ?",
+  )
+    .bind(...whereBinds, pageSize, offset)
+    .all<Plan & { account_name: string; ep_title: string }>();
+
+  // 只为当前页计划聚合帖子状态，避免整表逐行相关子查询
+  interface QueueAgg {
+    post_id: number | null;
+    post_status: string | null;
+    post_parts: number;
+    locked_parts: number;
+    failed_parts: number;
+    post_files: string | null;
+  }
+  const aggByPlan = new Map<number, QueueAgg>();
+  const pageIds = plans.results.map((p) => p.id);
+  if (pageIds.length) {
+    const postRows = await env.DB.prepare(
+      "SELECT id,plan_id,status,video_file FROM posts WHERE user_id=? AND plan_id IN (" +
+        pageIds.map(() => "?").join(",") +
+        ") ORDER BY id",
+    )
+      .bind(user.id, ...pageIds)
+      .all<{ id: number; plan_id: number; status: string; video_file: string | null }>();
+    for (const pr of postRows.results) {
+      let agg = aggByPlan.get(pr.plan_id);
+      if (!agg) {
+        agg = {
+          post_id: pr.id,
+          post_status: pr.status,
+          post_parts: 0,
+          locked_parts: 0,
+          failed_parts: 0,
+          post_files: null,
+        };
+        aggByPlan.set(pr.plan_id, agg);
+      }
+      agg.post_parts += 1;
+      if (pr.status === "published" || pr.status === "processing" || pr.status === "duplicate") {
+        agg.locked_parts += 1;
+      }
+      if (pr.status === "failed") agg.failed_parts += 1;
+      agg.post_files = agg.post_files ? `${agg.post_files},${pr.video_file ?? ""}` : pr.video_file ?? "";
     }
-  >();
+  }
 
   let rows = "";
-  for (const p of plans.results) {
+  for (const row of plans.results) {
+    const agg = aggByPlan.get(row.id) ?? {
+      post_id: null,
+      post_status: null,
+      post_parts: 0,
+      locked_parts: 0,
+      failed_parts: 0,
+      post_files: null,
+    };
+    const p = { ...row, ...agg };
     const del = `<form method="post" action="/plans/${p.id}/delete" style="display:inline"` +
       ` onsubmit="return confirm('删除该发布计划及其文案？')">` +
       `<button class="btn sm danger" type="submit">删除</button></form>`;
@@ -1901,13 +1986,57 @@ export async function viewQueue(env: Env, user: User, note = ""): Promise<string
       `${e(p.ep_title)}${p.post_parts > 1 ? ` · ${p.post_parts} 集` : ""}</td>` +
       `<td>${statusBadge(p.post_status ?? p.status)}</td><td>${action}</td></tr>`;
   }
-  if (!rows) rows = '<tr><td colspan="6" class="muted">暂无计划。</td></tr>';
-  const failedTotal = plans.results.reduce((sum, p) => sum + Number(p.failed_parts || 0), 0);
+  if (!rows) {
+    rows = `<tr><td colspan="6" class="muted">${
+      q || status || from || to ? "没有符合条件的计划。" : "暂无计划。"
+    }</td></tr>`;
+  }
+  const failedRow = await env.DB.prepare(
+    "SELECT COUNT(*) AS c FROM posts WHERE user_id=? AND status='failed'",
+  )
+    .bind(user.id)
+    .first<{ c: number }>();
+  const failedTotal = Number(failedRow?.c ?? 0);
   const retryAllBtn =
     failedTotal > 0
       ? `<form method="post" action="/plans/retry-failed-all" onsubmit="return confirm('立即重发全部失败的帖子？相关计划时间会改为当前时间。')">` +
         `<button class="btn danger" type="submit">重发全部失败（${failedTotal} 条）</button></form>`
       : "";
+  const makePageLink = (targetPage: number): string => {
+    const sp = new URLSearchParams();
+    if (q) sp.set("q", q);
+    if (status) sp.set("status", status);
+    if (from) sp.set("from", from);
+    if (to) sp.set("to", to);
+    if (targetPage > 1) sp.set("page", String(targetPage));
+    const s = sp.toString();
+    return s ? `/queue?${s}` : "/queue";
+  };
+  const prevPage =
+    page > 1
+      ? `<a class="btn sm" href="${makePageLink(page - 1)}">上一页</a>`
+      : '<span class="btn sm" style="opacity:.4;pointer-events:none">上一页</span>';
+  const nextPage =
+    page < totalPages
+      ? `<a class="btn sm" href="${makePageLink(page + 1)}">下一页</a>`
+      : '<span class="btn sm" style="opacity:.4;pointer-events:none">下一页</span>';
+  const pagerBar =
+    `<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 12px">` +
+    `<span class="muted" style="font-size:13px">共 ${total} 条 · 第 ${page}/${totalPages} 页（每页 ${pageSize} 条）</span>` +
+    `<div style="display:flex;gap:8px;align-items:center">${prevPage}${nextPage}</div></div>`;
+  const statusOpts = [
+    ["", "全部状态"],
+    ["pending", "待发布"],
+    ["processing", "发布中"],
+    ["published", "已发布"],
+    ["failed", "发布失败"],
+    ["duplicate", "重复视频"],
+  ]
+    .map(
+      ([value, label]) =>
+        `<option value="${value}"${status === value ? " selected" : ""}>${label}</option>`,
+    )
+    .join("");
 
   const accounts = await env.DB.prepare(
     "SELECT id, platform, name FROM accounts WHERE user_id=? AND status='active'" +
@@ -1958,9 +2087,27 @@ ${aiNote}
     <div class="actions"><button class="btn primary" type="submit">AI 生成规划</button></div>
   </form>
 </div>
+<div class="card">
+  <h2>查询计划</h2>
+  <form method="get" action="/queue">
+    <div class="formrow wide">
+      <div><label>关键词（主页 / 剧集 / 备注）</label>
+        <input name="q" value="${e(q)}" placeholder="输入主页名、剧名等"></div>
+      <div><label>状态</label><select name="status">${statusOpts}</select></div>
+      <div><label>开始日期</label><input type="date" name="from" value="${e(from)}"></div>
+      <div><label>结束日期</label><input type="date" name="to" value="${e(to)}"></div>
+    </div>
+    <div class="actions"><button class="btn primary" type="submit">查询</button>
+      <a class="btn" href="/queue">重置</a></div>
+  </form>
+</div>
 <div class="card nopad">
+${pagerBar}
+<div style="overflow-x:auto">
 <table><thead><tr><th>计划时间</th><th>平台</th><th>主页</th><th>剧集</th><th>状态</th><th>操作</th></tr></thead>
 <tbody>${rows}</tbody></table>
+</div>
+${pagerBar}
 </div>
 <div class="card">
   <h2>新增发布计划</h2>
