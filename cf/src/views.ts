@@ -1111,7 +1111,7 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
       const healthBadge: Record<string, string> = {
         restricted: '<span class="badge" style="background:#fee2e2;color:#b91c1c">主页受限</span>',
         login_required: '<span class="badge" style="background:#fef3c7;color:#92400e">登录失效</span>',
-        error: '<span class="badge" style="background:#fef3c7;color:#92400e">巡检异常</span>',
+        error: '<span class="badge" style="background:#fef3c7;color:#92400e">账号异常</span>',
       };
       const fmtCount = (v: unknown) => {
         const n = Number(v || 0);
@@ -1141,18 +1141,8 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
                   `<div class="muted" style="font-size:11px;margin-top:3px">${e(bits.join(" · "))}</div>`,
                 );
               }
-              const av = Number(r.avatar_ok || 0);
-              const cv = Number(r.cover_ok || 0);
-              const prof =
-                !r.profile_checked_at
-                  ? '<div class="muted" style="font-size:11px;margin-top:2px">主页资料：未登记</div>'
-                  : `<div class="muted" style="font-size:11px;margin-top:2px">主页资料：${
-                      av ? "头像✓" : '<span style="color:#b45309">缺头像</span>'
-                    } · ${cv ? "封面✓" : '<span style="color:#b45309">缺封面</span>'}</div>` +
-                    (r.profile_note
-                      ? `<div class="muted" style="font-size:11px">${e(r.profile_note)}</div>`
-                      : "");
-              return parts.join("") + prof;
+              // 主页巡检已取消：不再展示历史巡检的头像/封面补全结果与备注
+              return parts.join("");
             })();
 
       const actions: string[] = [];
