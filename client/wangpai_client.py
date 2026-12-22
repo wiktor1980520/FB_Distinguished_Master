@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.14"
+CLIENT_VERSION = "2026-12-22.15"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -3647,70 +3647,486 @@ def _profile_name_from_page(page) -> str:
     return ""
 
 
+# ================= Facebook 主页结构解析（名称 / 头像 / 封面统一入口） =================
+# 设计原则：
+# 1) 读取只用语义元数据（og:title / og:url / og:image）与主区域标题/真实图片结构，
+#    绝不回退浏览器标签标题（document.title 会被未读角标、界面页签污染）。
+# 2) 名称做多源一致性校验；头像/封面用主区域真实图片几何结构判定，文案只作为缺失槽位佐证。
+# 3) 写操作按「定位语义控件/文件输入 → 提交 → 重新读取结构复核」状态机执行。
+
+_FB_PAGE_STRUCTURE_JS = r"""() => {
+  const clean = (s) => String(s || "").replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  const meta = (sel) => {
+    const el = document.querySelector(sel);
+    return el ? clean(el.getAttribute("content") || "") : "";
+  };
+  const main = document.querySelector('[role="main"]') || document.body;
+  const out = {
+    href: location.href,
+    og_title: meta('meta[property="og:title"]'),
+    og_url: meta('meta[property="og:url"]'),
+    og_image: meta('meta[property="og:image"]'),
+    twitter_title: meta('meta[name="twitter:title"]'),
+    heading: null,
+    headings: [],
+    images: [],
+    controls: [],
+  };
+  if (!main) return out;
+  document.querySelectorAll("[data-wp-photo-entry]").forEach((el) => {
+    try { el.removeAttribute("data-wp-photo-entry"); } catch (e) {}
+  });
+  const inNoise = (el) => {
+    try {
+      return !!(el && el.closest && el.closest('[role="dialog"],[role="navigation"]'));
+    } catch (e) { return false; }
+  };
+  const rectOf = (el) => {
+    try {
+      const r = el.getBoundingClientRect();
+      if (!r || r.width <= 0 || r.height <= 0) return null;
+      const st = window.getComputedStyle(el);
+      if (!st || st.visibility === "hidden" || st.display === "none") return null;
+      if (parseFloat(st.opacity || "1") === 0) return null;
+      return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+    } catch (e) { return null; }
+  };
+
+  // 1) 主区域标题候选：语义标题标签优先，没有时取主区域最大字号文本
+  const seenHeading = new Set();
+  const addHeading = (el, semantic) => {
+    if (!el || seenHeading.has(el)) return;
+    seenHeading.add(el);
+    if (inNoise(el)) return;
+    const rect = rectOf(el);
+    if (!rect) return;
+    const text = clean(el.innerText || el.textContent || "");
+    if (!text || text.length > 80 || text.indexOf("\n") >= 0) return;
+    let size = 0, weight = 0;
+    try {
+      const st = window.getComputedStyle(el);
+      size = parseFloat(st.fontSize || "0") || 0;
+      weight = parseInt(st.fontWeight || "0", 10) || 0;
+    } catch (e) {}
+    if (!semantic && size < 16) return;
+    out.headings.push({ text: text, size: size, weight: weight, top: rect.top, left: rect.left, semantic: semantic });
+  };
+  for (const el of main.querySelectorAll('h1,h2,h3,[role="heading"]')) addHeading(el, true);
+  if (!out.headings.length) {
+    for (const el of main.querySelectorAll('strong,[dir="auto"]')) addHeading(el, false);
+  }
+  out.headings.sort((a, b) => (b.size - a.size) || ((b.weight || 0) - (a.weight || 0)) || (a.top - b.top));
+  out.headings = out.headings.slice(0, 12);
+
+  // 标题几何：优先可见 h1，其次主区域最大字号标题
+  try {
+    const h1 = Array.from(main.querySelectorAll("h1")).find((el) => rectOf(el) && !inNoise(el));
+    if (h1) {
+      const r = rectOf(h1);
+      out.heading = { text: clean(h1.innerText || ""), left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+    } else if (out.headings.length) {
+      const h = out.headings[0];
+      out.heading = { text: h.text, left: h.left, top: h.top, right: h.left + 1, bottom: h.top + h.size * 1.4, width: 1, height: h.size * 1.4 };
+    }
+  } catch (e) {}
+
+  // 2) 主区域真实图片（img/svg image/CSS 背景图），过滤占位 svg 与站点静态资源
+  const pushImage = (el, src, isBg) => {
+    if (inNoise(el)) return;
+    const rect = rectOf(el);
+    if (!rect) return;
+    if (rect.width < 32 || rect.height < 32) return;
+    if (!src || /^data:image\/svg/i.test(src)) return;
+    if (!/^(https?:)?\/\//i.test(src) && !/^data:image\//i.test(src)) return;
+    if (/(?:rsrc\.php|\/static\.xx\.fbcdn\.net\/)/i.test(src)) return;
+    let naturalWidth = 0, naturalHeight = 0;
+    try {
+      if (el.tagName && el.tagName.toLowerCase() === "img") {
+        naturalWidth = el.naturalWidth || 0;
+        naturalHeight = el.naturalHeight || 0;
+      }
+    } catch (e) {}
+    out.images.push({
+      src: String(src).slice(0, 500),
+      alt: clean(el.getAttribute && (el.getAttribute("alt") || "")),
+      isBg: !!isBg,
+      naturalWidth: naturalWidth,
+      naturalHeight: naturalHeight,
+      left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom,
+      width: rect.width, height: rect.height,
+      cx: rect.left + rect.width / 2, cy: rect.top + rect.height / 2,
+    });
+  };
+  for (const el of main.querySelectorAll("img")) {
+    let src = "";
+    try { src = el.currentSrc || el.src || ""; } catch (e) {}
+    pushImage(el, src, false);
+  }
+  for (const el of main.querySelectorAll("svg image")) {
+    let src = "";
+    try { src = el.getAttribute("href") || el.getAttribute("xlink:href") || ""; } catch (e) {}
+    pushImage(el, src, true);
+  }
+  for (const el of main.querySelectorAll("div,span,a,section")) {
+    try {
+      if (inNoise(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (!r || r.width < 48 || r.height < 48 || r.top > 1600) continue;
+      const bg = window.getComputedStyle(el).backgroundImage || "";
+      const m = /url\(["']?(.*?)["']?\)/.exec(bg);
+      if (m) pushImage(el, m[1], true);
+    } catch (e) {}
+  }
+
+  // 3) 语义控件（供结构化定位头像/封面入口，不依赖固定 xpath）
+  const controlSelector = '[role="button"],button,a,[role="link"],[role="menuitem"],[tabindex="0"]';
+  const seenCtrl = new Set();
+  for (const el of main.querySelectorAll(controlSelector)) {
+    if (seenCtrl.has(el) || inNoise(el)) continue;
+    seenCtrl.add(el);
+    const rect = rectOf(el);
+    if (!rect || rect.top > 1600) continue;
+    let label = "";
+    try {
+      label = clean(el.getAttribute("aria-label") || el.getAttribute("title") || el.innerText || "");
+    } catch (e) {}
+    if (!label || label.length > 160) continue;
+    out.controls.push({
+      label: label,
+      left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom,
+      width: rect.width, height: rect.height,
+      cx: rect.left + rect.width / 2, cy: rect.top + rect.height / 2,
+    });
+  }
+  return out;
+}"""
+
+
+def _fb_url_identity(url: str) -> str:
+    """提取 FB URL 的实体标识（数字 ID 或路径），用于 og:url 与当前页一致性校验。"""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        u = urllib.parse.urlparse(raw)
+        if not u.netloc or "facebook.com" not in u.netloc.lower():
+            return ""
+        pid = urllib.parse.parse_qs(u.query).get("id", [""])[0]
+        if pid:
+            return "id:" + pid
+        path = u.path.strip("/").lower()
+        if not path:
+            return ""
+        return "path:" + path
+    except Exception:
+        return ""
+
+
+def _fb_name_key(text: str) -> str:
+    """名称归一化（大小写/空白/标点不敏感），用于多源一致性比对。"""
+    norm = unicodedata.normalize("NFKC", text or "").casefold()
+    return re.sub(r"[\s\-_·•|｜,，.。:：!！?？'\"“”‘’()（）\[\]【】]+", "", norm)
+
+
+def _resolve_fb_page_identity(snap: dict, current_url: str = "") -> dict:
+    """根据结构化快照解析主页名称：只信任 og:title/twitter:title 与主区域标题，并做一致性校验。"""
+    snap = snap or {}
+    cur_url = (current_url or str(snap.get("href") or "")).strip()
+    og_url = str(snap.get("og_url") or "").strip()
+    warnings: list = []
+    ignored: list = []
+
+    meta_fresh = True
+    cur_tok = _fb_url_identity(cur_url)
+    og_tok = _fb_url_identity(og_url)
+    if cur_tok and og_tok and cur_tok != og_tok:
+        meta_fresh = False
+        warnings.append(f"og:url（{og_tok}）与当前页面（{cur_tok}）不一致，忽略过期元数据")
+
+    # 元数据名称：og:title 优先，其次 twitter:title（绝不使用 document.title）
+    meta_name, meta_source = "", ""
+    if meta_fresh:
+        for key, src in (("og_title", "og:title"), ("twitter_title", "twitter:title")):
+            raw = str(snap.get(key) or "").strip()
+            if not raw:
+                continue
+            cleaned = _clean_fb_title_name(raw)
+            if not cleaned:
+                continue
+            if _is_bogus_fb_name(cleaned):
+                if cleaned not in ignored:
+                    ignored.append(cleaned)
+                continue
+            if not meta_name:
+                meta_name, meta_source = cleaned, src
+                break
+
+    # 主区域最大标题：语义标题优先，其次主区域大字号文本（需 >= 18px）
+    heading_text = ""
+    heading_size = 0.0
+    for row in snap.get("headings") or []:
+        raw = str(row.get("text") or "").strip()
+        if not raw:
+            continue
+        cleaned = _clean_fb_name(raw)
+        if not cleaned:
+            continue
+        if _is_bogus_fb_name(cleaned):
+            if cleaned not in ignored:
+                ignored.append(cleaned)
+            continue
+        semantic = bool(row.get("semantic"))
+        size = float(row.get("size") or 0)
+        if not semantic and size < 18:
+            continue
+        heading_text, heading_size = cleaned, size
+        break
+
+    name, source, consistent = "", "", True
+    if heading_text and meta_name:
+        hk, mk = _fb_name_key(heading_text), _fb_name_key(meta_name)
+        if hk == mk:
+            name = heading_text
+            source = "heading+og:title" if meta_source == "og:title" else f"heading+{meta_source}"
+        elif hk and mk and (hk in mk or mk in hk):
+            # 一方包含另一方（如标题带省略/后缀），采用信息更完整的一方
+            if len(hk) >= len(mk):
+                name, source = heading_text, "heading"
+            else:
+                name, source = meta_name, meta_source
+            warnings.append(
+                f"元数据名称「{meta_name}」与主区域标题「{heading_text}」不完全一致，已采用较长文本"
+            )
+        else:
+            consistent = False
+            name, source = heading_text, "heading"
+            warnings.append(
+                f"元数据名称「{meta_name}」与主区域标题「{heading_text}」不一致，暂停自动改名"
+            )
+    elif heading_text:
+        name, source = heading_text, "heading"
+    elif meta_name:
+        name, source = meta_name, meta_source
+    else:
+        warnings.append("未找到可信名称（无有效 og:title / 主区域标题），不回退浏览器标签标题")
+
+    return {
+        "name": name,
+        "source": source,
+        "consistent": consistent,
+        "warnings": warnings,
+        "ignored": ignored,
+        "current_url": cur_url,
+        "og_url": og_url,
+        "og_image": str(snap.get("og_image") or "").strip(),
+        "heading": heading_text,
+        "heading_size": heading_size,
+        "meta_name": meta_name,
+    }
+
+
+_FB_LOCATE_PHOTO_CONTROL_JS = r"""(kind) => {
+  const clean = (s) => String(s || "").replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  const kindRe = kind === "avatar"
+    ? /profile\s*(?:picture|photo|image)|avatar|大頭貼照|大頭貼|頭像|头像|個人頭像|个人头像/i
+    : /cover\s*(?:photo|picture|image)|封面相片|封面照片|封面圖|封面图|封面/i;
+  const actionRe = /(?:^|\s)(?:add|upload|edit|change|update|replace|new|create)(?:\s|$)|新增|添加|上傳|上传|編輯|编辑|變更|更换|更換|修改|更新/i;
+  const addPhotoRe = /^\s*(?:add\s+(?:a\s+)?photo|新增相片|添加相片)\s*$/i;
+  const main = document.querySelector('[role="main"]') || document.body;
+  if (!main) return { found: false };
+  document.querySelectorAll("[data-wp-photo-entry]").forEach((el) => {
+    try { el.removeAttribute("data-wp-photo-entry"); } catch (e) {}
+  });
+  let target = { x: kind === "avatar" ? 220 : 520, y: kind === "avatar" ? 330 : 180 };
+  try {
+    const h = main.querySelector("h1") || main.querySelector('[role="heading"]');
+    if (h) {
+      const r = h.getBoundingClientRect();
+      if (r && r.width > 0) {
+        if (kind === "avatar") target = { x: Math.max(24, r.left - 70), y: (r.top + r.bottom) / 2 };
+        else target = { x: r.left + 200, y: Math.max(24, r.top - 110) };
+      }
+    }
+  } catch (e) {}
+  const pick = [];
+  const sel = '[role="button"],button,a,[role="link"],[role="menuitem"],[tabindex="0"]';
+  const seen = new Set();
+  for (const el of main.querySelectorAll(sel)) {
+    if (seen.has(el)) continue;
+    seen.add(el);
+    try {
+      if (el.closest('[role="dialog"]')) continue;
+      const r = el.getBoundingClientRect();
+      if (!r || r.width <= 0 || r.height <= 0) continue;
+      const st = window.getComputedStyle(el);
+      if (!st || st.visibility === "hidden" || st.display === "none" || parseFloat(st.opacity || "1") === 0) continue;
+      const label = clean(el.getAttribute("aria-label") || el.getAttribute("title") || el.innerText || "");
+      if (!label || label.length > 160) continue;
+      const matched = kindRe.test(label) || (kind === "avatar" && addPhotoRe.test(label));
+      if (!matched) continue;
+      if (!actionRe.test(label) && !addPhotoRe.test(label)) continue;
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      const dist = Math.abs(cx - target.x) + Math.abs(cy - target.y);
+      pick.push({ el: el, label: label, dist: dist, area: r.width * r.height });
+    } catch (e) {}
+  }
+  if (!pick.length) return { found: false };
+  pick.sort((a, b) => (a.dist - b.dist) || (b.area - a.area));
+  const best = pick[0];
+  best.el.setAttribute("data-wp-photo-entry", kind);
+  return { found: true, label: best.label, dist: best.dist };
+}"""
+
+
+_FB_AVATAR_LABEL_RE = re.compile(
+    r"(?:profile\s+(?:picture|photo|image)|avatar|大頭貼照|大頭貼|頭像|头像|個人頭像|个人头像)", re.I
+)
+_FB_COVER_LABEL_RE = re.compile(
+    r"(?:cover\s+(?:photo|picture|image)|封面相片|封面照片|封面圖|封面图|封面)", re.I
+)
+_FB_AVATAR_ADD_PHOTO_RE = re.compile(r"^\s*(?:add\s+(?:a\s+)?photo|新增相片|添加相片)\s*$", re.I)
+_FB_UPLOAD_ACTION_RE = re.compile(
+    r"(?:^|\s)(?:add|upload|new|create)(?:\s|$)|新增|添加|上傳|上传|建立", re.I
+)
+_FB_EDIT_ACTION_RE = re.compile(
+    r"(?:^|\s)(?:edit|change|update|replace)(?:\s|$)|編輯|编辑|變更|更换|更換|修改|更新", re.I
+)
+
+
+def _resolve_fb_photo_state(snap: dict, kind: str) -> dict:
+    """按主区域真实图片结构判断头像/封面：present 有真实图片，missing 有上传控件但无图，unknown 无法判定。"""
+    snap = snap or {}
+    images = snap.get("images") or []
+    heading = snap.get("heading") or None
+    kind_re = _FB_AVATAR_LABEL_RE if kind == "avatar" else _FB_COVER_LABEL_RE
+    cands: list = []
+
+    if heading and float(heading.get("width") or 0) > 0:
+        hl = float(heading.get("left") or 0)
+        ht = float(heading.get("top") or 0)
+        hb = float(heading.get("bottom") or ht)
+        for img in images:
+            w = float(img.get("width") or 0)
+            h = float(img.get("height") or 0)
+            ratio = w / max(1.0, h)
+            cx = float(img.get("cx") or 0)
+            cy = float(img.get("cy") or 0)
+            top = float(img.get("top") or 0)
+            bottom = float(img.get("bottom") or 0)
+            right = float(img.get("right") or 0)
+            if kind == "avatar":
+                # 标题左侧近正方形大图 = 头像
+                if w < 48 or h < 48 or w > 460 or h > 460:
+                    continue
+                if ratio < 0.65 or ratio > 1.55:
+                    continue
+                if cx > hl + 12:
+                    continue
+                if cy < ht - 160 or cy > hb + 140:
+                    continue
+                dist = abs(cx - (hl - 74)) + abs(cy - (ht + hb) / 2)
+                cands.append((dist, w * h, img))
+            else:
+                # 标题上方/背后的宽幅图 = 封面
+                if w < 240 or h < 50 or ratio < 1.9:
+                    continue
+                if top > ht + 40 or bottom > hb + 120:
+                    continue
+                if right < hl - 40:
+                    continue
+                dist = abs(ht - top) + max(0.0, ht - bottom) * 0.2
+                cands.append((dist, -(w * h), img))
+    else:
+        # 没有标题几何时按页首布局兜底：头像在左上近方形，封面在上方宽幅
+        for img in images:
+            w = float(img.get("width") or 0)
+            h = float(img.get("height") or 0)
+            ratio = w / max(1.0, h)
+            top = float(img.get("top") or 0)
+            left = float(img.get("left") or 0)
+            if kind == "avatar":
+                if w < 64 or h < 64 or ratio < 0.65 or ratio > 1.55 or left > 540 or top > 720:
+                    continue
+                cands.append((top + left, w * h, img))
+            else:
+                if w < 260 or h < 50 or ratio < 1.9 or top > 420:
+                    continue
+                cands.append((top, -(w * h), img))
+
+    if cands:
+        cands.sort(key=lambda row: (row[0], row[1]))
+        chosen = cands[0][2]
+        return {
+            "state": "present",
+            "evidence": "main-image",
+            "image": chosen,
+            "label": "",
+        }
+
+    # 无真实图片：语义上传控件存在，说明槽位缺失；仅有编辑控件说明可能图片未加载，保持 unknown
+    upload_labels, edit_labels = [], []
+    for ctrl in snap.get("controls") or []:
+        label = str(ctrl.get("label") or "").strip()
+        if not label:
+            continue
+        matched = bool(kind_re.search(label)) or (
+            kind == "avatar" and bool(_FB_AVATAR_ADD_PHOTO_RE.match(label))
+        )
+        if not matched:
+            continue
+        if _FB_UPLOAD_ACTION_RE.search(label):
+            upload_labels.append(label)
+        elif _FB_EDIT_ACTION_RE.search(label):
+            edit_labels.append(label)
+    if upload_labels:
+        return {"state": "missing", "evidence": "upload-control", "image": None, "label": upload_labels[0]}
+    if edit_labels:
+        return {"state": "unknown", "evidence": "edit-control-without-image", "image": None, "label": edit_labels[0]}
+    return {"state": "unknown", "evidence": "no-image-no-control", "image": None, "label": ""}
+
+
+def read_fb_page_structure(page) -> dict:
+    """一次性读取主页结构化快照：名称身份（含一致性校验）+ 头像/封面结构状态。"""
+    snap: dict = {}
+    try:
+        snap = page.evaluate(_FB_PAGE_STRUCTURE_JS) or {}
+    except Exception:
+        snap = {}
+    cur_url = str(snap.get("href") or "")
+    try:
+        cur_url = page.url or cur_url
+    except Exception:
+        pass
+    identity = _resolve_fb_page_identity(snap, cur_url)
+    photos = {
+        "avatar": _resolve_fb_photo_state(snap, "avatar"),
+        "cover": _resolve_fb_photo_state(snap, "cover"),
+    }
+    return {"identity": identity, "photos": photos, "snap": snap}
+
+
+def read_fb_page_identity(page) -> dict:
+    """读取主页名称身份信息（名称、来源、是否一致、校验告警）。"""
+    try:
+        return read_fb_page_structure(page).get("identity") or {}
+    except Exception:
+        return {"name": "", "source": "", "consistent": False, "warnings": [], "ignored": []}
+
+
+def read_fb_page_photo_state(page, kind: str) -> dict:
+    """读取头像/封面结构状态详情（state/evidence/image/label）。"""
+    try:
+        return (read_fb_page_structure(page).get("photos") or {}).get(kind) or {
+            "state": "unknown", "evidence": "structure-error", "image": None, "label": ""
+        }
+    except Exception:
+        return {"state": "unknown", "evidence": "structure-error", "image": None, "label": ""}
+
+
 def read_fb_page_display_name(page) -> str:
-    """读取公共主页实际显示名称，避免把浏览器通知角标标题「(1) Facebook」当主页名。"""
-    candidates = []
-    # 1) og:title / twitter:title
-    for sel in ('meta[property="og:title"]', 'meta[name="twitter:title"]'):
-        try:
-            loc = page.locator(sel).first
-            if loc.count():
-                val = (loc.get_attribute("content") or "").strip()
-                if val:
-                    candidates.append(_clean_fb_title_name(val))
-        except Exception:
-            pass
-    # 2) 页面上的大号标题（新版主页名称不一定是 h1）
-    try:
-        rows = page.evaluate(
-            """() => {
-              const out = [];
-              const seen = new Set();
-              const push = (el) => {
-                try {
-                  if (!el || seen.has(el)) return;
-                  seen.add(el);
-                  const r = el.getBoundingClientRect();
-                  if (!r || r.width <= 0 || r.height <= 0) return;
-                  const st = window.getComputedStyle(el);
-                  if (!st || st.visibility === 'hidden' || st.display === 'none') return;
-                  const text = (el.innerText || '').trim();
-                  if (!text || text.length > 80 || text.indexOf('\\n') >= 0) return;
-                  const size = parseFloat(st.fontSize || '0') || 0;
-                  if (size < 16) return;
-                  out.push({
-                    text: text,
-                    size: size,
-                    weight: parseInt(st.fontWeight || '0', 10) || 0,
-                    top: r.top,
-                  });
-                } catch (e) {}
-              };
-              for (const el of document.querySelectorAll('h1,h2,h3,[role="heading"],strong,[dir="auto"]')) push(el);
-              out.sort((a, b) => (b.size - a.size) || ((b.weight || 0) - (a.weight || 0)) || (a.top - b.top));
-              return out.slice(0, 60);
-            }"""
-        ) or []
-        for row in rows:
-            text = _clean_fb_name(str(row.get("text") or "").strip())
-            if text:
-                candidates.append(text)
-    except Exception:
-        pass
-    # 3) 浏览器标题：去掉未读角标与站点后缀后再取
-    try:
-        title = page.title() or ""
-        for part in re.split(r"\s*[|｜]\s*", title):
-            cleaned = _clean_fb_title_name(part)
-            if cleaned:
-                candidates.append(cleaned)
-    except Exception:
-        pass
-    for cand in candidates:
-        cand = (cand or "").strip()
-        if cand and len(cand) <= 80 and not _is_bogus_fb_name(cand):
-            return cand
-    return ""
+    """读取公共主页名称：仅使用元数据与主区域标题，不使用浏览器标签标题。"""
+    return str(read_fb_page_identity(page).get("name") or "")
 
 
 def read_fb_profile(profile_dir: Path | None = None, log=print, fp_key=None) -> dict:
@@ -6042,122 +6458,11 @@ class App:
 
     @staticmethod
     def _page_photo_presence(page, kind: str) -> str:
-        """判断主页的头像/封面是已有（present）、缺失（missing）还是无法判断（unknown）。
-
-        新版主页后台已有头像/封面时不再显示「Add ...」，编辑入口也要悬停才出现，
-        因此除了文案还要按页面元素判断：标题左侧近正方形大图=头像，标题上方宽幅图=封面。
-        """
-        info = {}
+        """读取主页头像/封面结构状态（present/missing/unknown），与巡检读取共用同一套结构解析。"""
         try:
-            info = page.evaluate(
-                """() => {
-                  const info = { text: '', avatarImg: false, coverImg: false };
-                  const parts = [];
-                  try { if (document.body) parts.push(document.body.innerText || ''); } catch (e) {}
-                  for (const el of document.querySelectorAll('[aria-label],[title],[role="button"],button,a')) {
-                    try {
-                      const rect = el.getBoundingClientRect();
-                      if (!rect || rect.width <= 0 || rect.height <= 0) continue;
-                      const a = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title') || '')) || '';
-                      if (a) parts.push(a);
-                    } catch (e) {}
-                  }
-                  info.text = parts.join('\\n').slice(0, 60000);
-
-                  const items = [];
-                  const pushImg = (r, src) => {
-                    if (!r || r.width <= 0 || r.height <= 0) return;
-                    if (!src || String(src).indexOf('data:image/svg') === 0) return;
-                    items.push({
-                      left: r.left, top: r.top, right: r.right, bottom: r.bottom,
-                      width: r.width, height: r.height,
-                      cx: r.left + r.width / 2, cy: r.top + r.height / 2,
-                    });
-                  };
-                  for (const el of document.querySelectorAll('img, image')) {
-                    try {
-                      const r = el.getBoundingClientRect();
-                      let src = '';
-                      if (el.tagName.toLowerCase() === 'img') src = el.currentSrc || el.src || '';
-                      else src = el.getAttribute('href') || el.getAttribute('xlink:href') || '';
-                      pushImg(r, src);
-                    } catch (e) {}
-                  }
-                  for (const el of document.querySelectorAll('div,span,a,section')) {
-                    try {
-                      const r = el.getBoundingClientRect();
-                      if (!r || r.width < 48 || r.height < 48 || r.top > 1200) continue;
-                      const bg = window.getComputedStyle(el).backgroundImage || '';
-                      if (bg.indexOf('url(') < 0) continue;
-                      const m = /url\\(["']?(.*?)["']?\\)/.exec(bg);
-                      if (m) pushImg(r, m[1]);
-                    } catch (e) {}
-                  }
-
-                  let hr = null;
-                  try {
-                    const h1 = document.querySelector('h1');
-                    if (h1) hr = h1.getBoundingClientRect();
-                  } catch (e) {}
-                  if (hr && hr.width > 0) {
-                    for (const it of items) {
-                      if (it.width < 48 || it.height < 48 || it.width > 360 || it.height > 360) continue;
-                      const ratio = it.width / Math.max(1, it.height);
-                      if (ratio < 0.6 || ratio > 1.6) continue;
-                      if (it.cx > hr.left - 4) continue;
-                      if (it.cy < hr.top - 130 || it.cy > hr.bottom + 110) continue;
-                      info.avatarImg = true;
-                      break;
-                    }
-                    for (const it of items) {
-                      if (it.width < 260 || it.height < 30) continue;
-                      const ratio = it.width / Math.max(1, it.height);
-                      if (ratio < 2.2) continue;
-                      if (it.top > hr.top || it.bottom > hr.bottom + 30) continue;
-                      info.coverImg = true;
-                      break;
-                    }
-                  } else {
-                    for (const it of items) {
-                      const ratio = it.width / Math.max(1, it.height);
-                      if (!info.coverImg && it.width >= 300 && it.height >= 30 && ratio >= 2.2 && it.top < 320) {
-                        info.coverImg = true;
-                      }
-                      if (!info.avatarImg && it.width >= 64 && it.height >= 64 && ratio >= 0.6 && ratio <= 1.6
-                          && it.left < 480 && it.top < 520) {
-                        info.avatarImg = true;
-                      }
-                    }
-                  }
-                  return info;
-                }"""
-            ) or {}
+            return str(read_fb_page_photo_state(page, kind).get("state") or "unknown")
         except Exception:
-            info = {}
-        text = str((info or {}).get("text") or "")
-        low = text.lower()
-        if kind == "avatar":
-            missing = ("add profile picture", "add profile photo", "upload profile picture",
-                       "upload profile photo", "新增頭像", "新增头像", "添加头像", "上傳頭像", "上传头像",
-                       "新增大頭貼照", "新增大頭貼", "新增头像照片")
-            present = ("edit profile picture", "edit profile photo", "change profile picture",
-                       "change profile photo", "update profile picture", "update profile photo",
-                       "編輯大頭貼", "編輯頭像", "更换头像", "更換頭像", "編輯個人頭像")
-            has_img = bool(info.get("avatarImg"))
-        else:
-            missing = ("add cover photo", "add cover picture", "upload cover photo",
-                       "upload cover picture", "新增封面", "添加封面", "上傳封面", "上传封面",
-                       "添加封面照片")
-            present = ("edit cover photo", "edit cover picture", "change cover photo",
-                       "change cover picture", "update cover photo", "更新封面",
-                       "編輯封面", "更换封面", "更換封面", "編輯封面相片")
-            has_img = bool(info.get("coverImg"))
-        # 页面上已出现真实图片优先判为已有（避免「Finish setting up」卡片文案未刷新导致重复设置）
-        if has_img or any(w in low for w in present):
-            return "present"
-        if any(w in low for w in missing):
-            return "missing"
-        return "unknown"
+            return "unknown"
 
     def _agent_process_page_profiles(self) -> bool:
         """主页资料巡检：补全缺失的头像/封面，并把页面真实名称回传服务端。"""
@@ -6202,6 +6507,7 @@ class App:
         avatar_ok = 0
         cover_ok = 0
         page_name = ""
+        name_consistent = False
         health = "ok"
         notes: list = []
         cfg = load_config()
@@ -6217,11 +6523,26 @@ class App:
             try:
                 page.goto(fb_english_url(page_url), wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(4500)
-                # 读取页面实际显示的主页名称，用于修正占位名（如「个人主页 574500」）
+                # 结构化读取：元数据 + 主区域标题（含一致性校验）+ 头像/封面图片结构
                 try:
-                    page_name = read_fb_page_display_name(page)
+                    struct = read_fb_page_structure(page)
                 except Exception:
-                    page_name = ""
+                    struct = {}
+                ident = struct.get("identity") or {}
+                page_name = str(ident.get("name") or "")
+                name_consistent = bool(page_name) and bool(ident.get("consistent", True))
+                for warn in ident.get("warnings") or []:
+                    self.log(f"[巡检] 名称校验：{warn}")
+                photos = struct.get("photos") or {}
+                avatar_info = photos.get("avatar") or {}
+                cover_info = photos.get("cover") or {}
+                state_avatar = str(avatar_info.get("state") or "unknown")
+                state_cover = str(cover_info.get("state") or "unknown")
+                self.log(
+                    f"[巡检] 页面结构：名称={page_name or '未识别'}（来源 {ident.get('source') or '无'}）"
+                    f" 头像={state_avatar}[{avatar_info.get('evidence') or '-'}]"
+                    f" 封面={state_cover}[{cover_info.get('evidence') or '-'}]"
+                )
                 # 健康巡检：登录跳转/被限制发布/停用等异常
                 try:
                     cur_url = (page.url or "").lower()
@@ -6246,8 +6567,6 @@ class App:
                     health = "ok"
                 if health != "ok":
                     notes.append("主页受限" if health == "restricted" else "登录失效")
-                state_avatar = self._page_photo_presence(page, "avatar")
-                state_cover = self._page_photo_presence(page, "cover")
                 need_avatar = state_avatar == "missing" or (
                     state_avatar == "unknown" and not int(item.get("avatar_ok") or 0))
                 need_cover = state_cover == "missing" or (
@@ -6279,8 +6598,14 @@ class App:
                     try:
                         page.goto(fb_english_url(page_url), wait_until="domcontentloaded", timeout=60000)
                         page.wait_for_timeout(3500)
-                        after_avatar = self._page_photo_presence(page, "avatar")
-                        after_cover = self._page_photo_presence(page, "cover")
+                        after_struct = read_fb_page_structure(page)
+                        after_photos = after_struct.get("photos") or {}
+                        after_avatar = str((after_photos.get("avatar") or {}).get("state") or "unknown")
+                        after_cover = str((after_photos.get("cover") or {}).get("state") or "unknown")
+                        after_ident = after_struct.get("identity") or {}
+                        if after_ident.get("name") and after_ident.get("consistent", True):
+                            page_name = str(after_ident["name"])
+                            name_consistent = True
                         if after_avatar == "missing":
                             avatar_ok = 0
                         elif after_avatar == "present":
@@ -6305,7 +6630,7 @@ class App:
         )
         self._report_page_profile(
             account_id, token, avatar_ok, cover_ok,
-            name=page_name if page_name and page_name != name else "",
+            name=page_name if page_name and page_name != name and name_consistent else "",
             note=note,
             health=health,
         )
@@ -7141,98 +7466,68 @@ class App:
         r"^\s*add\s+(a\s+)?(photo|picture|image)\s*$",
     ]
 
+    def _locate_photo_control(self, page, kind: str) -> dict | None:
+        """按主区域语义控件 + 标题几何定位头像/封面编辑入口，返回 {locator,label,source}。"""
+        try:
+            info = page.evaluate(_FB_LOCATE_PHOTO_CONTROL_JS, kind) or {}
+        except Exception:
+            info = {}
+        if not info.get("found"):
+            return None
+        try:
+            loc = page.locator(f'[data-wp-photo-entry="{kind}"]').first
+            if loc.count():
+                return {
+                    "locator": loc,
+                    "label": str(info.get("label") or ""),
+                    "source": "semantic-control",
+                }
+        except Exception:
+            pass
+        return None
+
+    def _photo_hover_points(self, page, kind: str) -> list:
+        """从头像/封面真实图片或标题几何计算悬停点，用于唤出悬停后才出现的编辑入口。"""
+        points: list = []
+        try:
+            struct = read_fb_page_structure(page)
+            snap = struct.get("snap") or {}
+            heading = snap.get("heading") or None
+            photo = (struct.get("photos") or {}).get(kind) or {}
+            img = photo.get("image") or None
+            if img:
+                points.append((float(img.get("cx") or 0), float(img.get("cy") or 0)))
+            if heading:
+                hl = float(heading.get("left") or 0)
+                ht = float(heading.get("top") or 0)
+                hb = float(heading.get("bottom") or ht)
+                if kind == "avatar":
+                    points.append((max(24.0, hl - 70.0), max(24.0, (ht + hb) / 2)))
+                    points.append((max(24.0, hl - 36.0), max(24.0, ht + 12.0)))
+                else:
+                    points.append((max(30.0, hl + 180.0), max(30.0, ht - 110.0)))
+                    points.append((max(30.0, hl + 80.0), max(30.0, ht - 60.0)))
+        except Exception:
+            pass
+        for pt in ((220.0, 330.0), (300.0, 370.0), (420.0, 300.0), (760.0, 220.0)):
+            if pt not in points:
+                points.append(pt)
+        return points[:8]
+
     def _find_page_photo_entry(self, page, kind: str):
-        """在新版主页后台查找头像/封面入口（Finish setting up 卡片、顶部按钮、相机图标）。"""
-        if kind == "avatar":
-            exact_patterns = [
-                r"^\s*(Add|Upload)\s+(a\s+)?profile\s+(picture|photo)\s*$",
-                r"^\s*(Edit|Change|Update|Replace)\s+profile\s+(picture|photo)\s*$",
-                r"^\s*Add\s+(a\s+)?photo\s*$",
-                r"^\s*(新增|添加|上傳|上传)(大頭貼照|大頭貼|頭像|头像|個人頭像|个人头像)\s*$",
-                r"^\s*(編輯|编辑|變更|更换|更換|修改|更新)(大頭貼照|大頭貼|頭像|头像|個人頭像|个人头像)\s*$",
-            ]
-            role_patterns = [
-                r"^\s*(Add|Upload)\s+(a\s+)?profile\s+(picture|photo)\b",
-                r"^\s*(Edit|Change|Update|Replace)\s+profile\s+(picture|photo)\b",
-                r"^\s*(新增|添加|上傳|上传)(大頭貼照|大頭貼|頭像|头像|個人頭像|个人头像)",
-                r"^\s*(編輯|编辑|變更|更换|更換|修改|更新)(大頭貼照|大頭貼|頭像|头像|個人頭像|个人头像)",
-            ]
-            selectors = [
-                '[aria-label*="Add profile picture" i]',
-                '[aria-label*="Edit profile picture" i]',
-                '[aria-label*="Change profile picture" i]',
-                '[aria-label*="Update profile picture" i]',
-                '[aria-label*="Upload profile picture" i]',
-                '[aria-label*="Add profile photo" i]',
-                '[aria-label*="Edit profile photo" i]',
-                '[aria-label*="Change profile photo" i]',
-                '[aria-label*="Add photo" i]',
-                '[aria-label*="新增大頭貼"]',
-                '[aria-label*="編輯大頭貼"]',
-                '[aria-label*="更換大頭貼"]',
-                '[aria-label*="新增頭像"]',
-                '[aria-label*="編輯頭像"]',
-                '[aria-label*="添加头像"]',
-                '[aria-label*="编辑头像"]',
-                '[aria-label*="更换头像"]',
-            ]
-        else:
-            exact_patterns = [
-                r"^\s*(Add|Upload)\s+(a\s+)?cover\s+(photo|picture|image)\s*$",
-                r"^\s*(Edit|Change|Update|Replace)\s+cover\s+(photo|picture|image)\s*$",
-                r"^\s*(新增|添加|上傳|上传)(封面相片|封面照片|封面圖|封面图|封面)\s*$",
-                r"^\s*(編輯|编辑|變更|更换|更換|修改|更新)(封面相片|封面照片|封面圖|封面图|封面)\s*$",
-            ]
-            role_patterns = [
-                r"^\s*(Add|Upload)\s+(a\s+)?cover\s+(photo|picture|image)\b",
-                r"^\s*(Edit|Change|Update|Replace)\s+cover\s+(photo|picture|image)\b",
-                r"^\s*(新增|添加|上傳|上传)(封面相片|封面照片|封面圖|封面图|封面)",
-                r"^\s*(編輯|编辑|變更|更换|更換|修改|更新)(封面相片|封面照片|封面圖|封面图|封面)",
-            ]
-            selectors = [
-                '[aria-label*="Add cover photo" i]',
-                '[aria-label*="Edit cover photo" i]',
-                '[aria-label*="Change cover photo" i]',
-                '[aria-label*="Update cover photo" i]',
-                '[aria-label*="Add cover picture" i]',
-                '[aria-label*="Edit cover picture" i]',
-                '[aria-label*="新增封面"]',
-                '[aria-label*="編輯封面"]',
-                '[aria-label*="添加封面"]',
-                '[aria-label*="编辑封面"]',
-                '[aria-label*="更换封面"]',
-            ]
-        # 1) aria-label / title 选择器
-        for sel in selectors:
+        """结构化定位头像/封面编辑入口：先找语义控件，再悬停对应槽位重试。"""
+        found = self._locate_photo_control(page, kind)
+        if found:
+            return found["locator"]
+        for pt in self._photo_hover_points(page, kind):
             try:
-                loc = page.locator(sel)
-                for i in range(min(loc.count(), 8)):
-                    item = loc.nth(i)
-                    if item.is_visible():
-                        return item
+                page.mouse.move(*pt)
+                page.wait_for_timeout(650)
             except Exception:
-                continue
-        # 2) 精确文案：Finish setting up your Page 卡片行 / 顶部 Add cover photo 按钮
-        for pat in exact_patterns:
-            try:
-                loc = page.get_by_text(re.compile(pat, re.I))
-                for i in range(min(loc.count(), 8)):
-                    item = loc.nth(i)
-                    if item.is_visible():
-                        return item
-            except Exception:
-                continue
-        # 3) 可点行（无障碍名称可能带说明文字）
-        for pat in role_patterns:
-            for role in ("button", "menuitem", "link"):
-                try:
-                    loc = page.get_by_role(role, name=re.compile(pat, re.I))
-                    for i in range(min(loc.count(), 8)):
-                        item = loc.nth(i)
-                        if item.is_visible():
-                            return item
-                except Exception:
-                    continue
+                break
+            found = self._locate_photo_control(page, kind)
+            if found:
+                return found["locator"]
         return None
 
     def _find_upload_trigger(self, root, patterns: list):
@@ -7271,16 +7566,16 @@ class App:
             return False
 
     def _fb_choose_photo_in_dialog(self, page, image: Path) -> bool:
-        """点击入口后，在弹窗/浮层里找到上传图片按钮并选中本地文件。"""
+        """点击入口后，优先使用弹窗内图片 file input，其次找上传图片入口并选中本地文件。"""
         deadline = time.time() + 10
         while time.time() < deadline:
             dialogs = self._visible_dialogs(page)
-            # 1) 弹窗内优先：上传入口或现成的 file input
+            # 1) 弹窗内优先：现成的图片 file input，其次上传入口按钮
             for dlg in dialogs:
+                if self._fb_set_file_input_in(dlg, image):
+                    return True
                 trigger = self._find_upload_trigger(dlg, self.PAGE_UPLOAD_PATTERNS)
                 if trigger is not None and self._click_and_choose(page, trigger, image):
-                    return True
-                if self._fb_set_file_input_in(dlg, image):
                     return True
             # 2) 浮层菜单可能不是 role=dialog，退回整页找上传入口
             trigger = self._find_upload_trigger(page, self.PAGE_UPLOAD_PATTERNS)
@@ -7349,79 +7644,107 @@ class App:
                 break
         return clicked
 
-    def _set_page_photo(self, page, image: Path, kind: str) -> bool:
-        """在当前主页页面设置头像（avatar）或封面（cover），兼容新版 Finish setting up 卡片。"""
-        label = "头像" if kind == "avatar" else "封面"
-        try:
-            state = self._page_photo_presence(page, kind)
-        except Exception:
-            state = "unknown"
-        if state == "present":
-            self.log(f"[建页] {label}已存在，跳过设置")
-            return True
-        entry = self._find_page_photo_entry(page, kind)
-        if entry is None:
-            # 入口可能悬停后才出现：优先按主页标题位置推算头像/封面悬停点
-            points = []
+    def _wait_photo_state(self, page, kind: str, timeout: float = 8.0) -> dict:
+        """轮询结构化状态直到出现真实图片（present）或超时，返回最后一次结构结果。"""
+        deadline = time.time() + timeout
+        last: dict = {"state": "unknown", "evidence": "timeout", "image": None, "label": ""}
+        while True:
             try:
-                rect = page.evaluate(
-                    """() => {
-                      const h1 = document.querySelector('h1');
-                      if (!h1) return null;
-                      const r = h1.getBoundingClientRect();
-                      return { left: r.left, top: r.top, bottom: r.bottom };
-                    }"""
-                )
-                if rect:
-                    left = float(rect.get("left") or 0)
-                    top = float(rect.get("top") or 0)
-                    bottom = float(rect.get("bottom") or 0)
-                    if kind == "avatar":
-                        points.append((max(20.0, left - 90), max(20.0, (top + bottom) / 2)))
-                    else:
-                        points.append((max(20.0, left + 40), max(20.0, top - 140)))
+                last = read_fb_page_photo_state(page, kind)
             except Exception:
-                points = []
-            for pt in points + [(220, 330), (300, 370), (420, 300), (760, 220)]:
+                last = {"state": "unknown", "evidence": "structure-error", "image": None, "label": ""}
+            if last.get("state") == "present":
+                return last
+            if time.time() >= deadline:
+                return last
+            try:
+                page.wait_for_timeout(700)
+            except Exception:
+                return last
+
+    def _set_page_photo(self, page, image: Path, kind: str) -> bool:
+        """设置主页头像/封面：结构化检查 → 定位入口 → 上传/保存 → 重载复核，失败给出明确日志。"""
+        label = "头像" if kind == "avatar" else "封面"
+        origin_url = ""
+        try:
+            origin_url = page.url or ""
+        except Exception:
+            pass
+        # 状态 1：结构化检查已有真实图片则直接跳过
+        try:
+            current = read_fb_page_photo_state(page, kind)
+        except Exception:
+            current = {"state": "unknown", "evidence": "structure-error"}
+        if current.get("state") == "present":
+            self.log(f"[主页结构] {label}已存在（主区域真实图片），跳过设置")
+            return True
+        # 状态 2：定位语义控件（找不到时悬停头像/封面槽位唤出）
+        found = self._locate_photo_control(page, kind)
+        if found is None:
+            for pt in self._photo_hover_points(page, kind):
                 try:
                     page.mouse.move(*pt)
-                    page.wait_for_timeout(700)
+                    page.wait_for_timeout(650)
                 except Exception:
                     break
-                entry = self._find_page_photo_entry(page, kind)
-                if entry is not None:
+                found = self._locate_photo_control(page, kind)
+                if found is not None:
                     break
-        if entry is None:
-            self.log(f"[建页] 未找到{label}编辑入口")
+        if found is None:
+            self.log(
+                f"[主页结构] 未找到{label}编辑入口（当前状态={current.get('state')}，"
+                f"依据={current.get('evidence') or '-'}）"
+            )
             self._save_page_debug_shot(page, f"{kind}_entry")
             return False
-        try:
-            entry_text = (entry.inner_text() or "").strip().replace("\n", " ")[:24]
-        except Exception:
-            entry_text = ""
-        self.log(f"[建页] 点击{label}入口「{entry_text or label}」…")
-        direct = False
+        entry = found["locator"]
+        entry_label = found.get("label") or label
+        self.log(f"[主页结构] 点击{label}编辑入口「{entry_label}」…")
+        # 状态 3：点击入口并交付文件（文件选择器优先，其次弹窗内 file input / 上传按钮）
+        picked = False
         try:
             with page.expect_file_chooser(timeout=7000) as info:
                 if not self._robust_click(page, entry, timeout=2500):
                     raise RuntimeError("点击入口失败")
             info.value.set_files(str(image))
-            direct = True
-            self.log(f"[建页] 已通过{label}入口直接选择图片")
+            picked = True
+            self.log(f"[主页结构] 已通过{label}入口直接选择图片")
         except Exception:
-            direct = False
-        if not direct:
-            # 点击入口后可能是弹窗（从电脑上传 / 选择文件 / 裁剪），在弹窗里找上传入口
-            if not self._fb_choose_photo_in_dialog(page, image):
-                self.log(f"[建页] 未找到{label}图片上传入口")
-                self._save_page_debug_shot(page, f"{kind}_upload")
-                return False
-        self.log(f"[建页] 已提交{label}图片，等待保存…")
+            picked = False
+        if not picked:
+            if self._fb_choose_photo_in_dialog(page, image):
+                picked = True
+                self.log(f"[主页结构] 已在弹窗/浮层中提交{label}图片")
+        if not picked:
+            self.log(f"[主页结构] {label}图片上传入口不可用，未找到文件输入/上传按钮")
+            self._save_page_debug_shot(page, f"{kind}_upload")
+            return False
+        # 状态 4：确认裁剪/保存弹窗
         saved = self._fb_confirm_photo_dialog(page)
         if not saved:
-            self.log(f"[建页] {label}未检测到保存按钮（可能已自动生效）")
-        page.wait_for_timeout(2500)
-        return True
+            self.log(f"[主页结构] {label}未检测到保存按钮，按页面结构继续复核是否已自动生效")
+        # 状态 5：按结构重新读取确认生效（先等待页面刷新，再重载主页轮询）
+        try:
+            page.wait_for_timeout(2500)
+        except Exception:
+            pass
+        after = self._wait_photo_state(page, kind, timeout=6)
+        if after.get("state") != "present" and origin_url.startswith("http"):
+            try:
+                page.goto(fb_english_url(origin_url), wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(4000)
+                after = self._wait_photo_state(page, kind, timeout=10)
+            except Exception as exc:
+                self.log(f"[主页结构] 重载复核{label}失败：{exc}")
+        if after.get("state") == "present":
+            self.log(f"[主页结构] {label}已确认生效（主区域真实图片）")
+            return True
+        self.log(
+            f"[主页结构] {label}未确认生效：状态={after.get('state')}，"
+            f"依据={after.get('evidence') or '-'}"
+        )
+        self._save_page_debug_shot(page, f"{kind}_verify")
+        return False
 
     def _apply_page_branding(self, page, page_url: str, avatar: Path | None,
                              cover: Path | None) -> str:
