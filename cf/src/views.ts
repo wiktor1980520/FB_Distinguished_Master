@@ -93,7 +93,6 @@ const NAV: Array<[string, string]> = [
   ["/queue", "发布队列"],
   ["/package", "今日发布包"],
   ["/logs", "运行日志"],
-  ["/audit", "操作审计"],
   ["/manual", "操作手册"],
 ];
 
@@ -2551,6 +2550,11 @@ export function viewSettings(
   </form>
 </div>
 <div class="card">
+  <h2>操作审计</h2>
+  <div class="sub">记录策略修改、计划模板增删改、账号计划暂停/恢复、手动发布、机器凭证管理等关键操作。</div>
+  <a class="btn" href="/audit">查看操作审计</a>
+</div>
+<div class="card">
   <h2>当前数据范围</h2>
   <div class="tiles">
     <div class="tile"><div class="k">用户 ID</div><div class="v">${user.id}</div></div>
@@ -4184,7 +4188,7 @@ export async function viewAudit(
       .join("") || '<tr><td colspan="6" class="muted">还没有审计记录。</td></tr>';
 
   const body = `
-<h1>操作审计</h1>
+<h1>操作审计 <a class="btn sm" href="/settings" style="margin-left:8px;vertical-align:middle">返回设置</a></h1>
 <div class="sub">记录策略修改、计划模板增删改、账号计划暂停/恢复、手动发布、机器凭证管理等关键操作，最多展示最近 300 条。</div>
 <div class="card">
   <form method="get" action="/audit">
@@ -4199,5 +4203,5 @@ export async function viewAudit(
   <table><thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>对象</th><th>详情</th><th>IP</th></tr></thead>
   <tbody>${trs}</tbody></table>
 </div>`;
-  return page("操作审计", "/audit", body, user);
+  return page("操作审计", "/settings", body, user);
 }
