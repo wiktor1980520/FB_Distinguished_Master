@@ -539,26 +539,6 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
   const shownMachines = machines.results.filter((r) => machineAgeMin(r.updated_at) <= 48 * 60);
   const onlineMachines = shownMachines.filter((r) => machineAgeMin(r.updated_at) <= 10).length;
 
-  const policy = await getPublishPolicy(db, userId);
-  const accountPlanRows = await db
-    .prepare(
-      "SELECT COALESCE(NULLIF(t.stages,''),ap.stages) AS stages, ap.start_date, a.machine," +
-        " a.created_at AS account_created_at FROM account_plans ap" +
-        " JOIN accounts a ON a.id=ap.account_id" +
-        " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
-        " WHERE ap.user_id=? AND ap.status='active' AND a.status='active'",
-    )
-    .bind(userId)
-    .all<{ stages: string; start_date: string; machine: string; account_created_at: string }>();
-  const planTargets = new Map<string, number>();
-  for (const p of accountPlanRows.results) {
-    const target = Math.min(
-      stageDaily(p.stages, planDayNo(p.start_date, d)),
-      accountDailyLimitOn(policy, p.account_created_at, d),
-    );
-    planTargets.set(p.machine, (planTargets.get(p.machine) ?? 0) + Math.max(0, target));
-  }
-
   const postStatus = new Map(posts.results.map((r) => [r.plan_id, r.status]));
   const gaps = await computeMaterialGaps(db, env.ASSETS, userId);
   const gapAlerts = gaps.filter((g) => g.remaining < g.need);
@@ -711,14 +691,14 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
               : ""
           }</td>` +
           `<td>${r.accounts}</td><td>${r.pending}</td><td>${r.published_today}</td>` +
-          `<td>${r.published_today}/${planTargets.get(r.machine) ?? 0}</td><td>${r.failed}</td>` +
+          `<td>${r.failed}</td>` +
           `<td class="muted" style="max-width:220px" title="${e(speed || stale)}">${e(speed || (offline ? "已清空" : "-"))}</td>` +
           `<td class="muted" style="max-width:260px" title="${e(err || stale)}">${e(err ? err.slice(0, 50) : offline ? "已清空" : "-")}</td>` +
           `<td class="mono">${e(fmtOrDash(r.updated_at))}</td></tr>`
         );
       })
       .join("") ||
-    '<tr><td colspan="12" class="muted">还没有客户端上报，启动客户端后约 10 秒出现。</td></tr>';
+    '<tr><td colspan="11" class="muted">还没有客户端上报，启动客户端后约 10 秒出现。</td></tr>';
 
   const clientPageRows =
     shownMachines
@@ -853,7 +833,7 @@ main.dash-main [style*="font-size:12px"]{font-size:15px!important}
   <h2>客户端机器</h2>
   <div class="muted" style="font-size:12px;margin-bottom:8px">账号 / 待发 / 今日已发 / 失败由服务端实时统计；版本、FB 网络、最近错误与在线状态来自客户端上报（5 分钟一次，10 分钟内算在线）。</div>
   <div style="overflow-x:auto">
-  <table><thead><tr><th>机器</th><th>状态</th><th>版本</th><th>IP / 位置</th><th>账号</th><th>待发</th><th>今日已发</th><th>计划</th><th>失败</th><th>FB 网络</th><th>最近错误</th><th>更新时间</th></tr></thead>
+  <table><thead><tr><th>机器</th><th>状态</th><th>版本</th><th>IP / 位置</th><th>账号</th><th>待发</th><th>今日已发</th><th>失败</th><th>FB 网络</th><th>最近错误</th><th>更新时间</th></tr></thead>
   <tbody>${machineRows}</tbody></table>
   </div>
   <div class="muted" style="font-size:11px;margin-top:6px">离线超过 30 分钟的机器不再展示旧的网络与错误信息；超过 48 小时未上报的机器自动隐藏。</div>
