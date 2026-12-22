@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.7"
+CLIENT_VERSION = "2026-12-22.8"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -3294,6 +3294,101 @@ def _detect_managed_pages(page, personal_url: str = "") -> dict:
         return {"pages": [], "has_pages": False, "no_pages": None, "error": str(exc)[:120]}
 
 
+_MANAGED_PAGES_JS = r"""() => {
+  const main = document.querySelector('[role="main"]') || document.body;
+  const out = new Map();
+  const clean = (s) => String(s || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+  const avatarText = /(?:的)?(?:大頭貼照|大頭貼|頭像|头像|相片|profile picture|profile photo)$/i;
+  const badName = /^(?:facebook|home|pages?|about|profile|profile picture|cover photo|more|see more|manage pages?|你管理的專頁|你管理的主页|新增|create|通知|⋯|…)$/i;
+  const stripAvatar = (s) => clean(s).replace(/\s*(?:的)?(?:大頭貼照|大頭貼|頭像|头像|相片|profile picture|profile photo)\s*$/i, '').trim();
+  const pickName = (a, img) => {
+    const cands = [];
+    const push = (raw) => {
+      const text = clean(raw);
+      if (!text) return;
+      cands.push(text);
+      for (const part of text.split(/[\n·|]/)) {
+        const p = clean(part);
+        if (p && p !== text) cands.push(p);
+      }
+    };
+    push(a.innerText);
+    push(a.getAttribute('aria-label'));
+    push(a.getAttribute('title'));
+    if (img) push(img.getAttribute('alt'));
+    for (const el of a.querySelectorAll('span,strong,[dir="auto"]')) push(el.innerText);
+    for (const raw of cands) {
+      const t = stripAvatar(raw);
+      if (!t || t.length < 2 || t.length > 80) continue;
+      if (avatarText.test(t)) continue;
+      if (badName.test(t)) continue;
+      if (/^[\d,.\s]+(?:followers?|likes?|friends?|位朋友|位追蹤者|人追蹤)$/i.test(t)) continue;
+      if (/^\d[\d,.\s]*$/.test(t)) continue;
+      return t;
+    }
+    return '';
+  };
+  const accept = (a) => {
+    let u;
+    try { u = new URL(a.href); } catch (e) { return null; }
+    if (u.hostname !== 'www.facebook.com' && u.hostname !== 'facebook.com') return null;
+    const path = u.pathname.replace(/\/+$/, '');
+    const isProfile = path === '/profile.php';
+    const single = /^\/[^\/]+$/.test(path);
+    const isPeople = /^\/people\/[^\/]+(?:\/[^\/]+)?$/i.test(path);
+    const isClassicPage = /^\/pages\/[^\/]+(?:-[^\/]+)?$/i.test(path);
+    if (!isProfile && !isPeople && !isClassicPage && !single) return null;
+    if (single && /^\/(?:pages?|people|groups|watch|friends|about|settings|login|reels|videos|photos|notifications|messages|marketplace|gaming|bookmarks|events|memories|saved|fundraisers|feeds|stories|ads|business|creator|help|privacy|policies|terms|campaign|oauth|share|sharer|dialog)$/i.test(path)) return null;
+    const img = a.querySelector('img');
+    if (!isProfile && !isPeople && !img) return null;
+    const text = pickName(a, img);
+    if (!text) return null;
+    const key = isProfile ? 'profile:' + (u.searchParams.get('id') || '') : path.toLowerCase();
+    return { key, name: text, url: u.href };
+  };
+  for (const a of main.querySelectorAll('a[href]')) {
+    const row = accept(a);
+    if (!row) continue;
+    if (!out.has(row.key)) out.set(row.key, { name: row.name, url: row.url });
+  }
+  return Array.from(out.values());
+}"""
+
+
+def _name_from_profile_url(url: str) -> str:
+    """从 /people/Emma-Reed/pfbid... 这类新格式地址还原名称。"""
+    try:
+        path = urllib.parse.urlparse(url or "").path.strip("/")
+        parts = path.split("/")
+        if len(parts) >= 2 and parts[0].lower() == "people":
+            slug = urllib.parse.unquote(parts[1]).strip()
+            slug = re.sub(r"-\d{4,}$", "", slug)
+            name = re.sub(r"[-_]+", " ", slug).strip()
+            name = re.sub(r"\s+", " ", name)
+            if name and len(name) <= 80 and not _is_bogus_fb_name(name):
+                return name
+    except Exception:
+        pass
+    return ""
+
+
+def _normalize_managed_page_rows(rows: list) -> list:
+    """统一主页链接格式、补全识别不到的名称，并附带数字 ID（没有则为空）。"""
+    out = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        url = normalize_fb_url(str(row.get("url") or ""))
+        if not url:
+            continue
+        name = _clean_fb_name(str(row.get("name") or ""))
+        if not name or _is_bogus_fb_name(name):
+            name = _name_from_profile_url(url)
+        out.append({"name": name or str(row.get("name") or "").strip(),
+                    "url": url, "id": _page_id_from_url(url)})
+    return out
+
+
 def _detect_managed_pages_inner(page, personal_url: str = "") -> dict:
     """在当前 FB 登录态下检测账号名下的公共主页列表。"""
     page.goto(
@@ -3311,49 +3406,30 @@ def _detect_managed_pages_inner(page, personal_url: str = "") -> dict:
         main_text = (page.inner_text('[role="main"]') or "").strip()
     except Exception:
         main_text = ""
-    pages = page.evaluate(
-        """() => {
-          const main = document.querySelector('[role="main"]') || document.body;
-          const out = new Map();
-          // 头像链接的文字常常是「某某的头像 / 大頭貼照」，不是实体名称
-          const avatarText = /(?:的)?(?:大頭貼照|大頭貼|頭像|头像|相片|profile picture)$/i;
-          for (const a of main.querySelectorAll('a[href]')) {
-            let u;
-            try { u = new URL(a.href); } catch (e) { continue; }
-            if (u.hostname !== 'www.facebook.com' && u.hostname !== 'facebook.com') continue;
-            const path = u.pathname.replace(/\\/+$/, '');
-            const single = /^\\/[^\\/]+$/.test(path);
-            const isProfile = path.startsWith('/profile.php');
-            if (!single && !isProfile) continue;
-            const img = a.querySelector('img');
-            if (!isProfile && !img) continue;
-            let text = (a.innerText || a.getAttribute('aria-label') || '')
-              .trim().replace(/\\s+/g, ' ');
-            if (avatarText.test(text)) text = ((img && img.getAttribute('alt')) || '').trim();
-            if (!text || text.length < 2 || text.length > 80) continue;
-            if (avatarText.test(text)) continue;
-            // 同一个实体会有头像区与名称区两个入口，按 URL（主页 id / 路径）去重
-            const key = isProfile
-              ? 'profile:' + (u.searchParams.get('id') || '')
-              : path.toLowerCase();
-            if (!out.has(key)) out.set(key, { name: text, url: u.href });
-          }
-          return Array.from(out.values());
-        }"""
-    ) or []
-    # 过滤掉个人号自身（按 URL / 数字 id 与 /me 的最终地址比对）
+    try:
+        pages = page.evaluate(_MANAGED_PAGES_JS) or []
+    except Exception:
+        pages = []
+    rows = _normalize_managed_page_rows(pages)
+    # 过滤掉个人号自身（按 URL / 数字 id / 新格式路径与 /me 的最终地址比对）
     personal_norm = normalize_fb_url(personal_url).lower()
     personal_pid = _page_id_from_url(personal_url)
+    personal_path = urllib.parse.urlparse(personal_norm).path.rstrip("/").lower()
     filtered = []
-    for row in pages:
-        url = normalize_fb_url(str(row.get("url") or ""))
+    for row in rows:
+        url = row["url"]
         if not url:
             continue
         if personal_norm and url.lower() == personal_norm:
             continue
         if personal_pid and _page_id_from_url(url) == personal_pid:
             continue
-        entry_name = _clean_fb_name(str(row.get("name") or ""))
+        if (personal_path and not personal_path.endswith("profile.php")
+                and urllib.parse.urlparse(url).path.rstrip("/").lower() == personal_path):
+            continue
+        entry_name = row.get("name") or account_display_name("", url)
+        if _is_bogus_fb_name(entry_name):
+            entry_name = account_display_name("", url)
         filtered.append({"name": entry_name, "url": url})
     empty_hints = (
         "you don't have any pages",
@@ -3397,6 +3473,20 @@ def _page_id_from_url(url: str) -> str:
     return m.group(1) if m else ""
 
 
+def _fb_entity_token(url: str) -> str:
+    """个人号/主页的稳定标识：数字 ID 优先，新 /people/、/pages/ 链接用路径标识。"""
+    pid = _page_id_from_url(url)
+    if pid:
+        return pid
+    try:
+        path = urllib.parse.urlparse(url or "").path.strip("/")
+        if re.match(r"^(?:people|pages)/", path, re.I):
+            return path
+    except Exception:
+        pass
+    return ""
+
+
 # 这些是 Facebook 界面文案（菜单、页签标题），被当成账号名说明抓取到了错误的页面
 BOGUS_FB_NAMES = (
     "管理專頁", "管理主页", "管理粉絲專頁", "管理粉丝专页",
@@ -3433,40 +3523,11 @@ def _managed_page_links(page) -> list:
         page.wait_for_timeout(1000)
     except Exception:
         pass
-    rows = page.evaluate(
-        """() => {
-          const main = document.querySelector('[role="main"]') || document.body;
-          const out = new Map();
-          const avatarText = /(?:的)?(?:大頭貼照|大頭貼|頭像|头像|相片|profile picture)$/i;
-          for (const a of main.querySelectorAll('a[href]')) {
-            let u;
-            try { u = new URL(a.href); } catch (e) { continue; }
-            if (u.hostname !== 'www.facebook.com' && u.hostname !== 'facebook.com') continue;
-            const path = u.pathname.replace(/\\/+$/, '');
-            const single = /^\\/[^\\/]+$/.test(path);
-            const isProfile = path.startsWith('/profile.php');
-            if (!single && !isProfile) continue;
-            if (isProfile && !u.searchParams.get('id')) continue;
-            const img = a.querySelector('img');
-            if (!isProfile && !img) continue;
-            let text = (a.innerText || a.getAttribute('aria-label') || '')
-              .trim().replace(/\\s+/g, ' ');
-            if (avatarText.test(text)) text = ((img && img.getAttribute('alt')) || '').trim();
-            if (!text || text.length < 2 || text.length > 80) continue;
-            if (avatarText.test(text)) continue;
-            const key = isProfile
-              ? 'profile:' + (u.searchParams.get('id') || '')
-              : path.toLowerCase();
-            if (!out.has(key)) out.set(key, { name: text, url: u.href });
-          }
-          return Array.from(out.values());
-        }"""
-    ) or []
-    for row in rows:
-        row["name"] = _clean_fb_name(str(row.get("name") or "")) or str(row.get("name") or "")
-        row["url"] = normalize_fb_url(str(row.get("url") or ""))
-        row["id"] = _page_id_from_url(row.get("url", ""))
-    return rows
+    try:
+        rows = page.evaluate(_MANAGED_PAGES_JS) or []
+    except Exception:
+        rows = []
+    return _normalize_managed_page_rows(rows)
 
 
 def _load_profile_cache() -> dict:
@@ -3554,6 +3615,21 @@ def _profile_name_from_page(page) -> str:
     for i, line in enumerate(lines):
         if line in ("新增至限時動態", "Add to story") and i >= 2 and good(lines[i - 2]):
             return lines[i - 2]
+    # 新版个人主页布局：名称不在固定结构里，取主内容区靠前的首个可信短文本
+    ui_words = {
+        "edit profile", "add to story", "new", "see all", "all", "follow", "message",
+        "search", "menu", "settings", "edit", "log out", "add cover photo",
+        "add profile picture", "your story", "create story", "shortcuts", "sponsored",
+        "what's on your mind", "posts", "about", "photos", "friends", "videos",
+        "編輯個人檔案", "编辑个人资料", "新增至限時動態", "限時動態", "追蹤", "發送訊息",
+    }
+    for line in lines[:20]:
+        if line.lower() in ui_words:
+            continue
+        if not re.search(r"[A-Za-z\u00c0-\u024f\u4e00-\u9fff]", line):
+            continue
+        if good(line):
+            return line
     return ""
 
 
@@ -3604,6 +3680,10 @@ def read_fb_profile(profile_dir: Path | None = None, log=print, fp_key=None) -> 
                 break
             if ignored:
                 log(f"[FB] 忽略疑似界面文案的名称：{'、'.join(ignored[:2])}")
+            if not name:
+                slug_name = _name_from_profile_url(url)
+                if slug_name:
+                    name = slug_name
             if not name:
                 parsed_tmp = urllib.parse.urlparse(url)
                 pid = urllib.parse.parse_qs(parsed_tmp.query).get("id", [""])[0]
@@ -6319,7 +6399,7 @@ class App:
                                     self.log("[建页] 触发人工验证，已上报；请在浏览器完成，最长等待 15 分钟")
                                 page.wait_for_timeout(3000)
                                 continue
-                            page_id = _page_id_from_url(url)
+                            page_id = _fb_entity_token(url)
                             if page_id and not self._on_create_form(page):
                                 result = {"name": name, "url": url, "id": page_id}
                                 break
@@ -6328,7 +6408,7 @@ class App:
                                 "主页已创建", "專頁已建立", "已建立專頁", "主页创建成功",
                             )):
                                 page.wait_for_timeout(1500)
-                                fresh = _page_id_from_url(page.url)
+                                fresh = _fb_entity_token(page.url)
                                 if fresh:
                                     result = {"name": name, "url": page.url, "id": fresh}
                                     break
@@ -7971,34 +8051,52 @@ class App:
         _save_profile_cache(info)
 
         # 重新登录成功后：新 Cookie 回写本地并同步给服务端，其他机器可直接复用
+        server_cookie_pushed = False
         if cookie_header:
             m_uid = re.search(r"(?:^|;\s*)c_user=(\d+)", cookie_header)
             ck_uid = m_uid.group(1) if m_uid else ""
-            push_id = 0
+            local_id = 0
+            server_id = 0
             if target and str(target.get("platform") or "") == "facebook_profile":
-                push_id = int(target.get("id") or 0)
-            if not push_id and ck_uid:
-                found = find_account_by_fb_uid(ck_uid)
-                if found:
-                    push_id = int(found.get("id") or 0)
-            if push_id:
+                local_id = int(target.get("id") or 0)
+                server_id = int(target.get("server_account_id") or 0)
+            found = find_account_by_fb_uid(ck_uid) if ck_uid else None
+            if not local_id and found:
+                local_id = int(found.get("id") or 0)
+            if not server_id and found:
+                server_id = int(found.get("server_account_id") or 0)
+            if not server_id and local_id:
                 try:
-                    update_fb_cookie(push_id, cookie_header)
-                    set_account_status(push_id, "active", "")
+                    cur = next(
+                        (a for a in list_accounts_local() if int(a.get("id") or 0) == local_id),
+                        None,
+                    )
+                    if cur:
+                        server_id = int(cur.get("server_account_id") or 0)
+                except Exception:
+                    pass
+            if local_id:
+                try:
+                    update_fb_cookie(local_id, cookie_header)
+                    set_account_status(local_id, "active", "")
                     self.log("[FB] 新登录态已保存到本地凭证")
                 except Exception as exc:
                     self.log(f"[FB] 保存本地登录态失败：{exc}")
+            if server_id:
                 try:
                     self._api_request(
                         "POST",
-                        f"/api/agent/accounts/{push_id}/cookie",
+                        f"/api/agent/accounts/{server_id}/cookie",
                         {"cookie": cookie_header, "fb_uid": ck_uid},
                     )
+                    server_cookie_pushed = True
                     self.log("[FB] 新登录态已回传服务端，其它机器可直接复用")
                 except Exception as exc:
                     self.log(f"[FB] 回传服务端失败（本次仅本机生效）：{exc}")
-            else:
+            elif not local_id:
                 self.log("[FB] 未能匹配到本地账号记录，登录态只保存在本机浏览器环境")
+            else:
+                self.log("[FB] 未找到服务端账号 ID，稍后由恢复账号接口补传登录态")
         else:
             self.log("[FB] 未取到 Facebook Cookie，登录态只保存在本机浏览器环境")
 
@@ -8014,7 +8112,7 @@ class App:
             _seen_page_urls.add(entry_url.lower())
             entry_name = _clean_fb_name(str(p.get("name") or "").strip())
             if not entry_name or _is_bogus_fb_name(entry_name):
-                entry_name = account_display_name("", entry_url)
+                entry_name = _name_from_profile_url(entry_url) or account_display_name("", entry_url)
             page_entries.append({"name": entry_name, "url": entry_url})
         if page_entries:
             self.log(
@@ -8029,13 +8127,51 @@ class App:
         try:
             if target:
                 if target.get("platform") == "facebook_profile":
-                    update_account_login(target["id"], name, page_url, info.get("handle") or "")
-                    self.log(f"[FB] 账号信息已更新：{name}（本地 ID {target['id']}）")
+                    target_id = int(target["id"])
+                    update_account_login(target_id, name, page_url, info.get("handle") or "")
+                    self.log(f"[FB] 账号信息已更新：{name}（本地 ID {target_id}）")
+                    # 重新登录同样要登记名下公共主页：新手工建好的主页在这里补登记到本地/服务端
+                    page_ids: list = []
+                    try:
+                        local_pages = {}
+                        for a in list_accounts_local():
+                            if str(a.get("platform") or "") in ("facebook", "facebook_page"):
+                                u = normalize_fb_url(str(a.get("page_url") or ""))
+                                if u:
+                                    local_pages[u.lower()] = a
+                        placeholder_re = re.compile(r"^(?:个人主页|FB 个人号)\s*\d*$")
+                        for entry in page_entries:
+                            entry_url = normalize_fb_url(entry["url"])
+                            entry_name = entry["name"]
+                            old = local_pages.get(entry_url.lower())
+                            if old and (not entry_name or _is_bogus_fb_name(entry_name)
+                                        or placeholder_re.match(entry_name)):
+                                entry_name = str(old.get("name") or entry_name)
+                            res = upsert_account_local("facebook_page", entry_name, entry_url, "")
+                            pid = int(res.get("id") or 0)
+                            if not pid or pid == target_id:
+                                continue
+                            if pid not in page_ids:
+                                page_ids.append(pid)
+                                self.log(
+                                    f"[FB] 检测到公共主页并登记：{entry_name}（本地 ID {pid}）"
+                                )
+                            if res.get("action") == "created":
+                                try:
+                                    page_env = setup_page_browser_env(pid, Path(env_dir), log=self.log)
+                                    if page_env:
+                                        self.log(f"[FB] 新登记主页全局环境：{pid} → {page_env.name}")
+                                except Exception as exc:
+                                    self.log(f"[FB] 新登记主页环境创建失败，暂时共用个人号环境：{exc}")
+                                    set_account_profile_dir(pid, Path(env_dir))
+                    except Exception as exc:
+                        self.log(f"[FB] 登记名下公共主页失败：{exc}")
                     # 人工登录处理后同步服务端并恢复账号（此前可能处于待人工处理）
+                    server_id = int(target.get("server_account_id") or 0)
                     try:
                         fresh = next(
                             (a for a in list_accounts_local()
-                             if int(a.get("id") or 0) == int(target["id"])),
+                             if int(a.get("id") or 0) == target_id),
                             None,
                         )
                         if fresh:
@@ -8050,21 +8186,65 @@ class App:
                             try:
                                 has_cred = conn.execute(
                                     "SELECT 1 FROM fb_credentials WHERE account_id=?",
-                                    (int(target["id"]),),
+                                    (target_id,),
                                 ).fetchone() is not None
                             except Exception:
                                 has_cred = False
                             finally:
                                 conn.close()
                         if uid and has_cred:
-                            self._api_request(
+                            rec_resp = self._api_request(
                                 "POST", "/api/agent/accounts/recover",
                                 {
                                     "uid": uid, "name": name, "page_url": page_url,
                                     "handle": info.get("handle") or "",
                                 },
                             )
+                            srv_id = int((rec_resp or {}).get("account_id") or 0)
+                            if srv_id:
+                                server_id = srv_id
                             self.log(f"[FB] 已通知服务端恢复账号（uid 尾号 {uid[-4:]}）")
+                        if not server_id:
+                            cur = next(
+                                (a for a in list_accounts_local()
+                                 if int(a.get("id") or 0) == target_id),
+                                None,
+                            )
+                            if cur:
+                                server_id = int(cur.get("server_account_id") or 0)
+                        if cookie_header and server_id and not server_cookie_pushed:
+                            try:
+                                self._api_request(
+                                    "POST", f"/api/agent/accounts/{server_id}/cookie",
+                                    {"cookie": cookie_header, "fb_uid": ""},
+                                )
+                                self.log("[FB] 新登录态已补传到服务端")
+                            except Exception as exc:
+                                self.log(f"[FB] 补传登录态到服务端失败：{exc}")
+                        if page_ids:
+                            try:
+                                rows = [
+                                    a for a in list_accounts_local()
+                                    if int(a.get("id") or 0) in set([target_id] + page_ids)
+                                ]
+                                submitted, bound = self._sync_accounts_to_server(rows)
+                                self.log(
+                                    f"[FB] 已同步个人号与名下主页到服务端：提交 {submitted} 个账号，绑定本机 {bound} 个"
+                                )
+                            except Exception as exc:
+                                self.log(f"[FB] 同步名下主页到服务端失败：{exc}（可点「同步账号并绑定本机」重试）")
+                            if server_id and page_entries:
+                                try:
+                                    resp = self._api_request(
+                                        "POST", f"/api/agent/accounts/{server_id}/pages",
+                                        {"pages": page_entries},
+                                    )
+                                    self.log(
+                                        f"[FB] 个人号名下 {len(page_entries)} 个主页，"
+                                        f"服务端已关联 {int((resp or {}).get('linked') or 0)} 条"
+                                    )
+                                except Exception as exc:
+                                    self.log(f"[FB] 回填主页归属失败：{exc}")
                     except Exception as exc:
                         self.log(f"[FB] 通知服务端恢复账号失败：{exc}")
                 else:
@@ -9095,9 +9275,9 @@ class App:
             url = page.url or ""
         except Exception:
             url = ""
-        pid = _page_id_from_url(url)
-        if pid and not self._on_create_form(page):
-            return {"name": name, "url": url, "id": pid}
+        token = _fb_entity_token(url)
+        if token and not self._on_create_form(page):
+            return {"name": name, "url": url, "id": token}
         # 直接看「你管理的主页」列表：新建的主页会出现在里面
         try:
             after = _managed_page_links(page)
@@ -9262,8 +9442,8 @@ class App:
                     self.log("[FB] 出现安全验证，请在浏览器完成。")
                     last_note = time.time()
 
-            page_id = _page_id_from_url(url)
-            if page_id and "/pages/create" not in low_url and "/pages/creation" not in low_url:
+            page_id = _fb_entity_token(url)
+            if page_id and not self._on_create_form(page):
                 return {"name": name, "url": url, "id": page_id}
 
             success_words = (
@@ -9272,7 +9452,7 @@ class App:
             )
             if any(w in low_body for w in success_words):
                 page.wait_for_timeout(1500)
-                page_id = _page_id_from_url(page.url)
+                page_id = _fb_entity_token(page.url)
                 if page_id:
                     return {"name": name, "url": page.url, "id": page_id}
                 after = _managed_page_links(page)
