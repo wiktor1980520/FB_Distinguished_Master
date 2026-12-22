@@ -999,6 +999,39 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
       fingerprint_json: string;
     }>();
   const envMap = new Map(envRows.results.map((row) => [row.account_id, row]));
+  // 按主页维度汇总发布与互动数据（每条帖子取最新一次互动指标）
+  const opsRows = await env.DB.prepare(
+    "SELECT p.account_id," +
+      " SUM(CASE WHEN p.status='published' AND datetime(p.published_at)>=datetime('now','-7 days') THEN 1 ELSE 0 END) AS week_published," +
+      " SUM(CASE WHEN p.status='published' THEN 1 ELSE 0 END) AS total_published," +
+      " SUM(CASE WHEN p.status='failed' THEN 1 ELSE 0 END) AS failed_published," +
+      " MAX(CASE WHEN p.status='published' THEN p.published_at END) AS last_published," +
+      " COUNT(m.post_id) AS metric_posts," +
+      " AVG(m.views) AS avg_views," +
+      " SUM(m.likes) AS sum_likes," +
+      " SUM(m.comments) AS sum_comments," +
+      " SUM(m.shares) AS sum_shares" +
+      " FROM posts p LEFT JOIN (" +
+      " SELECT pm.* FROM post_metrics pm JOIN (" +
+      " SELECT post_id, MAX(id) AS mid FROM post_metrics WHERE user_id=? GROUP BY post_id" +
+      " ) t ON t.mid=pm.id" +
+      " ) m ON m.post_id=p.id" +
+      " WHERE p.user_id=? AND p.account_id IS NOT NULL GROUP BY p.account_id",
+  )
+    .bind(user.id, user.id)
+    .all<{
+      account_id: number;
+      week_published: number;
+      total_published: number;
+      failed_published: number;
+      last_published: string | null;
+      metric_posts: number;
+      avg_views: number | null;
+      sum_likes: number | null;
+      sum_comments: number | null;
+      sum_shares: number | null;
+    }>();
+  const opsMap = new Map(opsRows.results.map((row) => [row.account_id, row]));
   const pagesByOwner = new Map<number, number>();
   const nameById = new Map<number, string>();
   for (const row of rows.results) {
@@ -1075,23 +1108,51 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
             ? `<div class="mono" style="font-size:12px">所属个人号：#${ownerId} ${e(nameById.get(ownerId) ?? "")}</div>`
             : '<div class="muted" style="font-size:11px">所属个人号未关联 · 客户端同步后自动回填</div>';
 
+      const healthBadge: Record<string, string> = {
+        restricted: '<span class="badge" style="background:#fee2e2;color:#b91c1c">主页受限</span>',
+        login_required: '<span class="badge" style="background:#fef3c7;color:#92400e">登录失效</span>',
+        error: '<span class="badge" style="background:#fef3c7;color:#92400e">巡检异常</span>',
+      };
+      const fmtCount = (v: unknown) => {
+        const n = Number(v || 0);
+        if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+        if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+        return String(Math.round(n));
+      };
       const profileCell =
         r.platform === "facebook_profile"
           ? ""
           : (() => {
+              const parts: string[] = [];
+              const hb = r.health ? healthBadge[r.health] : "";
+              if (hb) parts.push(hb);
+              const ops = opsMap.get(r.id);
+              if (ops) {
+                const bits = [
+                  `近7日发 ${Number(ops.week_published || 0)}`,
+                  `累计 ${Number(ops.total_published || 0)}`,
+                  Number(ops.failed_published || 0) ? `失败 ${Number(ops.failed_published)}` : "",
+                  Number(ops.metric_posts || 0) ? `均播 ${fmtCount(ops.avg_views)}` : "",
+                  Number(ops.metric_posts || 0) ? `赞 ${fmtCount(ops.sum_likes)}` : "",
+                  Number(ops.metric_posts || 0) ? `评 ${fmtCount(ops.sum_comments)}` : "",
+                  ops.last_published ? `最近发布 ${fmtOrDash(ops.last_published)}` : "",
+                ].filter(Boolean);
+                parts.push(
+                  `<div class="muted" style="font-size:11px;margin-top:3px">${e(bits.join(" · "))}</div>`,
+                );
+              }
               const av = Number(r.avatar_ok || 0);
               const cv = Number(r.cover_ok || 0);
-              if (!r.profile_checked_at) {
-                return '<div class="muted" style="font-size:11px;margin-top:4px">主页资料：待巡检</div>';
-              }
-              const avText = av ? "头像✓" : '<span style="color:#b45309">缺头像</span>';
-              const cvText = cv ? "封面✓" : '<span style="color:#b45309">缺封面</span>';
-              return (
-                `<div class="muted" style="font-size:11px;margin-top:4px">主页资料：${avText} · ${cvText}</div>` +
-                (r.profile_note
-                  ? `<div class="muted" style="font-size:11px">${e(r.profile_note)}</div>`
-                  : "")
-              );
+              const prof =
+                !r.profile_checked_at
+                  ? '<div class="muted" style="font-size:11px;margin-top:2px">主页资料：待巡检</div>'
+                  : `<div class="muted" style="font-size:11px;margin-top:2px">主页资料：${
+                      av ? "头像✓" : '<span style="color:#b45309">缺头像</span>'
+                    } · ${cv ? "封面✓" : '<span style="color:#b45309">缺封面</span>'}</div>` +
+                    (r.profile_note
+                      ? `<div class="muted" style="font-size:11px">${e(r.profile_note)}</div>`
+                      : "");
+              return parts.join("") + prof;
             })();
 
       const actions: string[] = [];

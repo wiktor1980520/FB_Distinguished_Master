@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.9"
+CLIENT_VERSION = "2026-12-22.10"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -5903,8 +5903,9 @@ class App:
             self._profile_next_at = time.time() + (300 if did else 900)
 
     def _report_page_profile(self, account_id: int, token: str, avatar_ok=None,
-                             cover_ok=None, name: str = "", note: str = "") -> dict:
-        """回传主页资料巡检结果到服务端（头像/封面是否就绪、真实主页名）。"""
+                             cover_ok=None, name: str = "", note: str = "",
+                             health: str = "") -> dict:
+        """回传主页资料巡检结果到服务端（头像/封面是否就绪、真实主页名、健康状态）。"""
         if not account_id:
             return {}
         payload: dict = {"note": (note or "")[:180]}
@@ -5914,6 +5915,8 @@ class App:
             payload["cover_ok"] = int(cover_ok)
         if name:
             payload["name"] = name
+        if health:
+            payload["health"] = health
         try:
             res = self._api_request(
                 "POST", f"/api/agent/accounts/{int(account_id)}/profile", payload, token=token
@@ -6035,6 +6038,7 @@ class App:
         avatar_ok = 0
         cover_ok = 0
         page_name = ""
+        health = "ok"
         notes: list = []
         cfg = load_config()
         headless = bool(cfg.get("agent_headless", True))
@@ -6062,6 +6066,30 @@ class App:
                             break
                 except Exception:
                     page_name = ""
+                # 健康巡检：登录跳转/被限制发布/停用等异常
+                try:
+                    cur_url = (page.url or "").lower()
+                    if any(k in cur_url for k in ("login", "checkpoint", "recover", "suspended")):
+                        health = "login_required"
+                    else:
+                        try:
+                            body_text = (page.inner_text("body") or "")[:8000].lower()
+                        except Exception:
+                            body_text = ""
+                        restrict_words = (
+                            "your account has been restricted", "your page has been restricted",
+                            "we've restricted", "you can't post", "you can't publish",
+                            "account restricted", "page restricted", "your account has been disabled",
+                            "your account is suspended", "your page is unpublished",
+                            "主頁已被限制", "主页已被限制", "已限制發佈", "已限制发布",
+                            "無法發文", "无法发帖", "帳號已被停用", "账号已被停用",
+                        )
+                        if any(w in body_text for w in restrict_words):
+                            health = "restricted"
+                except Exception:
+                    health = "ok"
+                if health != "ok":
+                    notes.append("主页受限" if health == "restricted" else "登录失效")
                 state_avatar = self._page_photo_presence(page, "avatar")
                 state_cover = self._page_photo_presence(page, "cover")
                 need_avatar = state_avatar == "missing" or (
@@ -6121,6 +6149,7 @@ class App:
             account_id, token, avatar_ok, cover_ok,
             name=page_name if page_name and page_name != name else "",
             note=note,
+            health=health,
         )
         return True
 

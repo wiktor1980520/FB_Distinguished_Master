@@ -2703,6 +2703,7 @@ app.post("/api/agent/accounts/:id/profile", async (c) => {
     avatar_ok?: unknown;
     cover_ok?: unknown;
     note?: string;
+    health?: string;
   };
   const db = c.env.DB;
   const row = await db
@@ -2716,11 +2717,16 @@ app.post("/api/agent/accounts/:id/profile", async (c) => {
   const coverOk = body.cover_ok === true || Number(body.cover_ok) === 1 ? 1 : 0;
   const note = clipText(body.note ?? "", 200);
   const cleanName = cleanFbAccountName(clipText(body.name ?? "", 120));
+  const healthRaw = clipText(body.health ?? "", 20).toLowerCase();
+  const health = ["ok", "restricted", "login_required", "error"].includes(healthRaw)
+    ? healthRaw
+    : "";
   await db
     .prepare(
       "UPDATE accounts SET avatar_ok=CASE WHEN ? THEN ? ELSE avatar_ok END," +
         " cover_ok=CASE WHEN ? THEN ? ELSE cover_ok END," +
         " profile_checked_at=?, profile_note=?," +
+        " health=CASE WHEN ?<>'' THEN ? ELSE health END," +
         " name=CASE WHEN ?<>'' THEN ? ELSE name END" +
         " WHERE user_id=? AND id=?",
     )
@@ -2731,6 +2737,8 @@ app.post("/api/agent/accounts/:id/profile", async (c) => {
       coverOk,
       nowTs(),
       note,
+      health,
+      health,
       cleanName,
       cleanName,
       user.id,

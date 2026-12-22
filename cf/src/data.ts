@@ -31,6 +31,7 @@ export interface Account {
   cover_ok?: number | null;
   profile_checked_at?: string | null;
   profile_note?: string | null;
+  health?: string | null;
 }
 
 export interface Episode {
