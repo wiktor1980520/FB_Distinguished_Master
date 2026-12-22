@@ -92,8 +92,6 @@ const NAV: Array<[string, string]> = [
   ["/episodes", "剧集素材"],
   ["/queue", "发布队列"],
   ["/package", "今日发布包"],
-  ["/subscription", "订阅授权"],
-  ["/cloud-pcs", "我的云电脑"],
   ["/logs", "运行日志"],
   ["/audit", "操作审计"],
   ["/manual", "操作手册"],
@@ -411,7 +409,9 @@ export function page(title: string, active: string, body: string, user?: User | 
   const account = user
     ? `<div class="acct"><span class="tag">${e(user.name || user.email)}</span>` +
       `<a class="navlink" href="/download">客户端下载</a>` +
-      `<a class="navlink" href="/settings">设置</a>` +
+      `<a class="navlink${active === "/subscription" ? " active" : ""}" href="/subscription">订阅授权</a>` +
+      `<a class="navlink${active === "/cloud-pcs" ? " active" : ""}" href="/cloud-pcs">我的云电脑</a>` +
+      `<a class="navlink${active === "/settings" ? " active" : ""}" href="/settings">设置</a>` +
       roleLinks +
       '<form method="post" action="/logout" style="display:inline">' +
       '<button class="btn sm" type="submit">退出</button></form></div>'
