@@ -437,20 +437,40 @@ const FB_BOGUS_NAMES = new Set([
   "manage pages", "manage page", "pages", "facebook", "home",
   "首頁", "首页", "通知", "notifications", "messenger", "log in", "login",
 ]);
+const FB_TITLE_BADGE = /^\s*\(\d+\+?\)\s*/;
+const FB_GENERIC_NAME = /^facebook(\s*[-–—|｜].*)?$/i;
 const FB_AVATAR_SUFFIX = /\s*(?:的)?(?:大頭貼照|大頭貼|頭像|头像|相片|個人大頭貼|profile picture)\s*$/i;
 /** 头像/相册类链接不是公共主页，登记时直接跳过。 */
 const FB_AVATAR_URL = /\/photos?\/|photo\.php|[?&]sk=photos?\b|\/media\/|\/picture\//i;
 
-/** 清理 FB 名称：去掉头像链接后缀；界面文案（如「管理專頁」）返回空，避免覆盖正确名称。 */
+/** 清理 FB 名称：去掉未读角标/站点后缀/头像链接后缀；界面文案（如「管理專頁」「(1) Facebook」）返回空。 */
 function cleanFbAccountName(raw: string): string {
   let text = (raw || "").trim();
+  // 浏览器标题带未读角标，如「(1) Facebook」「(20+) 首页」，不能当作主页名称
+  const noBadge = text.replace(FB_TITLE_BADGE, "").trim();
+  if (noBadge !== text) {
+    const low0 = noBadge.toLowerCase();
+    if (!noBadge || FB_BOGUS_NAMES.has(low0) || FB_GENERIC_NAME.test(noBadge)) return "";
+    text = noBadge;
+  }
+  // 形如「主页名 | Facebook」「主页名 - Facebook」去掉站点后缀
+  text = text
+    .replace(/\s*[|｜]\s*Facebook\s*$/i, "")
+    .replace(/\s+[-–—]\s*Facebook\s*$/i, "")
+    .trim();
   for (let i = 0; i < 2; i++) {
     const stripped = text.replace(FB_AVATAR_SUFFIX, "").trim();
     if (stripped === text) break;
     text = stripped;
   }
   const low = text.toLowerCase();
-  if (!text || FB_BOGUS_NAMES.has(low) || text.startsWith("管理") || text.endsWith("專頁")) {
+  if (
+    !text ||
+    FB_BOGUS_NAMES.has(low) ||
+    FB_GENERIC_NAME.test(text) ||
+    text.startsWith("管理") ||
+    text.endsWith("專頁")
+  ) {
     return "";
   }
   return text;

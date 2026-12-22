@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.12"
+CLIENT_VERSION = "2026-12-22.13"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -3273,6 +3273,16 @@ def _clean_fb_name(name: str) -> str:
     return text
 
 
+def _clean_fb_title_name(raw: str) -> str:
+    """清理浏览器标题/og:title：去掉未读通知角标与站点后缀，避免把「(1) Facebook」当主页名。"""
+    text = (raw or "").strip()
+    text = re.sub(r"^\s*\(\d+\+?\)\s*", "", text).strip()
+    text = re.sub(r"\s*[|｜]\s*Facebook\s*$", "", text, flags=re.I).strip()
+    text = re.sub(r"\s+[-–—]\s*Facebook\s*$", "", text, flags=re.I).strip()
+    text = re.sub(r"\s+[-–—]\s*(Home|主頁|主页|About|關於|关于)\s*$", "", text, flags=re.I).strip()
+    return _clean_fb_name(text)
+
+
 _FB_AVATAR_URL_RE = re.compile(
     r"(?:/photos?/|photo\.php|\bsk=photos?\b|/media/|/picture/)", re.I
 )
@@ -3503,9 +3513,13 @@ BOGUS_FB_NAMES = (
 
 def _is_bogus_fb_name(name: str) -> bool:
     text = (name or "").strip().lower()
+    # 浏览器标题可能带未读通知角标：如「(1) Facebook」「(20+) 首页」
+    text = re.sub(r"^\s*\(\d+\+?\)\s*", "", text).strip()
     if not text:
         return True
     if text.startswith(("profile picture for", "cover photo for", "大頭貼", "大头贴", "封面相片")):
+        return True
+    if re.match(r"^facebook(\s*[-–—|｜].*)?$", text):
         return True
     return text in BOGUS_FB_NAMES or text.startswith("管理") or text.endswith("專頁")
 
@@ -3630,6 +3644,70 @@ def _profile_name_from_page(page) -> str:
             continue
         if good(line):
             return line
+    return ""
+
+
+def read_fb_page_display_name(page) -> str:
+    """读取公共主页实际显示名称，避免把浏览器通知角标标题「(1) Facebook」当主页名。"""
+    candidates = []
+    # 1) og:title / twitter:title
+    for sel in ('meta[property="og:title"]', 'meta[name="twitter:title"]'):
+        try:
+            loc = page.locator(sel).first
+            if loc.count():
+                val = (loc.get_attribute("content") or "").strip()
+                if val:
+                    candidates.append(_clean_fb_title_name(val))
+        except Exception:
+            pass
+    # 2) 页面上的大号标题（新版主页名称不一定是 h1）
+    try:
+        rows = page.evaluate(
+            """() => {
+              const out = [];
+              const seen = new Set();
+              const push = (el) => {
+                try {
+                  if (!el || seen.has(el)) return;
+                  seen.add(el);
+                  const r = el.getBoundingClientRect();
+                  if (!r || r.width <= 0 || r.height <= 0) return;
+                  const st = window.getComputedStyle(el);
+                  if (!st || st.visibility === 'hidden' || st.display === 'none') return;
+                  const text = (el.innerText || '').trim();
+                  if (!text || text.length > 80 || text.indexOf('\\n') >= 0) return;
+                  out.push({
+                    text: text,
+                    size: parseFloat(st.fontSize || '0') || 0,
+                    weight: parseInt(st.fontWeight || '0', 10) || 0,
+                    top: r.top,
+                  });
+                } catch (e) {}
+              };
+              for (const el of document.querySelectorAll('h1,h2,h3,[role="heading"],strong')) push(el);
+              out.sort((a, b) => (b.size - a.size) || ((b.weight || 0) - (a.weight || 0)) || (a.top - b.top));
+              return out.slice(0, 40);
+            }"""
+        ) or []
+        for row in rows:
+            text = _clean_fb_name(str(row.get("text") or "").strip())
+            if text:
+                candidates.append(text)
+    except Exception:
+        pass
+    # 3) 浏览器标题：去掉未读角标与站点后缀后再取
+    try:
+        title = page.title() or ""
+        for part in re.split(r"\s*[|｜]\s*", title):
+            cleaned = _clean_fb_title_name(part)
+            if cleaned:
+                candidates.append(cleaned)
+    except Exception:
+        pass
+    for cand in candidates:
+        cand = (cand or "").strip()
+        if cand and len(cand) <= 80 and not _is_bogus_fb_name(cand):
+            return cand
     return ""
 
 
@@ -5913,7 +5991,7 @@ class App:
             payload["avatar_ok"] = int(avatar_ok)
         if cover_ok is not None:
             payload["cover_ok"] = int(cover_ok)
-        if name:
+        if name and not _is_bogus_fb_name(name):
             payload["name"] = name
         if health:
             payload["health"] = health
@@ -6139,15 +6217,7 @@ class App:
                 page.wait_for_timeout(4500)
                 # 读取页面实际显示的主页名称，用于修正占位名（如「个人主页 574500」）
                 try:
-                    h1_text = ""
-                    h1 = page.locator("h1").first
-                    if h1.count():
-                        h1_text = _clean_fb_name((h1.inner_text() or "").strip())
-                    title_text = _clean_fb_name((page.title() or "").split("|")[0].strip())
-                    for cand in (h1_text, title_text):
-                        if cand and not _is_bogus_fb_name(cand) and not cand.lower().startswith(("facebook", "log in")):
-                            page_name = cand
-                            break
+                    page_name = read_fb_page_display_name(page)
                 except Exception:
                     page_name = ""
                 # 健康巡检：登录跳转/被限制发布/停用等异常
