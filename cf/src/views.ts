@@ -596,7 +596,7 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
           )}</td></tr>`,
       )
       .join("") ||
-    '<tr><td colspan="6" class="muted">还没有建页任务。个人号绑定本机后，服务端在当地 10:00-20:00 自动排队。</td></tr>';
+    '<tr><td colspan="6" class="muted">还没有建页任务。个人号绑定本机并激活后，服务端全天自动排队建页。</td></tr>';
 
   const rows =
     recent.results
@@ -3745,7 +3745,7 @@ export async function viewPageJobs(env: Env, user: User, msg = ""): Promise<stri
     <div class="kpi"><div class="label">失败</div><div class="val${failedCount ? " bad" : " zero"}">${failedCount}</div></div>
   </div>
   <div class="muted" style="font-size:12px;margin-top:8px">
-    自动建页在账号当地 10:00-20:00 执行，单号每天最多 1 个、全局每天 3 个；需要发布客户端在线（2026-12-17.1 及以上）。
+    自动建页全天 0-24 点执行，每台机器每天最多 3 个、单号每天最多 1 个、用户不限总量；个人号在客户端激活后 30 分钟内即可开始建页，需要发布客户端在线。
   </div>
 </div>
 <div class="card">

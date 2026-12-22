@@ -7,19 +7,17 @@ import {
   Episode,
   ensureLink,
   ensurePlanTemplates,
-  inPolicyWindowAt,
   nowTs,
   todayStr,
 } from "./data";
 
-/** 新建主页统一使用的分类、时区与建页窗口。 */
+/** 新建主页统一使用的分类与时区。 */
 export const PAGE_CATEGORY = "Reels creator";
 export const PAGE_TZ = "America/New_York";
-const PAGE_WINDOW = "10:00-20:00";
 const WARMUP_MIN_HOURS = 4;
 const WARMUP_MAX_HOURS = 8;
 const MAX_ATTEMPTS = 3;
-const GLOBAL_DAILY_PAGES = 3;
+const MACHINE_DAILY_PAGES = 3;
 const DAILY_PER_ACCOUNT = 1;
 
 export interface PageJob {
@@ -102,22 +100,26 @@ export async function generatePageIdentity(
 
 /**
  * 给「已登录个人号、但还没有公共主页」的账号排队建页任务。
- * 约束：账号当地 10:00-20:00、单账号每天 1 个、全局每天 3 个、暂停期内不建。
+ * 约束：全天 0-24 点自动排期、每台机器每天最多 3 个、单账号每天最多 1 个、暂停期内不建。
  */
 export async function ensurePageJobs(db: D1Database, userId: number): Promise<number> {
-  if (!inPolicyWindowAt(PAGE_WINDOW, PAGE_TZ)) return 0;
   const now = nowTs();
   const today = todayStr();
-  const global = await db
-    .prepare("SELECT COUNT(*) AS c FROM page_jobs WHERE user_id=? AND date(created_at)=?")
+
+  const usedRows = await db
+    .prepare(
+      "SELECT COALESCE(a.machine,'') AS machine, COUNT(*) AS c FROM page_jobs j" +
+        " JOIN accounts a ON a.id=j.account_id" +
+        " WHERE j.user_id=? AND date(j.created_at)=? GROUP BY COALESCE(a.machine,'')",
+    )
     .bind(userId, today)
-    .first<{ c: number }>();
-  let room = GLOBAL_DAILY_PAGES - Number(global?.c ?? 0);
-  if (room <= 0) return 0;
+    .all<{ machine: string; c: number }>();
+  const machineUsed = new Map<string, number>();
+  for (const u of usedRows.results) machineUsed.set(u.machine, Number(u.c ?? 0));
 
   const rows = await db
     .prepare(
-      "SELECT a.id, a.name FROM accounts a" +
+      "SELECT a.id, a.name, COALESCE(a.machine,'') AS machine FROM accounts a" +
         " WHERE a.user_id=? AND a.platform='facebook_profile' AND a.status='active'" +
         " AND a.page_auto=1" +
         " AND (a.page_block_until='' OR datetime(a.page_block_until)<=datetime(?))" +
@@ -128,11 +130,12 @@ export async function ensurePageJobs(db: D1Database, userId: number): Promise<nu
         " ORDER BY a.id",
     )
     .bind(userId, now)
-    .all<{ id: number; name: string }>();
+    .all<{ id: number; name: string; machine: string }>();
 
   let created = 0;
   for (const account of rows.results) {
-    if (room <= 0) break;
+    const machine = account.machine || "";
+    if ((machineUsed.get(machine) ?? 0) >= MACHINE_DAILY_PAGES) continue;
     const mine = await db
       .prepare("SELECT COUNT(*) AS c FROM page_jobs WHERE account_id=? AND date(created_at)=?")
       .bind(account.id, today)
@@ -160,8 +163,8 @@ export async function ensurePageJobs(db: D1Database, userId: number): Promise<nu
       .prepare("UPDATE accounts SET page_status='queued', page_theme=? WHERE user_id=? AND id=?")
       .bind(identity.name, userId, account.id)
       .run();
+    machineUsed.set(machine, (machineUsed.get(machine) ?? 0) + 1);
     created += 1;
-    room -= 1;
   }
   return created;
 }

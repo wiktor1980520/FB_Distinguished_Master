@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.4"
+CLIENT_VERSION = "2026-12-22.5"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -5368,6 +5368,8 @@ class App:
             self.log(f"[工作流] {skipped} 个账号没有主页地址，已跳过")
         if not urls:
             return 0, 0
+        # 账号激活/同步后立即触发一次建页任务检查，确保激活后 30 分钟内开始建页
+        self._page_jobs_next_at = 0.0
         res = self._api_request("POST", "/api/agent/bind", {"page_urls": urls}, token=token)
         if rows is None:
             try:
