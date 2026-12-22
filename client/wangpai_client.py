@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.5"
+CLIENT_VERSION = "2026-12-22.6"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -6268,11 +6268,23 @@ class App:
                         if bio:
                             self._fill_page_bio(page, bio)
                         page.wait_for_timeout(800)
-                        self._click_create_page(page)
-                        self.log("[建页] 已提交创建，等待结果…")
+                        try:
+                            self._click_create_page(page, bio=bio, category=category)
+                        except Exception as exc:
+                            # 自动推进失败时先核对主页是否其实已经建好（例如人工点了 Next/Skip），
+                            # 避免明明创建成功却上报失败、改名重试导致重复建页
+                            self.log(f"[建页] 提交步骤未正常完成：{exc}")
+                            self.log("[建页] 正在核对主页是否已创建…")
+                            recovered = self._detect_created_page(page, name, before)
+                            if not recovered:
+                                raise
+                            result = recovered
+                            self.log(f"[建页] 检测到主页实际上已创建：{recovered.get('url')}")
+                        if not result:
+                            self.log("[建页] 已提交创建，等待结果…")
                         deadline = time.time() + 15 * 60
                         old_urls = {str(r.get("url") or "").rstrip("/") for r in before}
-                        while time.time() < deadline:
+                        while time.time() < deadline and not result:
                             if page.is_closed():
                                 error = "浏览器已关闭，创建未完成"
                                 break
@@ -6296,7 +6308,7 @@ class App:
                                 page.wait_for_timeout(3000)
                                 continue
                             page_id = _page_id_from_url(url)
-                            if page_id and "/pages/create" not in low_url and "/pages/creation" not in low_url:
+                            if page_id and not self._on_create_form(page):
                                 result = {"name": name, "url": url, "id": page_id}
                                 break
                             if any(w in low_body for w in (
@@ -8290,7 +8302,7 @@ class App:
                 if bio:
                     self._fill_page_bio(page, bio)
                 page.wait_for_timeout(800)
-                self._click_create_page(page)
+                self._click_create_page(page, bio=bio, category=category)
                 self.log("[FB] 已点击创建，等待结果；如出现验证码/身份确认，请在浏览器完成。")
                 created = self._wait_page_created(page, name, before_links, timeout=600)
             except Exception as exc:
@@ -8907,6 +8919,11 @@ class App:
         r"^下一步$", r"^下一步驟$", r"^Next$", r"^Continue$",
         r"^繼續$", r"^继续$", r"^Tiếp tục$",
     )
+    PAGE_SKIP_BUTTONS = (
+        r"^Skip$", r"^Skip for now$", r"^Not now$", r"^Later$", r"^Do this later$",
+        r"^略過$", r"^略过$", r"^跳過$", r"^跳过$", r"^稍後再說$", r"^暂不$", r"^之後再說$",
+        r"^Bỏ qua$", r"^Để sau$",
+    )
 
     @staticmethod
     def _button_enabled(btn) -> bool:
@@ -8984,8 +9001,57 @@ class App:
 
     @staticmethod
     def _on_create_form(page) -> bool:
-        """是否仍停在建页表单（/pages/create 与 /pages/creation 都算）。"""
-        return bool(re.search(r"/pages/creat", (page.url or "").lower()))
+        """是否仍停在建页表单（/pages/create、/pages/creation、/page_creation 都算）。"""
+        return bool(re.search(r"/pages?[/_]?creat", (page.url or "").lower()))
+
+    def _fill_bio_if_present(self, page, bio: str) -> None:
+        """建页向导里如果出现简介输入框且为空就填入；没有则安静跳过。"""
+        try:
+            loc = self._first_visible(page, [
+                'textarea[aria-label*="Bio" i]',
+                'textarea[aria-label*="简介"]',
+                'textarea[aria-label*="簡介"]',
+                'textarea[aria-label*="Tiểu sử" i]',
+                'textarea[placeholder*="Tiểu sử" i]',
+                "textarea",
+            ])
+            if loc is None:
+                return
+            try:
+                if (loc.input_value() or "").strip():
+                    return
+            except Exception:
+                pass
+            loc.click()
+            loc.fill(bio)
+        except Exception:
+            pass
+
+    def _detect_created_page(self, page, name: str, before: list) -> dict | None:
+        """建页流程被中断或人工接手后，核对主页是否其实已经创建成功。"""
+        try:
+            url = page.url or ""
+        except Exception:
+            url = ""
+        pid = _page_id_from_url(url)
+        if pid and not self._on_create_form(page):
+            return {"name": name, "url": url, "id": pid}
+        # 直接看「你管理的主页」列表：新建的主页会出现在里面
+        try:
+            after = _managed_page_links(page)
+        except Exception:
+            after = []
+        old_urls = {str(r.get("url") or "").rstrip("/") for r in before}
+        for row in after:
+            u = str(row.get("url") or "").rstrip("/")
+            if u and u not in old_urls:
+                return {"name": row.get("name") or name, "url": row.get("url"),
+                        "id": row.get("id") or ""}
+        for row in after:
+            if (row.get("name") or "").strip().lower() == name.lower() and row.get("url"):
+                return {"name": row.get("name") or name, "url": row.get("url"),
+                        "id": row.get("id") or ""}
+        return None
 
     def _wait_button(self, page, patterns: tuple, wait_ms: int = 6000, enabled_only: bool = False):
         """在限定时间内轮询等待按钮出现（界面异步渲染时用）。"""
@@ -9001,63 +9067,98 @@ class App:
             except Exception:
                 return None
 
-    def _click_create_page(self, page) -> None:
-        """点击建页提交按钮：兼容「一步建页」与「下一步…提交」的多步向导两种情况。"""
-        btn = None
-        for step in range(4):
-            btn = self._find_button(page, self.PAGE_SUBMIT_BUTTONS)
-            if btn is not None:
-                break
-            nav = self._wait_button(page, self.PAGE_NEXT_BUTTONS, wait_ms=8000)
-            if nav is None:
-                break
-            self.log(f"[FB] 建页为分步向导，点击「{self._button_text(nav)}」继续（第 {step + 1} 步）")
-            for _ in range(30):  # 该步必填项未填时按钮是禁用的，最多等 1 分钟
-                if self._button_enabled(nav):
-                    break
-                page.wait_for_timeout(2000)
-            try:
-                nav.scroll_into_view_if_needed()
-            except Exception:
-                pass
-            try:
-                nav.click(timeout=8000)
-            except Exception as exc:
-                self.log(f"[FB] 点击「{self._button_text(nav)}」失败：{exc}")
-                break
-            page.wait_for_timeout(3000)
-        if btn is None:
-            btn = self._wait_button(page, self.PAGE_SUBMIT_BUTTONS, wait_ms=10000)
-        if btn is None:
-            self.log(f"[FB] 页面诊断：{self._page_probe(page)[:900]}")
-            raise RuntimeError(
-                f"未找到建页提交按钮（当前地址 {page.url}），Facebook 建页表单可能已改版"
-            )
-        waiting_msg = False
-        for _ in range(60):  # 最多等 2 分钟，留时间手动选类别
-            if self._button_enabled(btn):
-                break
-            if not waiting_msg:
-                self.log("[FB] 建页按钮仍不可用：请先在浏览器里选择类别。")
-                self.set_status("请在浏览器选择类别")
-                waiting_msg = True
-            page.wait_for_timeout(2000)
-        # 首次点击可能因表单重渲染而丢失，仍停在表单时重试一次
-        for attempt in range(2):
-            try:
-                btn.scroll_into_view_if_needed()
-            except Exception:
-                pass
-            self.log(f"[FB] 点击建页按钮「{self._button_text(btn)}」")
-            btn.click()
-            page.wait_for_timeout(3000)
+    def _click_create_page(self, page, bio: str = "", category: str = "") -> None:
+        """推进建页向导并提交。
+
+        FB 新版建页表单会一直显示禁用的 Create Page 按钮，必须靠 Next / Skip
+        分步推进；这里循环只点可用按钮：提交 > 下一步 > 跳过，禁用的按钮不再
+        盲目等待后强点（会 30 秒超时并把浏览器关掉）。
+        """
+        clicked_step = 0
+        submit_clicks = 0
+        last_note = 0.0
+        deadline = time.time() + 300  # 自动推进最多 5 分钟，期间人工操作也能被接住
+        while time.time() < deadline:
             if not self._on_create_form(page):
                 return
-            again = self._find_button(page, self.PAGE_SUBMIT_BUTTONS)
-            if again is None:
+            if bio:
+                self._fill_bio_if_present(page, bio)
+
+            # 1) 可用的提交按钮
+            btn = self._find_button(page, self.PAGE_SUBMIT_BUTTONS, enabled_only=True)
+            if btn is not None and submit_clicks < 3:
+                submit_clicks += 1
+                clicked_step += 1
+                self.log(f"[FB] 点击建页按钮「{self._button_text(btn)}」")
+                try:
+                    btn.scroll_into_view_if_needed()
+                except Exception:
+                    pass
+                try:
+                    btn.click(timeout=8000)
+                except Exception as exc:
+                    self.log(f"[FB] 点击「{self._button_text(btn)}」失败：{exc}")
+                page.wait_for_timeout(3000)
+                continue
+
+            # 2) 可用的「下一步」按钮
+            nav = self._find_button(page, self.PAGE_NEXT_BUTTONS, enabled_only=True)
+            if nav is not None and clicked_step < 16:
+                clicked_step += 1
+                self.log(f"[FB] 建页向导点击「{self._button_text(nav)}」（第 {clicked_step} 步）")
+                try:
+                    nav.scroll_into_view_if_needed()
+                except Exception:
+                    pass
+                try:
+                    nav.click(timeout=8000)
+                except Exception as exc:
+                    self.log(f"[FB] 点击「{self._button_text(nav)}」失败：{exc}")
+                page.wait_for_timeout(2500)
+                continue
+
+            # 3) 可用的「跳过 / 暂不」按钮（例如添加到头像/封面的步骤）
+            skip = self._find_button(page, self.PAGE_SKIP_BUTTONS, enabled_only=True)
+            if skip is not None and clicked_step < 16:
+                clicked_step += 1
+                self.log(f"[FB] 建页向导跳过「{self._button_text(skip)}」（第 {clicked_step} 步）")
+                try:
+                    skip.scroll_into_view_if_needed()
+                except Exception:
+                    pass
+                try:
+                    skip.click(timeout=8000)
+                except Exception as exc:
+                    self.log(f"[FB] 点击「{self._button_text(skip)}」失败：{exc}")
+                page.wait_for_timeout(2500)
+                continue
+
+            # 4) 没有可用按钮：等待异步渲染或必填项就绪（可人工补选类别）
+            now = time.time()
+            if now - last_note > 20:
+                waiting = (self._find_button(page, self.PAGE_SUBMIT_BUTTONS)
+                           or self._find_button(page, self.PAGE_NEXT_BUTTONS)
+                           or self._find_button(page, self.PAGE_SKIP_BUTTONS))
+                if waiting is not None:
+                    self.log("[FB] 建页按钮暂不可用，等待选择类别/表单就绪（也可在浏览器手动补选）…")
+                    self.set_status("请在浏览器选择类别")
+                else:
+                    self.log("[FB] 等待建页表单渲染/跳转…")
+                last_note = now
+            try:
+                page.wait_for_timeout(1500)
+            except Exception:
                 break
-            btn = again
-        self.log(f"[建页] 点击后仍停在建页表单：{page.url}")
+        if not self._on_create_form(page):
+            return
+        self.log(f"[FB] 页面诊断：{self._page_probe(page)[:900]}")
+        if clicked_step == 0:
+            raise RuntimeError(
+                f"未找到可用的建页按钮（当前地址 {page.url}），Facebook 建页表单可能已改版"
+            )
+        raise RuntimeError(
+            f"建页向导未完成（当前地址 {page.url}），表单仍停留在创建页"
+        )
 
     def _wait_page_created(self, page, name: str, before_links: list,
                            timeout: int = 600) -> dict | None:
