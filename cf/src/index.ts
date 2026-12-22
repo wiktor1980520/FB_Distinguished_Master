@@ -3968,13 +3968,13 @@ const backWithMsg = (path: string, msg: string) =>
 async function loadCloudPcs(
   env: Env,
   where: string,
-  bind: unknown,
+  ...binds: Array<string | number>
 ): Promise<CloudPcWithUser[]> {
   const rows = await env.DB.prepare(
     "SELECT c.*, u.email AS user_email, u.name AS user_name FROM cloud_computers c" +
       ` LEFT JOIN users u ON u.id=c.user_id WHERE ${where} ORDER BY c.id DESC LIMIT 200`,
   )
-    .bind(bind)
+    .bind(...binds)
     .all<CloudComputerRow & { user_email?: string; user_name?: string }>();
   const out: CloudPcWithUser[] = [];
   for (const row of rows.results) {
@@ -4314,7 +4314,7 @@ app.get("/admin/cloud-pcs", async (c) => {
   const users = await c.env.DB.prepare(
     "SELECT id,email,name,role,api_token,invite_code,status,created_at FROM users WHERE status='active' ORDER BY id",
   ).all<User>();
-  const pcs = await loadCloudPcs(c.env, "1=1", 1);
+  const pcs = await loadCloudPcs(c.env, "1=1");
   return c.html(viewAdminCloudPcs(users.results, pcs, c.get("user"), c.req.query("msg") ?? ""));
 });
 
