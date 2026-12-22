@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.2"
+CLIENT_VERSION = "2026-12-22.3"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -8928,7 +8928,12 @@ class App:
         return roots
 
     def _find_button(self, page, patterns: tuple, enabled_only: bool = False):
-        """按文案正则找可见按钮（含 iframe），返回第一个匹配元素。"""
+        """按文案正则找可见按钮（含 iframe），返回第一个匹配元素。
+
+        只认真正可点的节点：role=button/可点击祖先。之前用裸文本匹配会命中
+        表单标题（如 <h1>建立專頁</h1>），点它没有任何反应，导致向导卡在第一步。
+        """
+        clickable_js = """(el) => !!(el.closest && el.closest('[role="button"],button,a,[role="link"]'))"""
         for root in self._button_roots(page):
             for pat in patterns:
                 rx = re.compile(pat, re.I)
@@ -8949,12 +8954,36 @@ class App:
                         cand = loc.nth(i)
                         if not cand.is_visible():
                             continue
+                        try:
+                            if not cand.evaluate(clickable_js):
+                                continue
+                        except Exception:
+                            continue
                         if enabled_only and not self._button_enabled(cand):
                             continue
                         return cand
                 except Exception:
                     pass
         return None
+
+    @staticmethod
+    def _button_text(btn) -> str:
+        """按钮可读文案，仅用于日志。"""
+        try:
+            text = (btn.inner_text() or "").strip()
+        except Exception:
+            text = ""
+        if not text:
+            try:
+                text = (btn.get_attribute("aria-label") or "").strip()
+            except Exception:
+                text = ""
+        return text[:20] or "按钮"
+
+    @staticmethod
+    def _on_create_form(page) -> bool:
+        """是否仍停在建页表单（/pages/create 与 /pages/creation 都算）。"""
+        return bool(re.search(r"/pages/creat", (page.url or "").lower()))
 
     def _wait_button(self, page, patterns: tuple, wait_ms: int = 6000, enabled_only: bool = False):
         """在限定时间内轮询等待按钮出现（界面异步渲染时用）。"""
@@ -8972,21 +9001,31 @@ class App:
 
     def _click_create_page(self, page) -> None:
         """点击建页提交按钮：兼容「一步建页」与「下一步…提交」的多步向导两种情况。"""
-        for _ in range(3):
-            if self._find_button(page, self.PAGE_SUBMIT_BUTTONS) is not None:
+        btn = None
+        for step in range(4):
+            btn = self._find_button(page, self.PAGE_SUBMIT_BUTTONS)
+            if btn is not None:
                 break
-            nav = self._wait_button(page, self.PAGE_NEXT_BUTTONS, wait_ms=6000)
+            nav = self._wait_button(page, self.PAGE_NEXT_BUTTONS, wait_ms=8000)
             if nav is None:
                 break
-            self.log("[FB] 建页流程为多步向导，点击「下一步」")
+            self.log(f"[FB] 建页为分步向导，点击「{self._button_text(nav)}」继续（第 {step + 1} 步）")
+            for _ in range(30):  # 该步必填项未填时按钮是禁用的，最多等 1 分钟
+                if self._button_enabled(nav):
+                    break
+                page.wait_for_timeout(2000)
             try:
                 nav.scroll_into_view_if_needed()
             except Exception:
                 pass
-            nav.click()
-            page.wait_for_timeout(2500)
-
-        btn = self._wait_button(page, self.PAGE_SUBMIT_BUTTONS, wait_ms=12000)
+            try:
+                nav.click(timeout=8000)
+            except Exception as exc:
+                self.log(f"[FB] 点击「{self._button_text(nav)}」失败：{exc}")
+                break
+            page.wait_for_timeout(3000)
+        if btn is None:
+            btn = self._wait_button(page, self.PAGE_SUBMIT_BUTTONS, wait_ms=10000)
         if btn is None:
             self.log(f"[FB] 页面诊断：{self._page_probe(page)[:900]}")
             raise RuntimeError(
@@ -9001,20 +9040,22 @@ class App:
                 self.set_status("请在浏览器选择类别")
                 waiting_msg = True
             page.wait_for_timeout(2000)
-        try:
-            btn.scroll_into_view_if_needed()
-        except Exception:
-            pass
-        btn.click()
-        page.wait_for_timeout(2000)
-        # 少数流程提交后还要再点一次「完成」收尾
-        done = self._find_button(page, (r"^完成$", r"^Done$", r"^Finish$", r"^Hoàn tất$"))
-        if done is not None:
+        # 首次点击可能因表单重渲染而丢失，仍停在表单时重试一次
+        for attempt in range(2):
             try:
-                done.click()
-                self.log("[FB] 已点击「完成」收尾")
+                btn.scroll_into_view_if_needed()
             except Exception:
                 pass
+            self.log(f"[FB] 点击建页按钮「{self._button_text(btn)}」")
+            btn.click()
+            page.wait_for_timeout(3000)
+            if not self._on_create_form(page):
+                return
+            again = self._find_button(page, self.PAGE_SUBMIT_BUTTONS)
+            if again is None:
+                break
+            btn = again
+        self.log(f"[建页] 点击后仍停在建页表单：{page.url}")
 
     def _wait_page_created(self, page, name: str, before_links: list,
                            timeout: int = 600) -> dict | None:
