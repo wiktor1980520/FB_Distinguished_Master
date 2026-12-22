@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.16"
+CLIENT_VERSION = "2026-12-22.17"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -3502,8 +3502,8 @@ BOGUS_FB_NAMES = (
     "管理專頁", "管理主页", "管理粉絲專頁", "管理粉丝专页",
     "manage pages", "manage page", "pages", "facebook", "home",
     "首頁", "首页", "通知", "notifications", "messenger", "log in", "login",
-    # 个人主页的页签/栏目名，容易被正文解析误当成账号名称
-    "about", "about me", "intro", "details", "posts", "photos", "videos", "reels",
+    # 个人主页/公共主页的页签、栏目名，容易被正文解析误当成主页名称
+    "featured", "featured posts", "about", "about me", "intro", "details", "posts", "photos", "videos", "reels",
     "friends", "followers", "following", "groups", "mentions", "reviews", "more",
     "see more", "community", "about the page",
     "關於", "关于", "簡介", "简介", "相片", "影片", "帖子", "朋友", "追蹤者", "追踪者",
@@ -3706,37 +3706,37 @@ _FB_PAGE_STRUCTURE_JS = r"""() => {
   // 1) 主区域标题候选：同时收集语义标题与主区域大字号文本，
   //    新版主页后台的真实主页名可能是 strong/[dir=auto]，不能只信卡片里的 h2 文案
   const seenHeading = new Set();
+  const headingSeen = new Set();
   const addHeading = (el, semantic) => {
     if (!el || seenHeading.has(el)) return;
     seenHeading.add(el);
     if (inNoise(el)) return;
     const rect = rectOf(el);
     if (!rect) return;
-    const text = clean(el.innerText || el.textContent || "");
-    if (!text || text.length > 80 || text.indexOf("\n") >= 0) return;
+    // 原始 innerText 保留块级换行：含多行内容的是容器（如名称+粉丝数），不作为单一名称候选
+    const raw = String(el.innerText || el.textContent || "").replace(/\u00a0/g, " ").trim();
+    if (!raw || raw.length > 80 || raw.indexOf("\n") >= 0) return;
+    const text = clean(raw);
+    if (!text) return;
     let size = 0, weight = 0;
     try {
       const st = window.getComputedStyle(el);
       size = parseFloat(st.fontSize || "0") || 0;
       weight = parseInt(st.fontWeight || "0", 10) || 0;
     } catch (e) {}
-    if (!semantic && size < 16) return;
+    if (!semantic && size < 18) return;
+    const key = text + "|" + Math.round(size) + "|" + Math.round(rect.left) + "|" + Math.round(rect.top);
+    if (headingSeen.has(key)) return;
+    headingSeen.add(key);
     out.headings.push({
       text: text, size: size, weight: weight, top: rect.top, left: rect.left, semantic: semantic,
       rect: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height },
     });
   };
   for (const el of main.querySelectorAll('h1,h2,h3,[role="heading"]')) addHeading(el, true);
-  for (const el of main.querySelectorAll('span,div,p,strong,b,[dir="auto"]')) {
-    try {
-      if (el.children && el.children.length > 0) continue;
-      const size = parseFloat(window.getComputedStyle(el).fontSize || "0") || 0;
-      if (size < 18) continue;
-      addHeading(el, false);
-    } catch (e) {}
-  }
+  for (const el of main.querySelectorAll('span,div,p,strong,b,[dir="auto"]')) addHeading(el, false);
   out.headings.sort((a, b) => (b.size - a.size) || ((b.weight || 0) - (a.weight || 0)) || (a.top - b.top));
-  out.headings = out.headings.slice(0, 16);
+  out.headings = out.headings.slice(0, 24);
 
   // 标题几何：优先可见 h1，其次主区域最大字号标题
   try {
@@ -3848,6 +3848,39 @@ def _fb_name_key(text: str) -> str:
     return re.sub(r"[\s\-_·•|｜,，.。:：!！?？'\"“”‘’()（）\[\]【】]+", "", norm)
 
 
+def _fb_header_anchors(snap: dict) -> dict:
+    """按主区域图片布局找页首头像/封面候选（不依赖标题锚点，兼容后台管理布局）。"""
+    snap = snap or {}
+    best_avatar = None
+    best_cover = None
+    for img in snap.get("images") or []:
+        try:
+            w = float(img.get("width") or 0)
+            h = float(img.get("height") or 0)
+            if w <= 0 or h <= 0:
+                continue
+            ratio = w / max(1.0, h)
+            top = float(img.get("top") or 0)
+            left = float(img.get("left") or 0)
+            bottom = float(img.get("bottom") or 0)
+            if top < -40 or top > 900:
+                continue
+            if 64 <= w <= 480 and 64 <= h <= 480 and 0.65 <= ratio <= 1.55 and top <= 650 and left <= 760:
+                score = (-(w * h), top, left)
+                if best_avatar is None or score < best_avatar[0]:
+                    best_avatar = (score, img)
+            if w >= 240 and h >= 50 and ratio >= 1.9 and top <= 460:
+                score = (-(w * h), top)
+                if best_cover is None or score < best_cover[0]:
+                    best_cover = (score, img)
+        except Exception:
+            continue
+    return {
+        "avatar": best_avatar[1] if best_avatar else None,
+        "cover": best_cover[1] if best_cover else None,
+    }
+
+
 def _resolve_fb_page_identity(snap: dict, current_url: str = "") -> dict:
     """根据结构化快照解析主页名称：只信任 og:title/twitter:title 与主区域标题，并做一致性校验。"""
     snap = snap or {}
@@ -3881,10 +3914,8 @@ def _resolve_fb_page_identity(snap: dict, current_url: str = "") -> dict:
                 meta_name, meta_source = cleaned, src
                 break
 
-    # 主区域标题：按字号/字重排序后取首个可信候选项（语义标题与大字号文本一起参与）
-    heading_text = ""
-    heading_size = 0.0
-    heading_rect = None
+    # 主区域标题候选：过滤界面文案/离屏文本后，结合页首头像/封面位置选真实主页名
+    head_candidates: list = []
     for row in snap.get("headings") or []:
         raw = str(row.get("text") or "").strip()
         if not raw:
@@ -3898,21 +3929,60 @@ def _resolve_fb_page_identity(snap: dict, current_url: str = "") -> dict:
             continue
         semantic = bool(row.get("semantic"))
         size = float(row.get("size") or 0)
+        weight = float(row.get("weight") or 0)
         if not semantic and size < 18:
             continue
-        heading_text, heading_size = cleaned, size
-        rect = row.get("rect") or {}
-        if rect and float(rect.get("width") or 0) > 0:
-            heading_rect = {
+        rect_raw = row.get("rect") or {}
+        rect = None
+        if rect_raw and float(rect_raw.get("width") or 0) > 0:
+            rect = {
                 "text": cleaned,
-                "left": float(rect.get("left") or 0),
-                "top": float(rect.get("top") or 0),
-                "right": float(rect.get("right") or 0),
-                "bottom": float(rect.get("bottom") or 0),
-                "width": float(rect.get("width") or 0),
-                "height": float(rect.get("height") or 0),
+                "left": float(rect_raw.get("left") or 0),
+                "top": float(rect_raw.get("top") or 0),
+                "right": float(rect_raw.get("right") or 0),
+                "bottom": float(rect_raw.get("bottom") or 0),
+                "width": float(rect_raw.get("width") or 0),
+                "height": float(rect_raw.get("height") or 0),
             }
-        break
+            if rect["bottom"] <= 0 or rect["top"] > 950:
+                continue
+        head_candidates.append({
+            "text": cleaned, "size": size, "weight": weight, "rect": rect,
+        })
+
+    anchors = _fb_header_anchors(snap)
+    av = anchors.get("avatar")
+    cv = anchors.get("cover")
+
+    def _header_rank(cand: dict) -> tuple:
+        rect = cand.get("rect")
+        near = False
+        if rect:
+            if av:
+                ax = float(av.get("cx") or 0)
+                atop = float(av.get("top") or 0)
+                abot = float(av.get("bottom") or atop)
+                if (rect["left"] >= ax - 40 and rect["top"] >= atop - 120
+                        and rect["bottom"] <= abot + 150):
+                    near = True
+            elif cv:
+                ctop = float(cv.get("top") or 0)
+                cbot = float(cv.get("bottom") or ctop)
+                if ctop <= rect["top"] <= cbot + 320:
+                    near = True
+        top = rect["top"] if rect else 9999.0
+        left = rect["left"] if rect else 9999.0
+        return (0 if near else 1, -cand["size"], -cand["weight"], -len(cand["text"]), top, left)
+
+    head_candidates.sort(key=_header_rank)
+    heading_text = ""
+    heading_size = 0.0
+    heading_rect = None
+    if head_candidates:
+        chosen = head_candidates[0]
+        heading_text = str(chosen.get("text") or "")
+        heading_size = float(chosen.get("size") or 0)
+        heading_rect = chosen.get("rect")
 
     name, source, consistent = "", "", True
     if heading_text and meta_name:
@@ -3973,19 +4043,22 @@ _FB_LOCATE_PHOTO_CONTROL_JS = r"""(kind) => {
   let target = { x: kind === "avatar" ? 220 : 520, y: kind === "avatar" ? 330 : 180 };
   try {
     let best = null;
+    const uiText = /^(?:featured|manage page|finish setting up|set up your page|complete your page|your page is ready)/i;
     for (const h of main.querySelectorAll('h1,h2,h3,[role="heading"],span,div,p,strong,b,[dir="auto"]')) {
       try {
         if (h.closest('[role="dialog"],[role="navigation"]')) continue;
-        if (h.children && h.children.length > 0 && !/^(H1|H2|H3)$/i.test(h.tagName) && h.getAttribute("role") !== "heading") continue;
         const r = h.getBoundingClientRect();
-        if (!r || r.width <= 0 || r.height <= 0) continue;
-        const text = clean(h.innerText || h.textContent || "");
-        if (!text || text.length > 80 || text.indexOf("\n") >= 0) continue;
+        if (!r || r.width <= 0 || r.height <= 0 || r.top > 900) continue;
+        const rawText = String(h.innerText || h.textContent || "").replace(/\u00a0/g, " ").trim();
+        if (!rawText || rawText.length > 80 || rawText.indexOf("\n") >= 0) continue;
+        const text = clean(rawText);
+        if (uiText.test(text)) continue;
         const st = window.getComputedStyle(h);
         const size = parseFloat(st.fontSize || "0") || 0;
         const weight = parseInt(st.fontWeight || "0", 10) || 0;
-        if (!best || size > best.size || (size === best.size && weight > best.weight)) {
-          best = { size: size, weight: weight, left: r.left, top: r.top, bottom: r.bottom };
+        if (size < 18) continue;
+        if (!best || size > best.size || (size === best.size && weight > best.weight) || (size === best.size && weight === best.weight && Math.abs(r.top - best.top) < 2 && text.length > best.len)) {
+          best = { size: size, weight: weight, left: r.left, top: r.top, bottom: r.bottom, len: text.length };
         }
       } catch (e) {}
     }
@@ -4099,6 +4172,12 @@ def _resolve_fb_photo_state(snap: dict, kind: str) -> dict:
                 if w < 260 or h < 50 or ratio < 1.9 or top > 420:
                     continue
                 cands.append((top, -(w * h), img))
+
+    # 标题几何未命中时，按页首图片布局兜底（后台管理布局标题偏差时仍能识别真实头像/封面）
+    if not cands:
+        anchor = _fb_header_anchors(snap).get(kind)
+        if anchor:
+            cands.append((0.0, 0.0, anchor))
 
     if cands:
         cands.sort(key=lambda row: (row[0], row[1]))
