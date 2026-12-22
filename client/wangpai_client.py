@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.11"
+CLIENT_VERSION = "2026-12-22.12"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -5962,15 +5962,18 @@ class App:
 
     @staticmethod
     def _page_photo_presence(page, kind: str) -> str:
-        """判断主页的头像/封面是已有（present）、缺失（missing）还是无法判断（unknown）。"""
+        """判断主页的头像/封面是已有（present）、缺失（missing）还是无法判断（unknown）。
+
+        新版主页后台已有头像/封面时不再显示「Add ...」，编辑入口也要悬停才出现，
+        因此除了文案还要按页面元素判断：标题左侧近正方形大图=头像，标题上方宽幅图=封面。
+        """
+        info = {}
         try:
-            text = page.evaluate(
+            info = page.evaluate(
                 """() => {
+                  const info = { text: '', avatarImg: false, coverImg: false };
                   const parts = [];
-                  try {
-                    const bodyText = document.body ? (document.body.innerText || '') : '';
-                    if (bodyText) parts.push(bodyText);
-                  } catch (e) {}
+                  try { if (document.body) parts.push(document.body.innerText || ''); } catch (e) {}
                   for (const el of document.querySelectorAll('[aria-label],[title],[role="button"],button,a')) {
                     try {
                       const rect = el.getBoundingClientRect();
@@ -5979,12 +5982,80 @@ class App:
                       if (a) parts.push(a);
                     } catch (e) {}
                   }
-                  return parts.join('\\n').slice(0, 60000);
+                  info.text = parts.join('\\n').slice(0, 60000);
+
+                  const items = [];
+                  const pushImg = (r, src) => {
+                    if (!r || r.width <= 0 || r.height <= 0) return;
+                    if (!src || String(src).indexOf('data:image/svg') === 0) return;
+                    items.push({
+                      left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+                      width: r.width, height: r.height,
+                      cx: r.left + r.width / 2, cy: r.top + r.height / 2,
+                    });
+                  };
+                  for (const el of document.querySelectorAll('img, image')) {
+                    try {
+                      const r = el.getBoundingClientRect();
+                      let src = '';
+                      if (el.tagName.toLowerCase() === 'img') src = el.currentSrc || el.src || '';
+                      else src = el.getAttribute('href') || el.getAttribute('xlink:href') || '';
+                      pushImg(r, src);
+                    } catch (e) {}
+                  }
+                  for (const el of document.querySelectorAll('div,span,a,section')) {
+                    try {
+                      const r = el.getBoundingClientRect();
+                      if (!r || r.width < 48 || r.height < 48 || r.top > 1200) continue;
+                      const bg = window.getComputedStyle(el).backgroundImage || '';
+                      if (bg.indexOf('url(') < 0) continue;
+                      const m = /url\\(["']?(.*?)["']?\\)/.exec(bg);
+                      if (m) pushImg(r, m[1]);
+                    } catch (e) {}
+                  }
+
+                  let hr = null;
+                  try {
+                    const h1 = document.querySelector('h1');
+                    if (h1) hr = h1.getBoundingClientRect();
+                  } catch (e) {}
+                  if (hr && hr.width > 0) {
+                    for (const it of items) {
+                      if (it.width < 48 || it.height < 48 || it.width > 360 || it.height > 360) continue;
+                      const ratio = it.width / Math.max(1, it.height);
+                      if (ratio < 0.6 || ratio > 1.6) continue;
+                      if (it.cx > hr.left - 4) continue;
+                      if (it.cy < hr.top - 130 || it.cy > hr.bottom + 110) continue;
+                      info.avatarImg = true;
+                      break;
+                    }
+                    for (const it of items) {
+                      if (it.width < 260 || it.height < 30) continue;
+                      const ratio = it.width / Math.max(1, it.height);
+                      if (ratio < 2.2) continue;
+                      if (it.top > hr.top || it.bottom > hr.bottom + 30) continue;
+                      info.coverImg = true;
+                      break;
+                    }
+                  } else {
+                    for (const it of items) {
+                      const ratio = it.width / Math.max(1, it.height);
+                      if (!info.coverImg && it.width >= 300 && it.height >= 30 && ratio >= 2.2 && it.top < 320) {
+                        info.coverImg = true;
+                      }
+                      if (!info.avatarImg && it.width >= 64 && it.height >= 64 && ratio >= 0.6 && ratio <= 1.6
+                          && it.left < 480 && it.top < 520) {
+                        info.avatarImg = true;
+                      }
+                    }
+                  }
+                  return info;
                 }"""
-            ) or ""
+            ) or {}
         except Exception:
-            text = ""
-        low = str(text).lower()
+            info = {}
+        text = str((info or {}).get("text") or "")
+        low = text.lower()
         if kind == "avatar":
             missing = ("add profile picture", "add profile photo", "upload profile picture",
                        "upload profile photo", "新增頭像", "新增头像", "添加头像", "上傳頭像", "上传头像",
@@ -5992,16 +6063,20 @@ class App:
             present = ("edit profile picture", "edit profile photo", "change profile picture",
                        "change profile photo", "update profile picture", "update profile photo",
                        "編輯大頭貼", "編輯頭像", "更换头像", "更換頭像", "編輯個人頭像")
+            has_img = bool(info.get("avatarImg"))
         else:
             missing = ("add cover photo", "add cover picture", "upload cover photo",
-                       "upload cover picture", "新增封面", "添加封面", "上傳封面", "上传封面")
+                       "upload cover picture", "新增封面", "添加封面", "上傳封面", "上传封面",
+                       "添加封面照片")
             present = ("edit cover photo", "edit cover picture", "change cover photo",
                        "change cover picture", "update cover photo", "更新封面",
-                       "編輯封面", "更换封面", "更換封面")
+                       "編輯封面", "更换封面", "更換封面", "編輯封面相片")
+            has_img = bool(info.get("coverImg"))
+        # 页面上已出现真实图片优先判为已有（避免「Finish setting up」卡片文案未刷新导致重复设置）
+        if has_img or any(w in low for w in present):
+            return "present"
         if any(w in low for w in missing):
             return "missing"
-        if any(w in low for w in present):
-            return "present"
         return "unknown"
 
     def _agent_process_page_profiles(self) -> bool:
@@ -7205,10 +7280,37 @@ class App:
     def _set_page_photo(self, page, image: Path, kind: str) -> bool:
         """在当前主页页面设置头像（avatar）或封面（cover），兼容新版 Finish setting up 卡片。"""
         label = "头像" if kind == "avatar" else "封面"
+        try:
+            state = self._page_photo_presence(page, kind)
+        except Exception:
+            state = "unknown"
+        if state == "present":
+            self.log(f"[建页] {label}已存在，跳过设置")
+            return True
         entry = self._find_page_photo_entry(page, kind)
         if entry is None:
-            # 入口可能悬停后才出现：在页面顶部头像/封面常见区域移动鼠标再找
-            for pt in ((220, 330), (300, 370), (420, 300), (760, 220)):
+            # 入口可能悬停后才出现：优先按主页标题位置推算头像/封面悬停点
+            points = []
+            try:
+                rect = page.evaluate(
+                    """() => {
+                      const h1 = document.querySelector('h1');
+                      if (!h1) return null;
+                      const r = h1.getBoundingClientRect();
+                      return { left: r.left, top: r.top, bottom: r.bottom };
+                    }"""
+                )
+                if rect:
+                    left = float(rect.get("left") or 0)
+                    top = float(rect.get("top") or 0)
+                    bottom = float(rect.get("bottom") or 0)
+                    if kind == "avatar":
+                        points.append((max(20.0, left - 90), max(20.0, (top + bottom) / 2)))
+                    else:
+                        points.append((max(20.0, left + 40), max(20.0, top - 140)))
+            except Exception:
+                points = []
+            for pt in points + [(220, 330), (300, 370), (420, 300), (760, 220)]:
                 try:
                     page.mouse.move(*pt)
                     page.wait_for_timeout(700)
