@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.22"
+CLIENT_VERSION = "2026-12-22.23"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -250,72 +250,187 @@ def permalink_of(url: str) -> str:
 # 帖子页互动数据：正文 + aria-label + 图片 alt 三处文本一起匹配，
 # 同时覆盖「1.2K views」与「All reactions: 34」两种数字位置
 METRICS_JS = r"""() => {
-  const clean = (s) => String(s || "").replace(/\u00a0/g, " ").replace(/\s+/g, " ");
-  const body = clean((document.body && document.body.innerText) || "");
-  const labelText = clean(Array.from(document.querySelectorAll("[aria-label]"))
-    .map((el) => el.getAttribute("aria-label") || "").join(" "));
-  const altText = clean(Array.from(document.querySelectorAll("img[alt]"))
-    .map((el) => el.getAttribute("alt") || "").join(" "));
-  const text = `${body} ${labelText} ${altText}`;
-  const units = {k: 1e3, "千": 1e3, m: 1e6, "萬": 1e4, "万": 1e4, b: 1e9, "億": 1e8, "亿": 1e8};
-  const num = (raw) => {
-    if (!raw) return 0;
-    const s = String(raw).trim().replace(/[\s,]/g, "");
-    const m = /^([\d.]+)([KkMmBb千萬万億亿]?)$/.exec(s);
+  // 结构化提取当前 Reel 页互动数据：锁定主视频附近的操作栏，
+  // 不再从整页文本里抓第一个数字，避免抓到推荐视频或评论区。
+  const clean = (s) => String(s || "").replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  const compact = (s) => clean(s).replace(/\s+/g, "");
+  const units = {k: 1e3, m: 1e6, b: 1e9, "千": 1e3, "萬": 1e4, "万": 1e4, "億": 1e8, "亿": 1e8};
+  const toNum = (raw) => {
+    const s = compact(raw);
+    if (!s) return 0;
+    const m = /^([0-9][0-9.,]*)([KkMmBb千萬万億亿]?)$/.exec(s);
     if (!m) return 0;
-    const base = parseFloat(m[1]);
-    const unit = units[(m[2] || "").toLowerCase()] || 1;
-    return Math.round((isFinite(base) ? base : 0) * unit);
+    const base = parseFloat(m[1].replace(/,/g, ""));
+    if (!isFinite(base)) return 0;
+    const u = units[(m[2] || "").toLowerCase()] || units[m[2]] || 1;
+    return Math.round(base * u);
   };
-  const NUM = "([\\d.,]+\\s*[KkMmBb千萬万億亿]?)";
-  const pick = (keywords) => {
-    for (const kw of keywords) {
-      const m = new RegExp(NUM + "\\s*(?:" + kw + ")", "i").exec(text);
+  const pureNum = (s) => /^[0-9][0-9.,]*\s*[KkMmBb千萬万億亿]?$/.test(clean(s));
+  const NUM = "([0-9][0-9.,]*\\s*[KkMmBb千萬万億亿]?)";
+  const WORDS = {
+    views: "(?:views?|plays?|次觀看|次观看|觀看次數|观看次数|播放次數|播放次数|觀看|观看|播放)",
+    likes: "(?:reactions?|likes?|個讚|个赞|人讚|人赞|讚|赞)",
+    comments: "(?:comments?|則留言|则留言|則評論|则评论|留言|評論|评论)",
+    shares: "(?:shares?|次分享|分享)",
+  };
+  const explicit = (kind, text) => {
+    const t = clean(text);
+    if (!t) return 0;
+    const w = WORDS[kind];
+    const pats = [
+      new RegExp(NUM + "\\s*(?:" + w + ")", "i"),
+      new RegExp("(?:" + w + ")\\s*[:：]?\\s*" + NUM, "i"),
+    ];
+    for (const re of pats) {
+      const m = re.exec(t);
       if (m) {
-        const v = num(m[1]);
-        if (v) return v;
-      }
-    }
-    for (const kw of keywords) {
-      const m = new RegExp("(?:" + kw + ")\\s*[:：]?\\s*" + NUM, "i").exec(text);
-      if (m) {
-        const v = num(m[1]);
+        const v = toNum(m[1]);
         if (v) return v;
       }
     }
     return 0;
   };
-  // 新版帖子/Reel 页把数量直接放在「赞/评论/分享」按钮里，按钮文字只有数字，
-  // 标签落在 aria-label 上，正文里没有 views/reactions 这些词，所以再按按钮结构取一遍。
-  const actionNum = (re) => {
-    const nodes = Array.from(document.querySelectorAll('[role="button"],[role="link"]'));
-    for (const el of nodes) {
-      const label = clean(el.getAttribute("aria-label") || "");
-      const inner = clean(el.innerText || "");
-      if (!re.test(label) && !re.test(inner)) continue;
-      const m = new RegExp(NUM).exec(inner) || new RegExp(NUM).exec(label);
-      if (!m) continue;
-      const v = num(m[1]);
+  const visible = (el) => {
+    if (!el || !el.getBoundingClientRect) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const st = getComputedStyle(el);
+    return st.visibility !== "hidden" && st.display !== "none";
+  };
+  const labelOf = (el) => clean(el && el.getAttribute ? (el.getAttribute("aria-label") || "") : "");
+  const textOf = (el) => clean(el && el.innerText ? el.innerText : "");
+  const main = document.querySelector('[role="main"]') || document.body;
+  const video = main.querySelector("video") || document.querySelector("video");
+  const vRect = video && visible(video) ? video.getBoundingClientRect() : null;
+  const center = (r) => [r.left + r.width / 2, r.top + r.height / 2];
+  const distToVideo = (el) => {
+    if (!vRect) return 0;
+    const r = el.getBoundingClientRect();
+    const [cx, cy] = center(r);
+    const [vx, vy] = center(vRect);
+    return Math.hypot(cx - vx, cy - vy);
+  };
+  const BTN_SEL = '[role="button"],[role="link"],button,a[href]';
+  const allBtns = Array.from(main.querySelectorAll(BTN_SEL)).filter(visible);
+  const MATCH = {
+    likes: (s) => /(^|[^a-z])(like|reaction|reactions)([^a-z]|$)|讚|赞/i.test(s) &&
+      !/(comment|留言|評論|评论|share|分享|send)/i.test(s),
+    comments: (s) => /(comment|comments|留言|評論|评论)/i.test(s) &&
+      !/(like|reaction|讚|赞|share|分享)/i.test(s),
+    shares: (s) => /(^|[^a-z])share(s|d)?([^a-z]|$)|分享/i.test(s) &&
+      !/(like|comment|留言|評論|评论|send)/i.test(s),
+  };
+  const isKind = (el, kind) => {
+    const lab = labelOf(el);
+    const txt = textOf(el);
+    return MATCH[kind](lab) || (txt.length <= 30 && MATCH[kind](txt));
+  };
+  // 先定位分享按钮，再沿祖先向上找同时包含赞、评论、分享的主操作栏
+  const shareCands = allBtns
+    .filter((el) => isKind(el, "shares"))
+    .sort((a, b) => {
+      const sa = /^share$/i.test(labelOf(a)) ? 0 : 1;
+      const sb = /^share$/i.test(labelOf(b)) ? 0 : 1;
+      return sa - sb || distToVideo(a) - distToVideo(b);
+    });
+  let bar = null;
+  const topShare = shareCands[0] || null;
+  if (topShare) {
+    let node = topShare.parentElement;
+    for (let i = 0; i < 6 && node; i++, node = node.parentElement) {
+      const kids = Array.from(node.querySelectorAll(BTN_SEL)).filter(visible);
+      if (kids.length > 40) break;
+      const hasLike = kids.some((el) => isKind(el, "likes"));
+      const hasCmt = kids.some((el) => isKind(el, "comments"));
+      const txtLen = textOf(node).length;
+      if (hasLike && hasCmt && txtLen <= 600) {
+        bar = node;
+        break;
+      }
+    }
+  }
+  const barBtns = bar ? Array.from(bar.querySelectorAll(BTN_SEL)).filter(visible) : allBtns;
+  const countOf = (el, kind) => {
+    const lab = labelOf(el);
+    const txt = textOf(el);
+    let v = explicit(kind, lab) || explicit(kind, txt);
+    if (v) return v;
+    // 「赞」按钮本身 aria-label=Like，数字在按钮文本或紧邻文本里
+    if (pureNum(txt)) return toNum(txt);
+    let p = el.parentElement;
+    for (let i = 0; i < 2 && p; i++, p = p.parentElement) {
+      const pt = textOf(p);
+      if (!pt || pt.length > 80) continue;
+      const sameKind = Array.from(p.querySelectorAll(BTN_SEL)).filter(visible)
+        .filter((b) => isKind(b, kind)).length;
+      if (sameKind !== 1) continue;
+      const toks = pt.match(/[0-9][0-9.,]*\s*[KkMmBb千萬万億亿]?/g) || [];
+      if (toks.length === 1) return toNum(toks[0]);
+    }
+    return 0;
+  };
+  const pick = (kind) => {
+    let cands = barBtns.filter((el) => isKind(el, kind));
+    if (!bar) {
+      // 没找到主操作栏时，只接受 aria-label/文本里带明确数量词的按钮，
+      // 避免误抓评论区里的 Like 按钮。
+      cands = allBtns.filter((el) => isKind(el, kind) &&
+        explicit(kind, labelOf(el) + " " + textOf(el)) > 0);
+    }
+    cands.sort((a, b) => distToVideo(a) - distToVideo(b));
+    for (const el of cands) {
+      const v = countOf(el, kind);
       if (v) return v;
     }
     return 0;
   };
-  const labels = clean(Array.from(document.querySelectorAll("[aria-label]"))
-    .map((el) => el.getAttribute("aria-label") || "").filter(Boolean).slice(0, 12).join(" | "));
-  const likes = pick(["個讚", "个赞", "人讚", "人赞", "reactions?", "likes?"]) ||
-    actionNum(/(like|reaction|讚|赞)/i) || pick(["讚", "赞"]);
-  const comments = pick(["則留言", "则留言", "則評論", "则评论", "comments?"]) ||
-    actionNum(/(comment|留言|評論|评论)/i);
-  const shares = pick(["次分享", "shares?"]) || actionNum(/(share|分享)/i);
-  const views = pick(["次觀看", "次观看", "觀看次數", "观看次数", "播放次數", "播放次数", "views?", "plays?"]) ||
-    actionNum(/(view|觀看|观看|播放)/i);
+  const likes = pick("likes");
+  const comments = pick("comments");
+  const shares = pick("shares");
+  // 播放量：优先取主区域里短文本/aria-label 中「数字 + 观看/播放」且离视频最近的节点
+  let views = 0;
+  let bestScore = -1e12;
+  const viewEls = Array.from(main.querySelectorAll("[aria-label],span,div,p")).slice(0, 4000);
+  for (const el of viewEls) {
+    const lab = labelOf(el);
+    const txt = textOf(el);
+    if (!lab && !txt) continue;
+    if (lab.length > 160 || txt.length > 90) continue;
+    const v = explicit("views", lab) || explicit("views", txt);
+    if (!v) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    const score = -distToVideo(el) + (lab ? 60 : 0) + (txt.length <= 40 ? 30 : 0) +
+      (el.tagName === "SPAN" ? 15 : 0);
+    if (score > bestScore) {
+      bestScore = score;
+      views = v;
+    }
+  }
+  if (!views) {
+    const mainText = clean(main.innerText || "");
+    for (const re of [
+      new RegExp(NUM + "\\s*" + WORDS.views, "i"),
+      new RegExp(WORDS.views + "\\s*[:：]?\\s*" + NUM, "i"),
+    ]) {
+      const m = re.exec(mainText);
+      if (m) {
+        views = toNum(m[1]);
+        if (views) break;
+      }
+    }
+  }
+  const debugLabels = clean(Array.from(main.querySelectorAll("[aria-label]"))
+    .map((el) => el.getAttribute("aria-label") || "").filter(Boolean).slice(0, 40).join(" | "));
+  const raw = clean("bar=" + (bar ? "1" : "0") + " | labels:" + debugLabels +
+    " | text:" + (main.innerText || "")).slice(0, 1200);
   return {
     views,
     likes,
     comments,
     shares,
-    labels: labels.slice(0, 400),
-    raw: text.slice(0, 1200),
+    labels: debugLabels.slice(0, 400),
+    raw,
   };
 }"""
 
@@ -6522,6 +6637,10 @@ class App:
             self._agent_collect_metrics()
         except Exception as exc:
             self.log(f"[工作流] 互动数据采集异常：{exc}")
+        try:
+            self._agent_repair_post_urls()
+        except Exception as exc:
+            self.log(f"[工作流] 回补帖子链接异常：{exc}")
         finally:
             self._metrics_running = False
 
@@ -7094,11 +7213,22 @@ class App:
                         try:
                             page = ctx.new_page()
                             page.goto(fb_english_url(url), wait_until="domcontentloaded", timeout=60000)
-                            page.wait_for_timeout(5000)
-                            for _ in range(2):
-                                page.mouse.wheel(0, 900)
-                                page.wait_for_timeout(1000)
+                            try:
+                                page.wait_for_selector(
+                                    'video, div[role="main"]', timeout=15000
+                                )
+                            except Exception:
+                                pass
+                            page.wait_for_timeout(4500)
                             data = page.evaluate(METRICS_JS)
+                            if isinstance(data, dict) and not any(
+                                int(data.get(k) or 0)
+                                for k in ("views", "likes", "comments", "shares")
+                            ):
+                                page.wait_for_timeout(2500)
+                                retry = page.evaluate(METRICS_JS)
+                                if isinstance(retry, dict):
+                                    data = retry
                         except Exception as exc:
                             self.log(f"[工作流] 采集帖子 {item.get('post_id')} 互动失败：{exc}")
                             continue
@@ -7113,8 +7243,9 @@ class App:
                         row = {"post_id": int(item.get("post_id") or 0)}
                         for key in ("views", "likes", "comments", "shares"):
                             row[key] = int(data.get(key) or 0)
+                        row["raw_text"] = str(data.get("raw") or "")[:1200]
+                        row["source"] = "fb-reel-v2"
                         if not any(row.get(k) for k in ("views", "likes", "comments", "shares")):
-                            row["raw_text"] = str(data.get("raw") or "")[:1200]
                             aria = str(data.get("labels") or "")[:140]
                             self.log(
                                 f"[工作流] 帖子 {row['post_id']} 互动解析为空，页面文本样本："
@@ -7126,6 +7257,8 @@ class App:
                             f"[工作流] 互动：{item.get('title') or ''} "
                             f"EP{int(item.get('part') or 1):02d} → 赞 {row['likes']} · 评 {row['comments']}"
                             f" · 享 {row['shares']} · 看 {row['views']}"
+                            + ("" if any(row.get(k) for k in ("views", "likes", "comments", "shares"))
+                               else f" · 原始样本：{row['raw_text'][:120]}")
                         )
                 finally:
                     try:
@@ -7137,6 +7270,75 @@ class App:
                 self._api_request("POST", "/api/agent/metrics", {"items": saved}, token=token)
             except Exception as exc:
                 self.log(f"[工作流] 上报互动数据失败：{exc}")
+
+    def _agent_repair_post_urls(self) -> None:
+        """回补历史已发布帖缺失的 post_url：按主页定位对应卡片并上报永久链接。"""
+        try:
+            token = self._client_token()
+        except Exception:
+            return
+        try:
+            res = self._api_request("GET", "/api/agent/post-urls?limit=4", token=token)
+        except Exception as exc:
+            self.log(f"[工作流] 获取待补链接帖子失败：{exc}")
+            return
+        items = res.get("items") or []
+        if not items:
+            return
+        groups: dict = {}
+        for item in items:
+            page_url = str(item.get("account_page_url") or "")
+            if not page_url or not item.get("caption"):
+                continue
+            groups.setdefault(page_url, []).append(item)
+        if not groups:
+            return
+        from playwright.sync_api import sync_playwright
+
+        cfg = load_config()
+        headless = bool(cfg.get("agent_headless", True))
+        saved = []
+        with sync_playwright() as p:
+            for page_url, group in groups.items():
+                account = self._agent_find_account(page_url)
+                if not account:
+                    continue
+                env_dir = ensure_account_profile(account, create=False)
+                if not Path(env_dir).exists():
+                    continue
+                try:
+                    ctx = launch_fb_context(p, env_dir, account, headless=headless)
+                except Exception as exc:
+                    self.log(f"[工作流] 回补帖子链接打开环境失败：{exc}")
+                    continue
+                try:
+                    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                    for item in group:
+                        marker = self._caption_marker(str(item.get("caption") or ""))
+                        if not marker:
+                            continue
+                        url = self._capture_post_url(page, page_url, marker)
+                        if not url:
+                            self.log(
+                                f"[工作流] 帖子 {item.get('post_id')} 暂未定位到永久链接"
+                                f"（{item.get('title') or ''} EP{int(item.get('part') or 1):02d}）"
+                            )
+                            continue
+                        saved.append({"post_id": int(item.get("post_id") or 0), "post_url": url})
+                        self.log(
+                            f"[工作流] 补齐帖子链接：{item.get('title') or ''} "
+                            f"EP{int(item.get('part') or 1):02d} → {url[:120]}"
+                        )
+                finally:
+                    try:
+                        ctx.close()
+                    except Exception:
+                        pass
+        if saved:
+            try:
+                self._api_request("POST", "/api/agent/post-urls", {"items": saved}, token=token)
+            except Exception as exc:
+                self.log(f"[工作流] 上报补齐链接失败：{exc}")
 
     def _agent_process_page_jobs(self) -> None:
         """按服务端下发的建页任务创建公共主页。"""
@@ -10798,7 +11000,7 @@ class App:
                 for _ in range(2):
                     page.mouse.wheel(0, 1200)
                     page.wait_for_timeout(1500)
-                if marker in page.inner_text("body"):
+                if App._marker_in_text(marker, page.inner_text("body")):
                     return True
             except Exception:
                 continue
@@ -10812,7 +11014,7 @@ class App:
         # 发布完成后若已停在帖子详情页，直接取当前地址
         try:
             current = permalink_of(page.url or "")
-            if current and (not marker or marker in page.inner_text("body")):
+            if current and (not marker or App._marker_in_text(marker, page.inner_text("body"))):
                 return current
         except Exception:
             pass
@@ -10822,26 +11024,50 @@ class App:
             'a[href*="fbid="]'
         )
         sep = "&" if "?" in account_url else "?"
-        for target in (account_url, f"{account_url}{sep}sk=reels_tab"):
+        targets = [account_url, f"{account_url}{sep}sk=reels_tab"]
+        reels_path = account_url.rstrip("/") + "/reels/"
+        if reels_path not in targets:
+            targets.append(reels_path)
+        for target in targets:
             try:
                 page.goto(fb_english_url(target), wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(4500)
-                for _ in range(2):
-                    page.mouse.wheel(0, 1200)
+                for _ in range(3):
+                    page.mouse.wheel(0, 1400)
                     page.wait_for_timeout(1200)
                 href = page.evaluate(
                     """([sels, marker]) => {
-                      const ok = (a) => a && a.href && !a.href.includes('/comments/');
+                      const clean = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+                      const ok = (a) => a && a.href && !a.href.includes('/comments/') &&
+                        !a.href.includes('/reels/create');
+                      const toks = String(marker || '').split('|').map(clean).filter(Boolean);
+                      const m = toks.join(' ');
+                      const hit = (txt) => {
+                        const t = clean(txt);
+                        if (!toks.length) return false;
+                        return toks.every((x) => t.includes(x));
+                      };
                       const arts = [...document.querySelectorAll('div[role="article"]')];
                       for (const art of arts) {
-                        if (marker && !(art.innerText || '').includes(marker)) continue;
+                        if (toks.length && !hit((art.innerText || '') + ' ' + (art.getAttribute('aria-label') || ''))) continue;
                         for (const a of art.querySelectorAll(sels)) {
-                          if (ok(a)) return a.href;
+                          if (ok(a)) return a.href.split('&__cft__')[0];
                         }
                       }
-                      if (marker) return '';
+                      // 新版主页/Reels 宫格卡片不一定用 role=article，沿链接向上找卡片文本
+                      if (toks.length) {
+                        for (const a of document.querySelectorAll(sels)) {
+                          if (!ok(a)) continue;
+                          let p = a, txt = '';
+                          for (let i = 0; i < 4 && p; i++, p = p.parentElement) {
+                            txt += ' ' + (p.innerText || '') + ' ' + (p.getAttribute('aria-label') || '');
+                          }
+                          if (hit(txt)) return a.href.split('&__cft__')[0];
+                        }
+                        return '';
+                      }
                       for (const a of document.querySelectorAll(sels)) {
-                        if (ok(a)) return a.href;
+                        if (ok(a)) return a.href.split('&__cft__')[0];
                       }
                       return '';
                     }""",
@@ -11391,27 +11617,87 @@ class App:
             raise RuntimeError("Reel 发布后窗口未关闭，可能被风控拦截")
         self._dismiss_publish_promo(page)
         page.wait_for_timeout(3000)
-        # 发布成功后 FB 常会跳到该 Reel 的永久链接，直接记下来，省得靠主页文案去找
+        # 发布成功后 FB 常会跳到该 Reel 的永久链接；新版有时弹出成功提示框，
+        # 轮询页面地址和弹窗内链接 8 秒，尽量在建页/发布当次就拿到永久链接。
         self._last_reel_url = ""
-        try:
-            current = str(page.url or "")
-        except Exception:
-            current = ""
-        if ("/reel/" in current or "story_fbid=" in current) and "/reels/create" not in current:
-            self._last_reel_url = current.split("&__cft__")[0]
-            self.log(f"[FB] 发布后已跳转到 Reel 页面：{self._last_reel_url[:120]}")
+        for _ in range(8):
+            try:
+                current = str(page.url or "")
+            except Exception:
+                current = ""
+            if ("/reel/" in current or "story_fbid=" in current) and "/reels/create" not in current:
+                self._last_reel_url = current.split("&__cft__")[0]
+                break
+            try:
+                href = page.evaluate(
+                    """() => {
+                      const ok = (h) => h && (h.includes('/reel/') || h.includes('story_fbid=')) &&
+                        !h.includes('/reels/create');
+                      for (const dlg of document.querySelectorAll('[role="dialog"]')) {
+                        for (const a of dlg.querySelectorAll('a[href]')) {
+                          const h = a.href || '';
+                          if (ok(h)) return h.split('&__cft__')[0];
+                        }
+                      }
+                      return '';
+                    }"""
+                )
+                if isinstance(href, str) and href.startswith("http"):
+                    self._last_reel_url = href
+                    break
+            except Exception:
+                pass
+            page.wait_for_timeout(1000)
+        if self._last_reel_url:
+            self.log(f"[FB] 发布后已捕获 Reel 链接：{self._last_reel_url[:120]}")
+
+    @staticmethod
+    def _marker_in_text(marker: str, text: str) -> bool:
+        """marker 由多个片段用 | 拼接，全部命中才算当前帖子，避免 EP01 这类通用词误匹配。"""
+        toks = [re.sub(r"\s+", " ", t).strip() for t in str(marker or "").split("|")]
+        toks = [t for t in toks if t]
+        if not toks:
+            return True
+        hay = re.sub(r"\s+", " ", str(text or ""))
+        return all(t in hay for t in toks)
 
     @staticmethod
     def _caption_marker(caption: str) -> str:
-        first = next((ln.strip() for ln in (caption or "").splitlines() if ln.strip()), "")
-        return re.sub(r"[^\w\s]", "", first).strip()[:40]
+        """生成能唯一定位当前帖子的标记：集数 + 剧集编号（缺失时退回描述片段）。"""
+        text = caption or ""
+        tokens: list[str] = []
+        m = re.search(r"EP\s*0*(\d+)", text, re.I)
+        if not m:
+            m = re.search(r"第\s*0*(\d+)\s*集", text)
+        if m:
+            tokens.append(f"EP{int(m.group(1)):02d}")
+        m = re.search(r'look\s+up\s*["“”\'「」]?\s*([0-9]{5,})', text, re.I)
+        if m:
+            tokens.append(m.group(1))
+        else:
+            # 没有剧集编号时，取最长的一行描述作为补充片段
+            lines = []
+            for ln in text.splitlines():
+                s = re.sub(r"https?://\S+", "", ln)
+                s = re.sub(r"[^\w\s]", " ", s)
+                s = re.sub(r"\s+", " ", s).strip()
+                if len(s) >= 16:
+                    lines.append(s[:32])
+            if lines:
+                tokens.append(max(lines, key=len)[:32])
+        if not tokens:
+            first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+            cleaned = re.sub(r"[^\w\s]", "", first).strip()
+            if cleaned:
+                tokens.append(cleaned[:24])
+        return "|".join(tokens)[:80]
 
     def _verify_reel_post(self, page, account_url: str, marker: str) -> bool:
         """Reel 提交后需要处理时间：先看本页是否已展示或显示「处理中」，再回主页多次确认。"""
         for _ in range(3):
             try:
                 body = page.inner_text("body")
-                if marker in body:
+                if App._marker_in_text(marker, body):
                     return True
                 if any(k in body for k in (
                     "處理中", "处理中", "正在處理", "正在处理", "being processed",

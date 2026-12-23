@@ -2438,9 +2438,61 @@ app.post("/api/agent/metrics", async (c) => {
         clampInt(item.likes),
         clampInt(item.comments),
         clampInt(item.shares),
-        "fb-scrape",
+        clipText(item.source, 32) || "fb-scrape",
         clipText(item.raw_text, 1200),
       )
+      .run();
+    saved += 1;
+  }
+  return c.json({ ok: true, saved });
+});
+
+/** 客户端拉取缺少永久链接的历史已发布帖，用于回补 post_url。 */
+app.get("/api/agent/post-urls", async (c) => {
+  const user = c.get("user");
+  const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 4) || 4, 10));
+  const rows = await c.env.DB.prepare(
+    "SELECT p.id AS post_id, p.caption, p.part, p.published_at, e.title," +
+      " a.name AS account_name, a.page_url AS account_page_url" +
+      " FROM posts p JOIN accounts a ON a.id=p.account_id JOIN episodes e ON e.id=p.episode_id" +
+      " WHERE p.user_id=? AND p.status='published' AND COALESCE(p.post_url,'')=''" +
+      " AND COALESCE(p.caption,'')<>'' ORDER BY datetime(p.published_at) DESC LIMIT ?",
+  )
+    .bind(user.id, limit)
+    .all<{
+      post_id: number;
+      caption: string;
+      part: number;
+      published_at: string;
+      title: string;
+      account_name: string;
+      account_page_url: string | null;
+    }>();
+  return c.json({ ok: true, items: rows.results });
+});
+
+/** 客户端回传补齐后的帖子永久链接。 */
+app.post("/api/agent/post-urls", async (c) => {
+  const user = c.get("user");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    items?: Array<Record<string, unknown>>;
+  };
+  const items = Array.isArray(body.items) ? body.items.slice(0, 20) : [];
+  let saved = 0;
+  for (const item of items) {
+    const postId = Number(item?.post_id);
+    const url = normalizePostUrl(clipText(item?.post_url, 500));
+    if (!Number.isInteger(postId) || postId <= 0 || !url) continue;
+    const owned = await c.env.DB.prepare(
+      "SELECT 1 AS x FROM posts WHERE user_id=? AND id=?",
+    )
+      .bind(user.id, postId)
+      .first();
+    if (!owned) continue;
+    await c.env.DB.prepare(
+      "UPDATE posts SET post_url=? WHERE user_id=? AND id=? AND COALESCE(post_url,'')=''",
+    )
+      .bind(url, user.id, postId)
       .run();
     saved += 1;
   }
