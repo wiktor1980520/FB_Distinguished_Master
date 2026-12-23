@@ -80,6 +80,7 @@ import {
   generatePageIdentity,
   isPlaceholderPageName,
   pageLocaleFor,
+  plusMinutes,
   requeuePageJob,
   retryPageJob,
   settlePageCreated,
@@ -2902,6 +2903,7 @@ app.post("/api/agent/page-jobs/:id/result", async (c) => {
     page_url?: string;
     name?: string;
     note?: string;
+    cooldown_min?: unknown;
   };
   const db = c.env.DB;
   const job = await db
@@ -2911,6 +2913,34 @@ app.post("/api/agent/page-jobs/:id/result", async (c) => {
   if (!job) return c.json({ error: "任务不存在" }, 404);
   const status = (body.status ?? "").trim();
   const note = clipText(body.note, 300);
+
+  if (status === "rate_limited") {
+    // FB 提示近期创建主页过多：不消耗重试次数、不改任务名称；把任务放回队列并给账号设置冷却。
+    const rawMin = Number(body.cooldown_min ?? 20);
+    const cooldownMin = Math.max(5, Math.min(Number.isFinite(rawMin) ? Math.round(rawMin) : 20, 180));
+    const until = plusMinutes(cooldownMin);
+    const now = nowTs();
+    const reason = note || `FB 限制建页频率，${cooldownMin} 分钟后自动重试`;
+    await db
+      .prepare(
+        "UPDATE page_jobs SET status='queued', error=?, verify_note='', updated_at=?" +
+          " WHERE id=? AND user_id=?",
+      )
+      .bind(reason, now, id, user.id)
+      .run();
+    await db
+      .prepare("UPDATE accounts SET page_status='queued', page_block_until=? WHERE user_id=? AND id=?")
+      .bind(until, user.id, job.account_id)
+      .run();
+    await audit(c, "page_job_rate_limited", `account:${job.account_id}`, reason);
+    return c.json({
+      ok: true,
+      rate_limited: true,
+      cooldown_min: cooldownMin,
+      next_attempt_at: until,
+      retry_after_sec: cooldownMin * 60,
+    });
+  }
 
   if (status === "created") {
     const account = await settlePageCreated(

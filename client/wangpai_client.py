@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.36"
+CLIENT_VERSION = "2026-12-22.37"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -4180,6 +4180,74 @@ def _fetch_fb_page_actual_name(context, url: str, log=None) -> str:
                 pass
 
 
+class PageCreateRateLimited(RuntimeError):
+    """Facebook 提示近期创建公共主页过多：需要停止点击并冷却后再试。"""
+
+
+_FB_PAGE_RATE_LIMIT_PATTERNS = (
+    re.compile(r"attempted to create too many pages", re.I),
+    re.compile(r"too many pages recently", re.I),
+    re.compile(r"created too many (?:pages|profiles)", re.I),
+    re.compile(r"limit (?:for|on) creating (?:pages|profiles)", re.I),
+    re.compile(r"can(?:no|')t create (?:a )?page.*(?:too many|try again)", re.I),
+    re.compile(r"创建了太多(?:公共)?(?:主页|专页)"),
+    re.compile(r"創建了太多(?:公共)?(?:主頁|專頁)"),
+    re.compile(r"创建(?:公共)?(?:主页|专页)(?:过于|太)频繁"),
+    re.compile(r"創建(?:公共)?(?:主頁|專頁)(?:過於|太)頻繁"),
+    re.compile(r"tạo quá nhiều trang", re.I),
+    re.compile(r"demasiadas páginas", re.I),
+    re.compile(r"trop de pages", re.I),
+    re.compile(r"أنشأت عددًا كبيرًا جدًا من الصفحات"),
+)
+
+
+def _fb_page_rate_limit_message(page) -> str:
+    """读取页面提示，识别 FB 建页频率限制（toast/alert 或正文）。命中返回提示片段。"""
+    texts: list[str] = []
+    try:
+        alerts = page.evaluate(
+            "() => [...document.querySelectorAll('[role=\"alert\"],[role=\"status\"]')]"
+            ".map(el => (el.innerText || el.textContent || '').trim()).filter(Boolean)"
+        )
+        if isinstance(alerts, list):
+            texts.extend(str(t) for t in alerts)
+    except Exception:
+        pass
+    try:
+        texts.append(page.inner_text("body") or "")
+    except Exception:
+        pass
+    for raw in texts:
+        compact = re.sub(r"\s+", " ", raw or "").strip()
+        if not compact:
+            continue
+        for pat in _FB_PAGE_RATE_LIMIT_PATTERNS:
+            m = pat.search(compact)
+            if m:
+                start = max(0, m.start() - 24)
+                end = min(len(compact), m.end() + 120)
+                return compact[start:end].strip()[:240]
+    return ""
+
+
+def _fb_rate_limit_cooldown_minutes(message: str) -> int:
+    """按 FB 提示估算冷却时间：提示明确分钟数则加缓冲，否则默认 20 分钟。"""
+    text = message or ""
+    m = re.search(r"(\d+)\s*(?:-|–|—|to)\s*(\d+)\s*(?:minutes?|分钟|分鐘)", text, re.I)
+    if m:
+        try:
+            return max(10, min(int(m.group(2)) + 5, 180))
+        except Exception:
+            pass
+    m = re.search(r"(\d+)\s*(?:minutes?|分钟|分鐘)", text, re.I)
+    if m:
+        try:
+            return max(10, min(int(m.group(1)) + 5, 180))
+        except Exception:
+            pass
+    return 20
+
+
 def _managed_page_links(page, verify_all: bool = False) -> list:
     """返回当前账号管理的主页列表 [{name, url, id}]；verify_all 时逐页读取真实名称。"""
     page.goto(
@@ -8159,6 +8227,8 @@ class App:
 
     def _agent_process_page_jobs(self) -> None:
         """按服务端下发的建页任务创建公共主页。"""
+        if time.time() < float(getattr(self, "_page_job_cooldown_until", 0) or 0):
+            return
         try:
             token = self._client_token()
         except Exception as exc:
@@ -8183,13 +8253,16 @@ class App:
                                   note=f"客户端异常：{exc}")
 
     def _report_page_job(self, job_id: int, status: str, token: str,
-                         page_url: str = "", note: str = "", page_name: str = "") -> dict:
+                         page_url: str = "", note: str = "", page_name: str = "",
+                         cooldown_min: int = 0) -> dict:
         if not job_id:
             return {}
         try:
             payload = {"status": status, "page_url": page_url, "note": note}
             if page_name:
                 payload["name"] = page_name
+            if cooldown_min > 0:
+                payload["cooldown_min"] = int(cooldown_min)
             res = self._api_request(
                 "POST", f"/api/agent/page-jobs/{job_id}/result",
                 payload, token=token,
@@ -8249,6 +8322,7 @@ class App:
         error = ""
         verified = False
         brand_note = ""
+        rate_limited_msg = ""
         with sync_playwright() as p:
             ctx = launch_fb_context(p, env_dir, account, headless=False)
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
@@ -8312,6 +8386,8 @@ class App:
                                 page, bio=bio, category=category, name=name,
                                 avatar=avatar_path, cover=cover_path, city=city,
                             )
+                        except PageCreateRateLimited:
+                            raise
                         except Exception as exc:
                             # 自动推进失败时先核对主页是否其实已经建好（例如人工点了 Next/Skip），
                             # 避免明明创建成功却上报失败、改名重试导致重复建页
@@ -8337,6 +8413,9 @@ class App:
                             except Exception:
                                 body = ""
                             low_body = body.lower()
+                            rate_msg = _fb_page_rate_limit_message(page)
+                            if rate_msg:
+                                raise PageCreateRateLimited(rate_msg)
                             if ("checkpoint" in low_url or "/login" in low_url
                                     or "captcha" in low_body or "security check" in low_body
                                     or "确认身份" in body or "確認身分" in body):
@@ -8411,6 +8490,18 @@ class App:
                             self.log(f"[建页] 主页素材：{brand_note}")
                     except Exception as exc:
                         self.log(f"[建页] 设置头像/封面失败（不影响建页）：{exc}")
+            except PageCreateRateLimited as exc:
+                rate_limited_msg = str(exc) or "Facebook 限制近期创建公共主页数量"
+                error = f"FB 限制建页频率：{rate_limited_msg}"
+                self.log(f"[建页] {error}")
+                try:
+                    shot_dir = BASE_DIR / ".state" / "screenshots"
+                    shot_dir.mkdir(parents=True, exist_ok=True)
+                    shot = shot_dir / f"page_job_{job_id}_{int(time.time())}.png"
+                    page.screenshot(path=str(shot))
+                    self.log(f"[建页] 已保存截图：{shot}")
+                except Exception:
+                    pass
             except Exception as exc:
                 error = str(exc)[:300]
                 try:
@@ -8496,8 +8587,22 @@ class App:
                 )
             self.log(f"[建页] 完成：{result.get('name') or name} → {page_url}")
         else:
-            self._report_page_job(job_id, "failed", token, note=error or "建页未完成")
-            self.log(f"[建页] 未完成：{error or '未知原因'}")
+            if rate_limited_msg:
+                cooldown = _fb_rate_limit_cooldown_minutes(rate_limited_msg)
+                self._page_job_cooldown_until = time.time() + cooldown * 60
+                self.log(
+                    f"[建页] 触发 Facebook 建页频率限制，本机暂停建页任务 {cooldown} 分钟后再试"
+                    f"（主页名称和任务保持不变）：{rate_limited_msg}"
+                )
+                self._report_page_job(
+                    job_id, "rate_limited", token,
+                    note=f"FB 限制建页频率，{cooldown} 分钟后自动重试：{rate_limited_msg}",
+                    cooldown_min=cooldown,
+                )
+                self.ui(self.refresh_all)
+            else:
+                self._report_page_job(job_id, "failed", token, note=error or "建页未完成")
+                self.log(f"[建页] 未完成：{error or '未知原因'}")
 
     def _download_page_asset(self, job_id: int, kind: str, url: str) -> Path | None:
         """下载服务端下发的剧集封面图（头像/背景），失败返回 None。"""
@@ -13401,6 +13506,11 @@ class App:
             if not self._on_create_form(page):
                 return
             now = time.time()
+            # 0) 先看是否触发 FB 建页频率限制：命中后立刻停手，绝不能继续补点/重复尝试
+            rate_msg = _fb_page_rate_limit_message(page)
+            if rate_msg:
+                self.log(f"[建页] Facebook 提示创建过于频繁，立即停止点击：{rate_msg}")
+                raise PageCreateRateLimited(rate_msg)
             # 1) 类型选择屏：未真正选中创作者前不放行
             try:
                 creator = self._cr_pick_creator(page)

@@ -357,11 +357,12 @@ export async function takePageJobs(
       "SELECT j.*, a.name AS account_name, a.page_url AS account_page_url" +
         " FROM page_jobs j JOIN accounts a ON a.id=j.account_id" +
         " WHERE j.user_id=? AND a.status='active'" +
+        " AND (a.page_block_until='' OR a.page_block_until IS NULL OR datetime(a.page_block_until)<=datetime(?))" +
         " AND (a.machine=? OR a.machine IS NULL OR a.machine='')" +
         " AND (j.status='queued' OR (j.status='creating' AND datetime(j.updated_at)<datetime(?)))" +
         " ORDER BY j.id LIMIT ?",
     )
-    .bind(userId, machine, stale, limit)
+    .bind(userId, now, machine, stale, limit)
     .all<PageJobRow>();
   for (const row of rows.results) {
     await db
@@ -652,6 +653,14 @@ export async function retryPageJob(
 /** 北京时间字符串偏移若干小时。 */
 function plusHours(hours: number): string {
   return new Date(Date.now() + 8 * 3600_000 + hours * 3600_000)
+    .toISOString()
+    .slice(0, 19)
+    .replace("T", " ");
+}
+
+/** 北京时间字符串偏移若干分钟（建页频率限制冷却用）。 */
+export function plusMinutes(minutes: number): string {
+  return new Date(Date.now() + 8 * 3600_000 + minutes * 60_000)
     .toISOString()
     .slice(0, 19)
     .replace("T", " ");
