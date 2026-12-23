@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.27"
+CLIENT_VERSION = "2026-12-22.28"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -8382,7 +8382,7 @@ class App:
                             "Reel 已提交，但主页上找不到它，可能仍在处理或被拦截"
                         )
                     else:
-                        post_url = self._capture_post_url(page, page_url, marker)
+                        post_url = self._last_reel_url or self._capture_post_url(page, page_url, marker)
                 else:
                     self._fb_post_one(page, post, None)
                     if marker and not self._verify_post_visible(page, page_url, marker):
@@ -11220,7 +11220,9 @@ class App:
                                 )
                             else:
                                 self.log("[FB] 已确认 Reel 出现在主页")
-                                post_url = self._capture_post_url(page, account_url, marker)
+                                post_url = self._last_reel_url or self._capture_post_url(
+                                    page, account_url, marker
+                                )
                         else:
                             self._fb_post_one(page, post, None)
                             if marker and not self._verify_post_visible(
@@ -11719,6 +11721,28 @@ class App:
             raise RuntimeError(
                 f"FB 登录已失效：{auth_problem}，请在云电脑重新登录该账号的浏览器环境"
             )
+        # 记录提交前 Reels 页已有的卡片链接；提交后若多出新链接即可确认发布成功
+        self._reel_before_links = None
+        try:
+            existing = page.evaluate(
+                """() => {
+                  const norm = (h) => {
+                    try {
+                      const u = new URL(h);
+                      return u.origin + u.pathname.replace(/\\/+$/, '') + '/';
+                    } catch (e) {
+                      return String(h || '').split('?')[0];
+                    }
+                  };
+                  return [...document.querySelectorAll('a[href*="/reel/"]')]
+                    .map((a) => norm(a.href))
+                    .filter((h) => h.includes('/reel/') && !h.includes('/reels/create'));
+                }"""
+            )
+            if isinstance(existing, list):
+                self._reel_before_links = set(h for h in existing if isinstance(h, str))
+        except Exception:
+            pass
         dialog = None
         saw_button = False
         for attempt in range(2):
@@ -11991,7 +12015,15 @@ class App:
             m = re.search(r"第\s*0*(\d+)\s*集", text)
         if m:
             tokens.append(f"EP{int(m.group(1)):02d}")
-        m = re.search(r'look\s+up\s*["“”\'「」]?\s*([0-9]{5,})', text, re.I)
+        m = re.search(
+            r'(?:look\s+up|lookup|busca(?:r)?|cerca|cherche|suche|検索|查找|搜)'
+            r'\s*["“”\'「」]?\s*([0-9]{5,})',
+            text,
+            re.I,
+        )
+        if not m:
+            # 兜底识别带引号的编号，如西语文案 Busca "137912315"
+            m = re.search(r'["“”\'「」]\s*([0-9]{5,})\s*["“”\'「」]', text)
         if m:
             tokens.append(m.group(1))
         else:
@@ -12013,7 +12045,7 @@ class App:
         return "|".join(tokens)[:80]
 
     def _verify_reel_post(self, page, account_url: str, marker: str) -> bool:
-        """Reel 提交后需要处理时间：先看本页是否已展示或显示「处理中」，再回主页多次确认。"""
+        """Reel 提交后需要处理时间：先看本页，再轮询 Reels 标签页新增卡片，最后回主页确认。"""
         for _ in range(3):
             try:
                 body = page.inner_text("body")
@@ -12026,6 +12058,56 @@ class App:
             except Exception:
                 pass
             page.wait_for_timeout(5000)
+        if not account_url:
+            return True
+        before = getattr(self, "_reel_before_links", None)
+        sep = "&" if "?" in account_url else "?"
+        targets = [f"{account_url}{sep}sk=reels_tab"]
+        if "profile.php" not in account_url:
+            targets.append(account_url.rstrip("/") + "/reels/")
+        # 新版主页提交后停留在 Reels 页，新 Reel 以宫格卡片出现且卡片不一定带文案；
+        # 对比提交前后的 Reel 链接，出现新链接即确认发布成功并顺手拿到永久链接。
+        for target in targets:
+            for attempt in range(6):
+                try:
+                    page.goto(fb_english_url(target), wait_until="domcontentloaded", timeout=60000)
+                    page.wait_for_timeout(5000)
+                    for _ in range(2):
+                        page.mouse.wheel(0, 1400)
+                        page.wait_for_timeout(1500)
+                    try:
+                        body = page.inner_text("body")
+                    except Exception:
+                        body = ""
+                    if marker and App._marker_in_text(marker, body):
+                        return True
+                    if before is not None:
+                        links = page.evaluate(
+                            """() => {
+                              const norm = (h) => {
+                                try {
+                                  const u = new URL(h);
+                                  return u.origin + u.pathname.replace(/\\/+$/, '') + '/';
+                                } catch (e) {
+                                  return String(h || '').split('?')[0];
+                                }
+                              };
+                              return [...document.querySelectorAll('a[href*="/reel/"]')]
+                                .map((a) => norm(a.href))
+                                .filter((h) => h.includes('/reel/') && !h.includes('/reels/create'));
+                            }"""
+                        )
+                        fresh = [
+                            h for h in (links or [])
+                            if isinstance(h, str) and h not in before
+                        ]
+                        if fresh:
+                            self._last_reel_url = fresh[0]
+                            self.log(f"[FB] Reels 标签页已出现新 Reel：{fresh[0][:120]}")
+                            return True
+                except Exception:
+                    pass
+                page.wait_for_timeout(7000)
         return self._verify_post_visible(page, account_url, marker, attempts=6)
 
     def _fb_post_one(self, page, post: dict, video: Path | None) -> None:
