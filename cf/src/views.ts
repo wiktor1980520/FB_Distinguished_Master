@@ -982,7 +982,12 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
   const rows = await env.DB.prepare(
     "SELECT a.*, (SELECT COUNT(*) FROM clicks k JOIN links l ON k.link_id=l.id WHERE l.account_id=a.id) AS clicks," +
       " (SELECT COUNT(*) FROM posts p WHERE p.account_id=a.id AND p.status='published') AS published" +
-      " FROM accounts a WHERE a.user_id=? AND a.platform IN ('facebook','facebook_profile') ORDER BY a.id",
+      " FROM accounts a WHERE a.user_id=? AND a.platform IN ('facebook','facebook_profile')" +
+      " ORDER BY CASE COALESCE(a.status,'')" +
+      " WHEN 'active' THEN 0 WHEN 'manual' THEN 1 WHEN 'login_required' THEN 2" +
+      " WHEN 'checkpoint' THEN 3 WHEN 'pending' THEN 4 WHEN 'disabled' THEN 5" +
+      " WHEN 'inactive' THEN 6 WHEN 'invalid' THEN 7 ELSE 8 END," +
+      " a.created_at DESC, a.id DESC",
   )
     .bind(user.id)
     .all<Account & { clicks: number; published: number }>();
