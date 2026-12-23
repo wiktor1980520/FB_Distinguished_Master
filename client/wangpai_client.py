@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.26"
+CLIENT_VERSION = "2026-12-22.27"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -2110,6 +2110,11 @@ def adopt_server_env(
                     f"[环境] 已从个人号 #{source_server_account_id} 刷新登录态到 {env_id}"
                     f"（{env.get('egress_region') or ''}/{env.get('timezone') or ''}）"
                 )
+                if refresh_marker:
+                    try:
+                        _env_api("POST", f"/api/agent/envs/{env_id}/refresh-ack", {}, timeout=10)
+                    except Exception:
+                        pass
         if not target.exists():
             src = Path(source_dir) if source_dir else None
             if src and src.exists() and src.resolve() != target.resolve():
@@ -6685,7 +6690,7 @@ class App:
             return
         self._agent_fail_streak = 0
         env_refreshes = res.get("env_refreshes") or []
-        if isinstance(env_refreshes, list) and env_refreshes:
+        if isinstance(env_refreshes, list) and env_refreshes and not self.busy and self._agent_active_slots() == 0:
             local_rows_cache = list_accounts_local()
             for item in env_refreshes:
                 if not isinstance(item, dict):
@@ -10261,6 +10266,145 @@ class App:
                 continue
         return clicked
 
+    def _try_switch_to_page(self, page, page_url: str, page_name: str = "") -> bool:
+        """通过 FB 右上角头像菜单切换到目标公共主页身份。
+
+        自动建页 / 新主页的浏览器环境继承的是个人号登录态，直接打开主页可能只看到
+        「Manage Page」管理视图而没有发布框；切到主页身份后发布框才会出现。
+        """
+        if not (page_url or "").strip():
+            return False
+        try:
+            page.goto(fb_english_url("https://www.facebook.com/"), wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(2500)
+        except Exception:
+            return False
+        target_id = self._fb_pid(page_url)
+        name_low = (page_name or "").strip().lower()
+
+        def click_avatar() -> bool:
+            for sel in (
+                'div[role="button"][aria-label*="個人檔案"]',
+                'div[role="button"][aria-label*="个人主页"]',
+                'div[role="button"][aria-label*="Your profile"]',
+                'a[role="button"][aria-label*="個人檔案"]',
+                '[aria-label="你的個人檔案"]',
+                '[aria-label="Your profile"]',
+            ):
+                try:
+                    loc = page.locator(sel).first
+                    if loc.count() and loc.is_visible():
+                        loc.click(timeout=3000)
+                        return True
+                except Exception:
+                    continue
+            try:
+                return bool(page.evaluate(
+                    """() => {
+                      const nodes = Array.from(document.querySelectorAll(
+                        'div[role="button"], a[role="button"], button, [role="link"]'));
+                      const list = [];
+                      for (const el of nodes) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width < 16 || r.height < 16) continue;
+                        if (r.top > 90 || r.left < window.innerWidth * 0.6) continue;
+                        list.push(el);
+                      }
+                      list.sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left);
+                      const target = list.find((el) => el.querySelector('img, svg, image')) || list[0];
+                      if (!target) return false;
+                      target.click();
+                      return true;
+                    }"""
+                ))
+            except Exception:
+                return False
+
+        def click_target() -> bool:
+            try:
+                return bool(page.evaluate(
+                    """([targetId, nameLow]) => {
+                      const vis = (el) => {
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
+                      };
+                      const clickEl = (el) => {
+                        const btn = el.querySelector('div[role="button"], button, [role="link"]');
+                        if (btn && btn !== el && vis(btn)) { btn.click(); return true; }
+                        el.click();
+                        return true;
+                      };
+                      const skipRe = /see all|view all|查看所有|檢視全部|your profile|個人檔案|个人主页/i;
+                      const nodes = Array.from(document.querySelectorAll(
+                        'a[href], div[role="button"], [role="link"], [role="menuitem"], button, li, div'));
+                      const id = String(targetId || '').toLowerCase();
+                      if (id) {
+                        for (const el of nodes) {
+                          if (!vis(el)) continue;
+                          const href = (el.getAttribute && el.getAttribute('href')) || '';
+                          const h = href.toLowerCase();
+                          if (h.includes('profile.php?id=' + id)) return clickEl(el);
+                        }
+                      }
+                      if (nameLow) {
+                        let best = null;
+                        for (const el of nodes) {
+                          if (!vis(el)) continue;
+                          const t = (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                          if (!t || t.length > 80) continue;
+                          if (skipRe.test(t)) continue;
+                          if (t === nameLow) {
+                            const r = el.getBoundingClientRect();
+                            if (!best || r.width * r.height > best._area) {
+                              best = el;
+                              best._area = r.width * r.height;
+                            }
+                          }
+                        }
+                        if (best) return clickEl(best);
+                      }
+                      return false;
+                    }""",
+                    [target_id, name_low],
+                ))
+            except Exception:
+                return False
+
+        if not click_avatar():
+            return False
+        page.wait_for_timeout(2000)
+        clicked = click_target()
+        if not clicked:
+            for text in ("See all profiles", "查看所有個人檔案", "查看所有个人档案", "查看全部"):
+                try:
+                    btn = page.get_by_text(text, exact=False).first
+                    if btn.count() and btn.is_visible():
+                        btn.click(timeout=5000)
+                        page.wait_for_timeout(2000)
+                        clicked = click_target()
+                        if clicked:
+                            break
+                except Exception:
+                    continue
+        if not clicked:
+            return False
+        page.wait_for_timeout(3000)
+        for text in ("Switch", "Switch Now", "切換", "切换", "切換身分", "確認", "Confirm"):
+            try:
+                btn = page.get_by_role("button", name=re.compile(rf"^{re.escape(text)}$", re.I)).first
+                if btn.count() and btn.is_visible():
+                    btn.click(timeout=5000)
+                    page.wait_for_timeout(2500)
+                    break
+            except Exception:
+                continue
+        try:
+            page.goto(fb_english_url(page_url), wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(4000)
+        except Exception:
+            pass
+        return True
+
     def _try_switch_fb_language_english(self, page) -> bool:
         """把账号自身的 Facebook 语言设为 English (US)。
 
@@ -11903,11 +12047,20 @@ class App:
                 raise RuntimeError(
                     f"FB 登录已失效：{auth_problem}，请在云电脑重新登录该账号的浏览器环境"
                 )
-            cur_url = str(page.url or "")[:120]
-            raise RuntimeError(
-                "未找到主页发布框（分享想法 / 在想些什麼 / Create post 都没匹配到）。"
-                f"当前页面：{cur_url} · 文案样本：{sample[:120]}"
-            )
+            # 继承个人号登录态的新主页可能停在个人身份，切到目标主页身份后再重试找发布框
+            page_name = str(post.get("account_name") or "").strip()
+            self.log(f"[FB] 尝试切换到主页身份「{page_name}」后重试…")
+            if self._try_switch_to_page(page, target, page_name):
+                page.wait_for_timeout(3000)
+                composer = self._wait_composer(page, 20000)
+                if composer is not None:
+                    self.log(f"[FB] 已切换为「{page_name}」主页身份并找到发布框")
+            if composer is None:
+                cur_url = str(page.url or "")[:120]
+                raise RuntimeError(
+                    "未找到主页发布框（分享想法 / 在想些什麼 / Create post 都没匹配到）。"
+                    f"当前页面：{cur_url} · 文案样本：{sample[:120]}"
+                )
         try:
             composer.scroll_into_view_if_needed()
         except Exception:

@@ -3092,6 +3092,22 @@ app.post("/api/client/logs", async (c) => {
   return c.json({ ok: true, accepted: lines.length, request_id: requestId });
 });
 
+/** 客户端完成环境刷新后确认；清除标记，避免每次轮询重复复制登录态（Chrome 占用目录时会失败）。 */
+app.post("/api/agent/envs/:env_id/refresh-ack", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请使用机器凭证访问" }, 401);
+  const envId = (c.req.param("env_id") || "").trim();
+  if (!envId) return c.json({ error: "环境编号无效" }, 400);
+  const res = await c.env.DB.prepare(
+    "UPDATE browser_envs SET refresh_from_source_at='', updated_at=?" +
+      " WHERE user_id=? AND env_id=? AND (machine_id=? OR lease_machine=?)",
+  )
+    .bind(tsPlusMinutes(0), user.id, envId, client.machine, client.machine)
+    .run();
+  return c.json({ ok: true, cleared: Number(res.meta.changes || 0) });
+});
+
 // 临时诊断：确认 Workers AI 绑定与返回结构（验证后删除）
 app.get("/api/ai/ping", async (c) => {
   if (!c.env.AI) return c.json({ ok: false, error: "未绑定 AI" });
