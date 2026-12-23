@@ -2509,6 +2509,18 @@ app.get("/api/agent/auto-select-plan", async (c) => {
 });
 
 // ---------------------------------------------------------------- 公共主页自动创建
+/** 各语言文化主题头像库（R2: assets/page-avatars/<slug>/<slug>_01..06.jpg）。 */
+const PAGE_AVATAR_SETS: Record<string, { slug: string; count: number }> = {
+  英语: { slug: "english", count: 6 },
+  阿拉伯语: { slug: "arabic", count: 6 },
+  繁体中文: { slug: "zh-hant", count: 6 },
+  中文: { slug: "zh-hans", count: 6 },
+  日语: { slug: "japanese", count: 6 },
+  西班牙语: { slug: "spanish", count: 6 },
+  韩语: { slug: "korean", count: 6 },
+  泰语: { slug: "thai", count: 6 },
+};
+
 /** 客户端拉取待建页任务：先自动排队，再领取并置为 creating。 */
 app.get("/api/agent/page-jobs", async (c) => {
   const user = c.get("user");
@@ -2544,15 +2556,24 @@ app.get("/api/agent/page-jobs", async (c) => {
   return c.json({
     ok: true,
     items: rows.map((r) => {
-      // 头像/封面优先从目标主页语言的剧集里取，避免阿拉伯语主页配英语素材。
-      const pageLang = normalizeLanguage(r.language) || "";
-      const candidates =
+      // 头像使用目标语言的文化主题头像库；封面从同语言剧集封面里取。
+      const pageLang = normalizeLanguage(r.language) || "英语";
+      const coverCandidates =
         (pageLang && coversByLanguage.get(pageLang)?.length
           ? coversByLanguage.get(pageLang)
           : undefined) ?? coverUrls;
-      const n = candidates.length;
-      const avatarIdx = n ? Math.abs(r.id) % n : 0;
-      const coverIdx = n > 1 ? (avatarIdx + 1) % n : avatarIdx;
+      const n = coverCandidates.length;
+      const coverIdx = n ? Math.abs(r.id) % n : 0;
+      const coverUrl = n ? coverCandidates[coverIdx] : "";
+      const avatarSet = PAGE_AVATAR_SETS[pageLang];
+      let avatarUrl = "";
+      if (avatarSet) {
+        const idx = (Math.abs(r.id) % avatarSet.count) + 1;
+        avatarUrl = `${origin}/assets/page-avatars/${avatarSet.slug}/${avatarSet.slug}_${String(idx).padStart(2, "0")}.jpg`;
+      } else if (n) {
+        // 未内置文化头像的语言，先用同语言剧集封面兜底
+        avatarUrl = coverCandidates[(coverIdx + 1) % n];
+      }
       return {
         id: r.id,
         account_id: r.account_id,
@@ -2561,11 +2582,11 @@ app.get("/api/agent/page-jobs", async (c) => {
         name: r.name,
         category: r.category,
         bio: r.bio,
-        language: r.language || "英语",
+        language: pageLang,
         attempts: r.attempts,
         page_url: r.page_url ?? "",
-        avatar_url: n ? candidates[avatarIdx] : "",
-        cover_url: n ? candidates[coverIdx] : "",
+        avatar_url: avatarUrl,
+        cover_url: coverUrl,
       };
     }),
   });

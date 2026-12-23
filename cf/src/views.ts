@@ -3614,7 +3614,7 @@ export function viewManual(user: User): string {
       <h3>6.2 资料完善</h3>
       <ul>
         <li>头像、封面、简介、分类完整，名称与内容定位一致；主页名称与简介使用该主页的目标语言。</li>
-        <li>自动创建主页时继承个人号的语言设置（个人号语言在「主页账号」修改），名称与简介按目标语言生成，头像/封面优先取同语言剧集，分类固定为 Reel creator。</li>
+        <li>自动创建主页时继承个人号的语言设置（个人号语言在「主页账号」修改），名称与简介按目标语言生成，头像使用对应语言的文化主题头像库，封面优先取同语言剧集，分类固定为 Reel creator。</li>
         <li>每个 Facebook 账号每天最多创建 1 个主页；遇到验证码、手机验证或身份确认时暂停，等待人工完成，不自动重试。</li>
       </ul>
 
@@ -3850,7 +3850,7 @@ export async function viewPageJobs(env: Env, user: User, msg = ""): Promise<stri
   const body =
     `<div class="card">
   <h1>主页创建</h1>
-  <div class="sub">个人号 → 按个人号语言自动创建对应语言公共主页（名称/简介本地化、头像封面取同语言剧集）→ 自动挂默认运营计划模板 → 冷却 4–8 小时后开始发布。</div>
+  <div class="sub">个人号 → 按个人号语言自动创建对应语言公共主页（名称/简介本地化、头像使用该语言文化主题头像库、封面取同语言剧集）→ 自动挂默认运营计划模板 → 冷却 4–8 小时后开始发布。</div>
   ${msg ? `<div class="tag" style="margin-top:8px">${e(msg)}</div>` : ""}
   <div class="kpis" style="margin-top:12px">
     <div class="kpi"><div class="label">进行中</div><div class="val${pending ? " warn" : " zero"}">${pending}</div></div>
