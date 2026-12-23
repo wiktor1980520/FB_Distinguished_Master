@@ -3342,7 +3342,8 @@ export function viewManual(user: User): string {
     <a href="#notice">五、注意事项</a>
     <a href="#fb">六、Facebook 养号规范</a>
     <a href="#checklist">七、检查清单</a>
-    <a href="#license">八、开源协议与版权</a>
+    <a href="#products">八、日常消耗产品推荐</a>
+    <a href="#license">九、开源协议与版权</a>
   </aside>
   <div>
     <div class="docsec" id="overview">
@@ -3652,7 +3653,7 @@ export function viewManual(user: User): string {
 
       <h3>6.6 红线行为</h3>
       <ul>
-        <li>不购买账号、不买卖粉丝、不使用刷量或群控工具制造虚假互动。</li>
+        <li>不购买来源不明或违反平台条款的账号、不买卖粉丝、不使用刷量或群控工具制造虚假互动。</li>
         <li>不在同一环境登录多个账号，不频繁切换 IP 或设备指纹。</li>
         <li>不批量复制相同文案、相同视频、相同链接进行刷屏。</li>
         <li>不短时间内大量建主页、删内容、改资料或重复提交验证。</li>
@@ -3695,8 +3696,23 @@ export function viewManual(user: User): string {
       <div class="docnote">本手册随系统功能更新而调整；遇到未覆盖的问题，先保证账号安全，再排查素材、网络与版本因素。</div>
     </div>
 
+    <div class="docsec" id="products">
+      <h2>八、日常消耗产品推荐</h2>
+      <p class="lead">运营过程中需要补充的日常消耗品（测试账号、备用账号、注册与接码耗材等）推荐渠道。统一原则：按需采购，先少量测试再批量。</p>
+
+      <h3>账号鸭（Zhang Hao Ya）</h3>
+      <p><strong>网址：</strong><a href="https://www.zhanghaoya.com/" target="_blank" rel="noopener">https://www.zhanghaoya.com/</a></p>
+      <ul>
+        <li><strong>介绍：</strong>账号鸭是一家经营 10 年的成品账号与注册耗材供应商，品类覆盖 Instagram、Telegram、Discord、Facebook、Google、TikTok 等常用海外平台账号，全部商品支持 1 个起发，付款后即时秒发卡密，提供自下单起 24 小时内售后。</li>
+        <li><strong>适合场景：</strong>测试号、备用号、注册与环境验证等一次性消耗；核心发布账号仍建议使用自有账号并做好资料完善与养号。</li>
+        <li><strong>购买提示：</strong>务必先少量购买测试后再批量；建议注册网站会员下单（会员订单更安全）；卡密服务器仅保留 7 天，请及时下载备份；有质量问题时在 24 小时内联系客服处理。</li>
+        <li><strong>风险提示：</strong>成品账号存在来源、平台条款与封号风险，请勿用于刷量、虚假互动或违规内容；购买与使用前请自行评估合规性与业务适配度。</li>
+      </ul>
+      <div class="docnote">后续如有其他日常消耗品渠道，将继续在本节按「网址 + 介绍」的形式补充。</div>
+    </div>
+
     <div class="docsec" id="license">
-      <h2>八、开源协议与版权</h2>
+      <h2>九、开源协议与版权</h2>
       <p class="lead">本项目采用 GNU Affero General Public License v3.0（AGPL-3.0-only）。</p>
       <p><strong>版权信息：</strong>Copyright (C) 2026 wiktor1980520。</p>
       <h3>使用权利</h3>
