@@ -3261,7 +3261,16 @@ app.get("/", async (c) => {
 });
 
 app.get("/accounts", async (c) =>
-  c.html(await viewAccounts(c.env, c.get("user"), c.req.query("msg") ?? "")),
+  c.html(
+    await viewAccounts(c.env, c.get("user"), c.req.query("msg") ?? "", {
+      q: c.req.query("q") ?? "",
+      status: c.req.query("status") ?? "",
+      platform: c.req.query("platform") ?? "",
+      language: c.req.query("language") ?? "",
+      machine: c.req.query("machine") ?? "",
+      page: c.req.query("page") ?? "",
+    }),
+  ),
 );
 
 app.get("/envs", async (c) =>

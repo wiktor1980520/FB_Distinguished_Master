@@ -978,18 +978,78 @@ function accountStateMeta(status: string): [string, string] {
   return ACCOUNT_STATE[status] ?? ["disabled", status || "未知"];
 }
 
-export async function viewAccounts(env: Env, user: User, msg = ""): Promise<string> {
+export interface AccountListFilters {
+  q?: string;
+  status?: string;
+  platform?: string;
+  language?: string;
+  machine?: string;
+  page?: string;
+}
+
+export async function viewAccounts(
+  env: Env,
+  user: User,
+  msg = "",
+  filters: AccountListFilters = {},
+): Promise<string> {
+  const PAGE_SIZE = 20;
+  const q = (filters.q ?? "").trim();
+  const fStatus = (filters.status ?? "").trim();
+  const fPlatform = (filters.platform ?? "").trim();
+  const fLanguage = (filters.language ?? "").trim();
+  const fMachine = (filters.machine ?? "").trim();
+  const requestedPage = Math.max(1, Number.parseInt(filters.page ?? "1", 10) || 1);
+
+  const where: string[] = ["a.user_id=?", "a.platform IN ('facebook','facebook_profile')"];
+  const params: Array<string | number> = [user.id];
+  if (q) {
+    const like = `%${q}%`;
+    where.push(
+      "(a.name LIKE ? OR COALESCE(a.handle,'') LIKE ? OR COALESCE(a.page_url,'') LIKE ? OR CAST(a.id AS TEXT)=?)",
+    );
+    params.push(like, like, like, q);
+  }
+  if (fStatus) {
+    where.push("COALESCE(a.status,'')=?");
+    params.push(fStatus);
+  }
+  if (fPlatform === "facebook" || fPlatform === "facebook_profile") {
+    where.push("a.platform=?");
+    params.push(fPlatform);
+  }
+  if (fLanguage === "未分类") {
+    where.push("COALESCE(a.language,'')=''");
+  } else if (fLanguage) {
+    where.push("a.language=?");
+    params.push(fLanguage);
+  }
+  const effectiveMachineSql =
+    "COALESCE(NULLIF(TRIM(CASE WHEN a.platform='facebook_profile' THEN COALESCE(NULLIF(a.assigned_machine,''), a.machine) ELSE a.machine END),''),'')";
+  if (fMachine === "未绑定") {
+    where.push(`${effectiveMachineSql}=''`);
+  } else if (fMachine) {
+    where.push(`${effectiveMachineSql}=?`);
+    params.push(fMachine);
+  }
+  const whereSql = where.join(" AND ");
+  const countRow = await env.DB.prepare(`SELECT COUNT(*) AS c FROM accounts a WHERE ${whereSql}`)
+    .bind(...params)
+    .first<{ c: number }>();
+  const filteredTotal = Number(countRow?.c ?? 0);
+  const totalPages = Math.max(1, Math.ceil(filteredTotal / PAGE_SIZE));
+  const currentPage = Math.min(requestedPage, totalPages);
   const rows = await env.DB.prepare(
     "SELECT a.*, (SELECT COUNT(*) FROM clicks k JOIN links l ON k.link_id=l.id WHERE l.account_id=a.id) AS clicks," +
       " (SELECT COUNT(*) FROM posts p WHERE p.account_id=a.id AND p.status='published') AS published" +
-      " FROM accounts a WHERE a.user_id=? AND a.platform IN ('facebook','facebook_profile')" +
+      ` FROM accounts a WHERE ${whereSql}` +
       " ORDER BY CASE COALESCE(a.status,'')" +
       " WHEN 'active' THEN 0 WHEN 'manual' THEN 1 WHEN 'login_required' THEN 2" +
       " WHEN 'checkpoint' THEN 3 WHEN 'pending' THEN 4 WHEN 'disabled' THEN 5" +
       " WHEN 'inactive' THEN 6 WHEN 'invalid' THEN 7 ELSE 8 END," +
-      " a.created_at DESC, a.id DESC",
+      " a.created_at DESC, a.id DESC LIMIT ? OFFSET ?",
   )
-    .bind(user.id)
+    .bind(...params, PAGE_SIZE, (currentPage - 1) * PAGE_SIZE)
     .all<Account & { clicks: number; published: number }>();
   const credRows = await env.DB.prepare(
     "SELECT account_id,fb_uid,email,verify_state,verify_note,cred_updated_at" +
@@ -1050,18 +1110,46 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
   const opsMap = new Map(opsRows.results.map((row) => [row.account_id, row]));
   const pagesByOwner = new Map<number, number>();
   const nameById = new Map<number, string>();
-  for (const row of rows.results) {
+  // 关联展示需要全量账号映射，不能用当前分页/筛选后的行，否则跨页时所属个人号会显示未关联。
+  const allAccounts = await env.DB.prepare(
+    "SELECT id,name,platform,source_account_id,machine,assigned_machine FROM accounts" +
+      " WHERE user_id=? AND platform IN ('facebook','facebook_profile')",
+  )
+    .bind(user.id)
+    .all<{
+      id: number;
+      name: string;
+      platform: string;
+      source_account_id: number | null;
+      machine: string | null;
+      assigned_machine: string | null;
+    }>();
+  const accountMachineSet = new Set<string>();
+  for (const row of allAccounts.results) {
     nameById.set(row.id, row.name);
     const ownerId = Number(row.source_account_id || 0);
     if (row.platform !== "facebook_profile" && ownerId) {
       pagesByOwner.set(ownerId, (pagesByOwner.get(ownerId) ?? 0) + 1);
     }
+    const shown =
+      row.platform === "facebook_profile"
+        ? (row.assigned_machine || row.machine || "").trim()
+        : (row.machine || "").trim();
+    if (shown) accountMachineSet.add(shown);
   }
-  const profCount = rows.results.filter((r) => r.platform === "facebook_profile").length;
-  const pageCount = rows.results.filter((r) => r.platform !== "facebook_profile").length;
-  const linkedCount = rows.results.filter(
-    (r) => r.platform !== "facebook_profile" && Number(r.source_account_id || 0) > 0,
-  ).length;
+  const accountMachines = [...accountMachineSet].sort((a, b) => a.localeCompare(b));
+  const summaryRow = await env.DB.prepare(
+    "SELECT" +
+      " SUM(CASE WHEN platform='facebook_profile' THEN 1 ELSE 0 END) AS prof_count," +
+      " SUM(CASE WHEN platform='facebook' THEN 1 ELSE 0 END) AS page_count," +
+      " SUM(CASE WHEN platform='facebook' AND COALESCE(source_account_id,0)>0 THEN 1 ELSE 0 END) AS linked_count" +
+      " FROM accounts WHERE user_id=?",
+  )
+    .bind(user.id)
+    .first<{ prof_count: number | null; page_count: number | null; linked_count: number | null }>();
+  const profCount = Number(summaryRow?.prof_count ?? 0);
+  const pageCount = Number(summaryRow?.page_count ?? 0);
+  const linkedCount = Number(summaryRow?.linked_count ?? 0);
   const machineRows = await env.DB.prepare(
     "SELECT machine FROM clients WHERE user_id=? ORDER BY machine",
   )
@@ -1228,6 +1316,89 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
     })
     .join("");
 
+  const hasFilter = Boolean(q || fStatus || fPlatform || fLanguage || fMachine);
+  const statusOptions: Array<[string, string]> = [
+    ["active", "启用"],
+    ["pending", "待下发"],
+    ["provisioning", "下发中"],
+    ["manual", "待人工处理"],
+    ["disabled", "已停用"],
+    ["inactive", "已停用"],
+    ["login_required", "登录失效"],
+    ["checkpoint", "需验证"],
+    ["invalid", "失效"],
+  ];
+  const selectOptions = (pairs: Array<[string, string]>, selected: string) =>
+    pairs
+      .map(
+        ([value, label]) =>
+          `<option value="${e(value)}"${value === selected ? " selected" : ""}>${e(label)}</option>`,
+      )
+      .join("");
+  const machinePairs: Array<[string, string]> = [["", "全部机器"]];
+  for (const m of accountMachines) machinePairs.push([m, m]);
+  machinePairs.push(["未绑定", "未绑定"]);
+  if (fMachine && fMachine !== "未绑定" && !accountMachines.includes(fMachine)) {
+    machinePairs.push([fMachine, fMachine]);
+  }
+  const filterForm = `
+<form method="get" action="/accounts" class="card" style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;padding:12px 14px;margin-bottom:10px">
+  <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted);min-width:220px;flex:1">关键词
+    <input name="q" value="${e(q)}" placeholder="名称 / 账号 / 链接 / ID" style="width:100%">
+  </label>
+  <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)">状态
+    <select name="status" style="width:auto">${selectOptions([["", "全部状态"], ...statusOptions], fStatus)}</select>
+  </label>
+  <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)">类型
+    <select name="platform" style="width:auto">${selectOptions([["", "全部类型"], ["facebook", "公共主页"], ["facebook_profile", "个人账号"]], fPlatform)}</select>
+  </label>
+  <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)">语言
+    <select name="language" style="width:auto">${selectOptions([["", "全部语言"], ["未分类", "未分类（不限）"], ...PAGE_LANGUAGE_OPTIONS.map((l): [string, string] => [l, l])], fLanguage)}</select>
+  </label>
+  <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)">机器
+    <select name="machine" style="width:auto">${selectOptions(machinePairs, fMachine)}</select>
+  </label>
+  <button class="btn primary" type="submit">查询</button>
+  ${hasFilter ? '<a class="btn" href="/accounts">重置</a>' : ""}
+</form>`;
+  const listUrl = (pageNo: number) => {
+    const sp = new URLSearchParams();
+    if (q) sp.set("q", q);
+    if (fStatus) sp.set("status", fStatus);
+    if (fPlatform) sp.set("platform", fPlatform);
+    if (fLanguage) sp.set("language", fLanguage);
+    if (fMachine) sp.set("machine", fMachine);
+    if (pageNo > 1) sp.set("page", String(pageNo));
+    const query = sp.toString();
+    return `/accounts${query ? `?${query}` : ""}`;
+  };
+  const pageLink = (pageNo: number, label = String(pageNo)) =>
+    `<a class="btn sm" style="${
+      pageNo === currentPage ? "background:var(--gold);color:#1a1206;border-color:var(--gold)" : ""
+    }" href="${e(listUrl(pageNo))}">${e(label)}</a>`;
+  const pagerParts: string[] = [];
+  if (totalPages > 1) {
+    if (currentPage > 1) pagerParts.push(pageLink(currentPage - 1, "上一页"));
+    const start = Math.max(1, currentPage - 2);
+    const end = Math.min(totalPages, currentPage + 2);
+    if (start > 1) {
+      pagerParts.push(pageLink(1));
+      if (start > 2) pagerParts.push('<span class="muted">…</span>');
+    }
+    for (let i = start; i <= end; i++) pagerParts.push(pageLink(i));
+    if (end < totalPages) {
+      if (end < totalPages - 1) pagerParts.push('<span class="muted">…</span>');
+      pagerParts.push(pageLink(totalPages));
+    }
+    if (currentPage < totalPages) pagerParts.push(pageLink(currentPage + 1, "下一页"));
+  }
+  const listSummary =
+    `<div class="muted" style="font-size:12px">共 ${filteredTotal} 条` +
+    `${hasFilter ? `（全部 ${profCount + pageCount} 条）` : ""} · 第 ${currentPage}/${totalPages} 页</div>` +
+    (pagerParts.length
+      ? `<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">${pagerParts.join("")}</div>`
+      : "");
+
   const body = `
 <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:4px">
   <h1>主页账号</h1>
@@ -1235,10 +1406,13 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
 </div>
 <div class="sub">个人账号 ${profCount} 个 · 公共主页 ${pageCount} 个 · 已关联所属个人号 ${linkedCount}/${pageCount}。服务端导入的 FB 账号会加密保存并自动下发给在线客户端校验 Cookie、登记主页；校验失败或登录异常会转为「待人工处理」并停止分发。公共主页仍由绑定机器的客户端浏览器自动发布；个人账号只用于创建公共主页，不参与发布。每个账号 1 条独立短链，点击自动归因。</div>
 ${msg ? `<div class="banner"><div><strong>${e(msg)}</strong></div></div>` : ""}
+${filterForm}
+<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">${listSummary}</div>
 <div class="card nopad">
 <table><thead><tr><th>平台</th><th>类型 / 关联</th><th>主页</th><th>语言</th><th>机器</th><th>凭证 / 分发</th><th>链接</th><th>已发布</th><th>点击</th><th>状态</th><th>操作</th></tr></thead>
-<tbody>${trs || '<tr><td colspan="11" class="muted">还没有主页账号。可以点右上角「导入 FB 账号」从服务端导入，或在客户端登录后同步上报。</td></tr>'}</tbody></table>
+<tbody>${trs || `<tr><td colspan="11" class="muted">${hasFilter ? "没有符合筛选条件的主页账号。" : "还没有主页账号。可以点右上角「导入 FB 账号」从服务端导入，或在客户端登录后同步上报。"}</td></tr>`}</tbody></table>
 </div>
+<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px">${listSummary}</div>
 `;
   return page("主页账号", "/accounts", body, user);
 }
