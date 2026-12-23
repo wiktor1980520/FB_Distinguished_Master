@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.28"
+CLIENT_VERSION = "2026-12-22.29"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -1501,7 +1501,11 @@ def fb_launch_options(key, headless: bool = False, fp: dict | None = None) -> tu
         "extra_http_headers": {
             "Accept-Language": f"{fp['locale']},en;q=0.9",
         },
-        "args": ["--disable-blink-features=AutomationControlled"],
+        "args": [
+            "--disable-blink-features=AutomationControlled",
+            # 自动拒绝通知/摄像头/麦克风权限气泡，避免遮挡页面元素
+            "--deny-permission-prompts",
+        ],
     }
     script = _FP_JS_TEMPLATE.replace("__FP__", json.dumps(fp, ensure_ascii=False))
     return opts, script
@@ -1550,6 +1554,80 @@ def apply_fb_english(ctx) -> None:
         pass
 
 
+def fb_guard_page(page) -> None:
+    """给页面挂载原生弹窗自动确认，避免 JS alert/confirm 让 Playwright 调用一直挂起。"""
+    try:
+        if getattr(page, "_fb_dialog_hook", False):
+            return
+        setattr(page, "_fb_dialog_hook", True)
+
+        def _accept(dialog):
+            try:
+                dialog.accept()
+            except Exception:
+                pass
+
+        page.on("dialog", _accept)
+    except Exception:
+        pass
+
+
+def fb_deny_permissions(ctx) -> int:
+    """通过 CDP 预先拒绝通知/摄像头/麦克风权限，防止浏览器权限气泡遮挡页面操作。"""
+    if ctx is None:
+        return 0
+    browser = getattr(ctx, "browser", None)
+    session = None
+    try:
+        if browser is not None:
+            try:
+                session = browser.new_browser_cdp_session()
+            except Exception:
+                session = None
+        if session is None:
+            try:
+                pages = list(getattr(ctx, "pages", []) or [])
+                if pages:
+                    session = ctx.new_cdp_session(pages[0])
+            except Exception:
+                session = None
+        if session is None:
+            return 0
+        sent = 0
+        for name in ("notifications", "camera", "microphone"):
+            try:
+                session.send(
+                    "Browser.setPermission",
+                    {"permission": {"name": name, "setting": "denied"}},
+                )
+                sent += 1
+            except Exception:
+                pass
+        try:
+            session.detach()
+        except Exception:
+            pass
+        return sent
+    except Exception:
+        return 0
+
+
+def fb_install_context_guards(ctx) -> None:
+    """浏览器上下文启动后统一挂原生弹窗处理和权限预拒，覆盖后续新开的所有页面。"""
+    try:
+        if not getattr(ctx, "_fb_guard_installed", False):
+            setattr(ctx, "_fb_guard_installed", True)
+            for pg in list(getattr(ctx, "pages", []) or []):
+                fb_guard_page(pg)
+            try:
+                ctx.on("page", fb_guard_page)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    fb_deny_permissions(ctx)
+
+
 def launch_fb_context(p, env_dir, key, headless: bool = False):
     """以环境唯一指纹启动 FB 持久化浏览器；受管环境启动前先申请全平台租约。"""
     env_dir = Path(env_dir)
@@ -1568,6 +1646,10 @@ def launch_fb_context(p, env_dir, key, headless: bool = False):
     except Exception:
         pass
     apply_fb_english(ctx)
+    try:
+        fb_install_context_guards(ctx)
+    except Exception:
+        pass
     if lease:
         state = {"released": False}
 
@@ -8378,9 +8460,13 @@ class App:
                         # 发布后已跳到 Reel 永久链接，直接算成功，避免误判为失败后重复发布
                         post_url = self._last_reel_url
                     elif marker and not self._verify_reel_post(page, page_url, marker):
-                        raise RuntimeError(
-                            "Reel 已提交，但主页上找不到它，可能仍在处理或被拦截"
+                        # 对话框已正常关闭说明提交成功；列表校验可能因 Reels 卡片延迟/懒加载漏检，
+                        # 不再误判失败导致恢复后重复发布，链接留给后续回补任务抓取
+                        self.log(
+                            "[工作流] Reel 已提交，但暂未在主页列表定位到（可能仍在处理），"
+                            "按已提交记录并稍后自动回补链接"
                         )
+                        post_url = ""
                     else:
                         post_url = self._last_reel_url or self._capture_post_url(page, page_url, marker)
                 else:
@@ -11214,9 +11300,10 @@ class App:
                                 post_url = self._last_reel_url
                                 self.log("[FB] 已确认 Reel 发布成功（已跳转到帖子页）")
                             elif marker and not self._verify_reel_post(page, account_url, marker):
-                                raise RuntimeError(
-                                    f"Reel 已提交，但主页上找不到它（{marker[:20]}…），"
-                                    "可能仍在处理或被拦截，请稍后刷新查看"
+                                post_url = ""
+                                self.log(
+                                    "[FB] Reel 已提交，但暂未在主页列表定位到（可能仍在处理），"
+                                    "按已提交记录并稍后回补链接"
                                 )
                             else:
                                 self.log("[FB] 已确认 Reel 出现在主页")
@@ -11715,7 +11802,17 @@ class App:
         sep = "&" if "?" in account_url else "?"
         page.goto(fb_english_url(f"{account_url}{sep}sk=reels_tab"), wait_until="domcontentloaded",
                   timeout=60000)
-        page.wait_for_timeout(6000)
+        # 不再固定等 6 秒：页面正文渲染出来就继续，后续入口查找自带滚动等待
+        page.wait_for_timeout(1800)
+        for _ in range(8):
+            if self._fb_auth_problem(page):
+                break
+            try:
+                if len(page.inner_text("body") or "") > 500:
+                    break
+            except Exception:
+                pass
+            page.wait_for_timeout(1000)
         auth_problem = self._fb_auth_problem(page)
         if auth_problem:
             raise RuntimeError(
@@ -11856,8 +11953,8 @@ class App:
                 f"[FB] 当前 FB 带宽约 {self._speed_mbps:.1f} Mbps，视频上传较慢，"
                 "已自动延长等待时间（最长约 8 分钟）"
             )
-        # 上传后先给 FB 留出转码时间：慢网络按 12 秒/MB 估算，快网络 3 秒/MB
-        page.wait_for_timeout(min(180000, max(15000, size_mb * (12000 if slow else 3000))))
+        # 不再按体积盲等几十秒：下面轮询「繼續 / 下一頁」变为可用（上传/转码完成前按钮保持禁用）
+        page.wait_for_timeout(2500)
 
         # 「下一頁 / Next」在上传完成前一直是禁用状态，慢网络要等更久
         wait_sec = 420 if slow else 240
@@ -11869,6 +11966,18 @@ class App:
             note_at = 0.0
             while time.time() < deadline:
                 dlg = page.locator('div[role="dialog"]').last
+                try:
+                    dlg_text = dlg.inner_text()
+                except Exception:
+                    dlg_text = ""
+                low_dlg = dlg_text.lower()
+                for err_marker in (
+                    "处理申请时遇到问题", "處理申請時遇到問題", "something went wrong",
+                    "无法处理你的", "無法處理你的", "上传失败", "上傳失敗", "upload failed",
+                ):
+                    if err_marker.lower() in low_dlg:
+                        snippet = re.sub(r"\s+", " ", dlg_text)[:120]
+                        raise RuntimeError(f"Facebook 上传/处理 Reel 出错：{snippet}")
                 for text in next_labels:
                     try:
                         cand = dlg.get_by_role("button", name=text)
@@ -11910,7 +12019,16 @@ class App:
                 )
             next_btn.click(timeout=20000)
             self.log(f"[FB] Reel 步骤 {step}/2 完成")
-            page.wait_for_timeout(6000)
+            if step == 1:
+                page.wait_for_timeout(2000)
+            else:
+                # 等编辑框真正出现再填文案，快网络省掉固定等待、慢网络也不漏文案
+                for _ in range(12):
+                    page.wait_for_timeout(1500)
+                    if self._first_visible(
+                        page, ['div[role="dialog"] div[contenteditable="true"]']
+                    ) is not None:
+                        break
 
         editor = self._first_visible(page, [
             'div[role="dialog"] div[contenteditable="true"]',
@@ -11953,14 +12071,21 @@ class App:
             self.log(f"[FB] 点击按钮：{(post_btn.inner_text() or '').strip()[:20]}")
         except Exception:
             pass
-        post_btn.click(timeout=20000)
-        self._dismiss_publish_promo(page)
         try:
-            post_btn.wait_for(state="hidden", timeout=120000)
+            post_btn.scroll_into_view_if_needed(timeout=5000)
         except Exception:
-            raise RuntimeError("Reel 发布后窗口未关闭，可能被风控拦截")
+            pass
+        try:
+            post_btn.click(timeout=20000)
+        except Exception:
+            try:
+                post_btn.evaluate("el => el.click()")
+                self.log("[FB] 发布按钮常规点击失败，已改用元素级点击")
+            except Exception as exc:
+                raise RuntimeError(f"Reel 发布按钮点击失败：{exc}")
+        self._wait_reel_submit_result(page, post_btn)
         self._dismiss_publish_promo(page)
-        page.wait_for_timeout(3000)
+        page.wait_for_timeout(1800)
         # 发布成功后 FB 常会跳到该 Reel 的永久链接；新版有时弹出成功提示框，
         # 轮询页面地址和弹窗内链接 8 秒，尽量在建页/发布当次就拿到永久链接。
         self._last_reel_url = ""
@@ -12044,9 +12169,108 @@ class App:
                 tokens.append(cleaned[:24])
         return "|".join(tokens)[:80]
 
+    @staticmethod
+    def _visible_dialog_texts(page, limit: int = 3) -> list[str]:
+        texts: list[str] = []
+        try:
+            dlgs = page.locator('div[role="dialog"]')
+            for i in range(min(dlgs.count(), limit)):
+                d = dlgs.nth(i)
+                try:
+                    if d.is_visible():
+                        texts.append(d.inner_text() or "")
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return texts
+
+    @staticmethod
+    def _close_alert_dialog(page) -> None:
+        for label in ("关闭", "關閉", "Close", "确定", "確定", "OK"):
+            try:
+                btn = page.get_by_role(
+                    "button", name=re.compile(rf"^\s*{re.escape(label)}\s*$", re.I)
+                )
+                for i in range(min(btn.count(), 4)):
+                    item = btn.nth(i)
+                    if item.is_visible():
+                        item.click(timeout=3000)
+                        page.wait_for_timeout(500)
+                        return
+            except Exception:
+                continue
+
+    def _reel_submit_failure_text(self, page) -> str:
+        """识别 Facebook 发布后的失败/拦截提示，避免只等到超时才发现没发成功。"""
+        texts = self._visible_dialog_texts(page)
+        if not texts:
+            try:
+                texts = [page.inner_text("body") or ""]
+            except Exception:
+                texts = []
+        markers = (
+            "无法处理你的 Reel",
+            "無法處理你的 Reel",
+            "以下 Reels 未处理",
+            "以下 Reels 未處理",
+            "Unable to process your Reel",
+            "We couldn't process your Reel",
+            "Couldn't post",
+            "Something went wrong",
+            "出了点问题",
+            "无法发布",
+            "無法發佈",
+            "上传失败",
+            "上傳失敗",
+        )
+        for raw in texts:
+            t = re.sub(r"\s+", " ", raw or "")
+            low = t.lower()
+            for marker in markers:
+                if marker.lower() in low:
+                    idx = low.find(marker.lower())
+                    return t[max(0, idx - 20): idx + 160]
+        return ""
+
+    def _wait_reel_submit_result(self, page, post_btn, timeout_sec: int = 120) -> None:
+        """点发布后等待窗口关闭；识别失败弹框，长时间无反应时补点一次。"""
+        started = time.time()
+        deadline = started + timeout_sec
+        click_at = started
+        retried = False
+        while time.time() < deadline:
+            fail_text = self._reel_submit_failure_text(page)
+            if fail_text:
+                self._close_alert_dialog(page)
+                raise RuntimeError(f"Facebook 未处理该 Reel：{fail_text[:160]}")
+            try:
+                visible = post_btn.is_visible()
+            except Exception:
+                visible = False
+            if not visible:
+                return
+            try:
+                if page.locator('div[role="dialog"]').count() == 0:
+                    return
+            except Exception:
+                return
+            if not retried and time.time() - click_at >= 30:
+                if self._is_enabled(post_btn):
+                    try:
+                        post_btn.scroll_into_view_if_needed(timeout=3000)
+                        post_btn.click(timeout=8000)
+                        retried = True
+                        click_at = time.time()
+                        self.log("[FB] 发布按钮 30 秒无响应，已补点一次…")
+                    except Exception:
+                        pass
+            page.wait_for_timeout(1500)
+        raise RuntimeError("Reel 发布后窗口未关闭，可能被风控拦截或网络超时")
+
     def _verify_reel_post(self, page, account_url: str, marker: str) -> bool:
-        """Reel 提交后需要处理时间：先看本页，再轮询 Reels 标签页新增卡片，最后回主页确认。"""
-        for _ in range(3):
+        """Reel 提交后：短轮询当前页，再在 Reels 标签页原地轮询新增卡片（减少刷新），最后回主页兜底。"""
+        for attempt in range(4):
             try:
                 body = page.inner_text("body")
                 if App._marker_in_text(marker, body):
@@ -12057,7 +12281,8 @@ class App:
                     return True
             except Exception:
                 pass
-            page.wait_for_timeout(5000)
+            if attempt < 3:
+                page.wait_for_timeout(1500)
         if not account_url:
             return True
         before = getattr(self, "_reel_before_links", None)
@@ -12067,21 +12292,23 @@ class App:
             targets.append(account_url.rstrip("/") + "/reels/")
         # 新版主页提交后停留在 Reels 页，新 Reel 以宫格卡片出现且卡片不一定带文案；
         # 对比提交前后的 Reel 链接，出现新链接即确认发布成功并顺手拿到永久链接。
-        for target in targets:
-            for attempt in range(6):
+        for idx, target in enumerate(targets):
+            try:
+                page.goto(fb_english_url(target), wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(2200)
+            except Exception:
+                continue
+            budget = 14 if idx == 0 else 7
+            reloaded = False
+            for attempt in range(budget):
                 try:
-                    page.goto(fb_english_url(target), wait_until="domcontentloaded", timeout=60000)
-                    page.wait_for_timeout(5000)
-                    for _ in range(2):
-                        page.mouse.wheel(0, 1400)
-                        page.wait_for_timeout(1500)
+                    body = page.inner_text("body")
+                except Exception:
+                    body = ""
+                if marker and App._marker_in_text(marker, body):
+                    return True
+                if before is not None:
                     try:
-                        body = page.inner_text("body")
-                    except Exception:
-                        body = ""
-                    if marker and App._marker_in_text(marker, body):
-                        return True
-                    if before is not None:
                         links = page.evaluate(
                             """() => {
                               const norm = (h) => {
@@ -12105,10 +12332,22 @@ class App:
                             self._last_reel_url = fresh[0]
                             self.log(f"[FB] Reels 标签页已出现新 Reel：{fresh[0][:120]}")
                             return True
-                except Exception:
-                    pass
-                page.wait_for_timeout(7000)
-        return self._verify_post_visible(page, account_url, marker, attempts=6)
+                    except Exception:
+                        pass
+                if attempt and attempt % 4 == 0:
+                    try:
+                        page.mouse.wheel(0, 1400)
+                    except Exception:
+                        pass
+                if idx == 0 and attempt == 7 and not reloaded:
+                    reloaded = True
+                    try:
+                        page.reload(wait_until="domcontentloaded", timeout=60000)
+                        page.wait_for_timeout(2000)
+                    except Exception:
+                        pass
+                page.wait_for_timeout(2500)
+        return self._verify_post_visible(page, account_url, marker, attempts=2)
 
     def _fb_post_one(self, page, post: dict, video: Path | None) -> None:
         target = post.get("account_page_url") or "https://www.facebook.com/"
