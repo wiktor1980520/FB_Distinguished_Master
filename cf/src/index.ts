@@ -2199,6 +2199,19 @@ app.get("/api/agent/jobs", async (c) => {
   const batches: Array<Record<string, unknown>> = [];
   const batchClaimedAccounts = new Set<number>();
   if (batchMode) {
+    // 批量账号的每日配额按「计划所在市场日」统计，避免跨北京时间零点的 3 集被拆成两批
+    const publishedMarketRows = await db
+      .prepare(
+        "SELECT a.id AS account_id, pl.scheduled_at," +
+          " COALESCE(t.timezone,ap.timezone,'Asia/Shanghai') AS plan_tz" +
+          " FROM posts p JOIN plans pl ON p.plan_id=pl.id JOIN accounts a ON p.account_id=a.id" +
+          " LEFT JOIN account_plans ap ON ap.account_id=a.id AND ap.user_id=p.user_id" +
+          " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
+          " WHERE p.user_id=? AND a.machine=? AND p.status='published' AND pl.scheduled_at>=?" +
+          " LIMIT 500",
+      )
+      .bind(user.id, machine, tsPlusMinutes(-3 * 1440))
+      .all<{ account_id: number; scheduled_at: string; plan_tz: string }>();
     const batchRows = await db
       .prepare(
         "SELECT p.id, p.plan_id, p.episode_id, p.platform, p.part, p.caption, p.first_comment, p.link_url," +
@@ -2274,8 +2287,12 @@ app.get("/api/agent/jobs", async (c) => {
       const key = `${accountId}:${trigger.episode_id}`;
       const group = groups.get(key) || [];
       if (!group.length || Number(group[0].id) !== Number(trigger.id)) continue;
-      const publishedToday = publishedTodayMap.get(accountId) || 0;
-      const remaining = Math.max(0, Math.min(planCap, daily) - publishedToday);
+      const publishedInMarketDay = publishedMarketRows.results.filter(
+        (r) =>
+          Number(r.account_id) === accountId &&
+          beijingToMarketDate(r.scheduled_at, r.plan_tz) === target,
+      ).length;
+      const remaining = Math.max(0, Math.min(planCap, daily) - publishedInMarketDay);
       if (remaining < 2) continue;
       const chosen = group.slice(0, Math.min(3, remaining));
       if (chosen.length < 2) continue;

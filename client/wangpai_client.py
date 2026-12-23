@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.30"
+CLIENT_VERSION = "2026-12-22.31"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -8913,13 +8913,16 @@ class App:
                 continue
 
     def _mbs_open_composer(self, ctx, page, asset_id: str, log) -> bool:
-        try:
-            ctx.add_cookies([
-                {"name": "locale", "value": "zh_CN", "domain": ".facebook.com", "path": "/"},
-                {"name": "locale", "value": "zh_CN", "domain": ".business.facebook.com", "path": "/"},
-            ])
-        except Exception:
-            pass
+        # Meta Business Suite 批量上传页按中文界面定位（参考实现已验证）；逐条写入避免一条失败影响全部
+        for cookie in (
+            {"name": "locale", "value": "zh_CN", "domain": ".facebook.com", "path": "/"},
+            {"name": "locale", "value": "zh_CN", "domain": ".business.facebook.com", "path": "/"},
+            {"name": "locale", "value": "zh_CN", "domain": "business.facebook.com", "path": "/"},
+        ):
+            try:
+                ctx.add_cookies([cookie])
+            except Exception:
+                pass
         url = (
             f"https://business.facebook.com/latest/bulk_upload_composer"
             f"?asset_id={asset_id}&locale=zh_CN"
