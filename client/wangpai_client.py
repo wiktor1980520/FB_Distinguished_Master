@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.34"
+CLIENT_VERSION = "2026-12-22.35"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -8304,7 +8304,6 @@ class App:
                     else:
                         self.set_status("填写主页信息")
                         self._fill_page_name(page, name)
-                        self._pick_page_category(page, category)
                         if bio:
                             self._fill_page_bio(page, bio)
                         page.wait_for_timeout(800)
@@ -11748,11 +11747,10 @@ class App:
 
                 self.set_status("填写主页信息")
                 self._fill_page_name(page, name)
-                self._pick_page_category(page, category)
                 if bio:
                     self._fill_page_bio(page, bio)
                 page.wait_for_timeout(800)
-                self._click_create_page(page, bio=bio, category=category)
+                self._click_create_page(page, bio=bio, category=category, name=name)
                 self.log("[FB] 已点击创建，等待结果；如出现验证码/身份确认，请在浏览器完成。")
                 created = self._wait_page_created(page, name, before_links, timeout=600)
             except Exception as exc:
@@ -12519,112 +12517,188 @@ class App:
             'input[role="combobox"]',
         ])
 
-    def _pick_page_category(self, page, category: str) -> None:
-        """选择主页类别：优先在搜索下拉里点文字匹配项；再试热门类别按钮/菜单项。"""
+    _PAGE_CATEGORY_LABELS = (
+        "Reels creator", "Reel creator", "Reels 創作者", "Reels 创作者",
+        "Entertainment", "娛樂", "娱乐", "Digital creator", "數碼創作者", "数字创作者",
+    )
+
+    def _page_category_selected(self, page, category: str = "") -> bool:
+        """判断类别是否已选中：兼容“选中后输入框仍为空、类别以标签展示”的新版表单。"""
+        labels = list(self._PAGE_CATEGORY_LABELS)
+        if category:
+            labels.insert(0, str(category))
+        js = r"""(labels) => {
+          const S = (el) => (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+          const vis = (el) => {
+            if (!el || !el.getBoundingClientRect) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            const st = getComputedStyle(el);
+            return st.visibility !== 'hidden' && st.display !== 'none' && parseFloat(st.opacity || '1') > 0.05;
+          };
+          const norms = labels.map(x => String(x || '').replace(/\s+/g, ' ').trim().toLowerCase())
+            .filter(Boolean);
+          const match = (t) => {
+            const v = String(t || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            if (!v || v.length > 90) return false;
+            return norms.some(L => v === L || (v.includes(L) && v.length <= L.length + 12));
+          };
+          const listOpen = [...document.querySelectorAll('[role="listbox"],[role="option"]')].some(vis);
+          const inputs = [...document.querySelectorAll(
+            'input[placeholder*="earch categor" i],input[placeholder*="搜尋類別"],input[placeholder*="搜索类别"],' +
+            'input[aria-label*="类别" i],input[aria-label*="類別" i],input[aria-label*="Category" i],' +
+            'input[role="combobox"],div[role="combobox"] input')].filter(vis);
+          const input = inputs[0] || null;
+          if (input) {
+            const val = (input.value || '').trim();
+            if (val && match(val) && !listOpen) return {selected: true, reason: 'input-value'};
+            // 选中后类别常显示为输入框附近的标签/按钮，而不是填回 input
+            let p = input.parentElement;
+            for (let d = 0; d < 6 && p; d++, p = p.parentElement) {
+              const items = [...p.querySelectorAll('span,div,button,a,strong')].filter(el =>
+                vis(el) && ![...el.children].some(c => S(c).length > 0) &&
+                !el.closest('[role="listbox"],[role="option"],[role="menu"]'));
+              for (const el of items) {
+                if (match(S(el))) return {selected: true, reason: 'chip'};
+                const al = el.getAttribute('aria-label') || '';
+                if (al && match(al)) return {selected: true, reason: 'aria-label'};
+              }
+              if (p.getAttribute && p.getAttribute('role') === 'dialog') break;
+            }
+          }
+          const checked = [...document.querySelectorAll(
+            '[aria-selected="true"],[aria-checked="true"]')].filter(vis);
+          if (checked.some(el => match(S(el)) || match(el.getAttribute('aria-label') || '')))
+            return {selected: true, reason: 'aria-checked'};
+          return {selected: false, reason: 'none'};
+        }"""
+        try:
+            info = page.evaluate(js, labels) or {}
+        except Exception:
+            return False
+        return bool(info.get("selected"))
+
+    def _pick_page_category(self, page, category: str) -> bool:
+        """选择主页类别；返回是否已选中/已点击匹配项，成功一次后调用方不再重复尝试。"""
+        if self._page_category_selected(page, category):
+            self.log("[FB] 类别已处于选中状态，跳过重复选择")
+            return True
         loc = self._find_category_input(page)
         if loc is None:
             self.log("[FB] 未找到类别搜索框，稍后可在浏览器手动选择")
-            return
+            return False
         candidates = [
             category,
-            "Reels 創作者", "Reels 创作者", "Reel creator", "Reels creator", "Reels",
-            "Nhà sáng tạo Reels", "Người sáng tạo Reels",
-            "娛樂", "娱乐", "Entertainment", "Giải trí",
-            "數碼創作者", "数字创作者", "Digital creator", "Người sáng tạo kỹ thuật số",
+            "Reels creator", "Reel creator", "Reels 創作者", "Reels 创作者", "Reels",
+            "Entertainment", "娛樂", "娱乐", "Giải trí",
+            "Digital creator", "數碼創作者", "数字创作者", "Nhà sáng tạo Reels",
+            "Người sáng tạo kỹ thuật số",
         ]
 
         def click_matching_option(label: str) -> bool:
-            """只点文字匹配的选项；没有匹配就不点，避免选成别的类别。"""
-            try:
-                options = page.locator('[role="option"]')
-                n = options.count()
-                for i in range(min(n, 12)):
-                    opt = options.nth(i)
-                    try:
-                        if not opt.is_visible():
+            """只点文字匹配的选项；用鼠标坐标/JS 兜底，避免 locator.click 被浮层挡住超时。"""
+            selectors = (
+                '[role="option"]',
+                'div[role="listbox"] [role="option"]',
+                'ul[role="listbox"] li',
+                '[role="listbox"] [role="button"]',
+            )
+            for sel in selectors:
+                try:
+                    options = page.locator(sel)
+                    n = min(options.count(), 12)
+                    for i in range(n):
+                        opt = options.nth(i)
+                        try:
+                            if not opt.is_visible():
+                                continue
+                            txt = (opt.inner_text() or "").strip()
+                            if not txt or label.lower() not in txt.lower():
+                                continue
+                            if self._robust_click(page, opt, timeout=3000):
+                                return True
+                        except Exception:
                             continue
-                        txt = (opt.inner_text() or "").strip()
-                        if txt and label.lower() in txt.lower():
-                            opt.click(timeout=3000)
-                            return True
-                    except Exception:
-                        continue
-            except Exception:
-                pass
-            try:
-                box = page.locator('div[role="listbox"]').first
-                if box.count() and box.is_visible():
-                    item = box.get_by_text(re.compile(re.escape(label), re.I)).first
-                    if item.count() and item.is_visible():
-                        item.click(timeout=3000)
-                        return True
-            except Exception:
-                pass
-            try:
-                item = page.get_by_role("menuitem", name=re.compile(re.escape(label), re.I)).first
-                if item.count() and item.is_visible():
-                    item.click(timeout=3000)
-                    return True
-            except Exception:
-                pass
+                except Exception:
+                    continue
             return False
 
         seen = set()
-        for label in candidates:
-            label = (label or "").strip()
+        for idx, raw_label in enumerate(candidates):
+            label = (raw_label or "").strip()
             if not label or label in seen:
                 continue
             seen.add(label)
+            # 只对主类别做完整候选尝试；英文界面下前几个候选应很快命中
             try:
-                loc.click()
+                loc.click(timeout=3000)
             except Exception:
-                pass
+                self._robust_click(page, loc, timeout=2500)
             try:
                 page.keyboard.press("Control+A")
                 page.keyboard.press("Backspace")
-            except Exception:
-                pass
-            try:
                 loc.fill("")
             except Exception:
                 pass
             try:
-                page.keyboard.type(label, delay=60)
+                loc.fill(label)
             except Exception:
-                continue
+                try:
+                    page.keyboard.type(label, delay=45)
+                except Exception:
+                    continue
             picked = False
-            for _ in range(5):  # 等下拉结果渲染，最长约 3 秒
-                page.wait_for_timeout(600)
+            for _ in range(5):  # 等下拉结果渲染，单候选最多约 2.5 秒
+                page.wait_for_timeout(500)
                 if click_matching_option(label):
                     picked = True
                     break
             if picked:
                 page.wait_for_timeout(900)
-                self.log(f"[FB] 已选择类别：{label}")
-                return
+                selected = self._page_category_selected(page, category)
+                if selected:
+                    self.log(f"[FB] 已选择类别：{label}")
+                else:
+                    # 已点到匹配项：不再换别的候选反复清空/重输，后续交给校验/人工补选
+                    self.log(f"[FB] 已点击匹配类别选项：{label}，停止重复尝试")
+                return True
+            # 有精确匹配选项但点击失败时，用键盘回车兜底再核对
             try:
-                page.keyboard.press("Escape")
-                page.wait_for_timeout(250)
+                page.keyboard.press("Enter")
+                page.wait_for_timeout(700)
+                if self._page_category_selected(page, category):
+                    self.log(f"[FB] 已通过回车选择类别：{label}")
+                    return True
             except Exception:
                 pass
+            try:
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(200)
+            except Exception:
+                pass
+            if idx >= 4:
+                # 英文界面还没命中就直接试快捷按钮，避免无限延长卡在类别选择
+                break
         # 热门类别快捷按钮/菜单项（界面语言可能是繁体/简体/英文/越南文）
-        for label in ("Reels 創作者", "Reels 创作者", "Reel creator", "Reels creator",
-                      "Nhà sáng tạo Reels",
-                      "數碼創作者", "数字创作者", "Digital creator",
-                      "Người sáng tạo kỹ thuật số",
-                      "個人網站", "个人网站", "Personal website", "Trang web cá nhân",
-                      "娛樂", "娱乐", "Giải trí"):
+        for label in ("Reels creator", "Reel creator", "Reels 創作者", "Reels 创作者",
+                      "Digital creator", "數碼創作者", "数字创作者",
+                      "Entertainment", "娛樂", "娱乐"):
             for role in ("button", "menuitem"):
                 try:
                     chip = page.get_by_role(role, name=re.compile(re.escape(label), re.I)).first
                     if chip.count() and chip.is_visible():
-                        chip.click(timeout=5000)
-                        page.wait_for_timeout(900)
-                        self.log(f"[FB] 已选择类别（快捷）：{label}")
-                        return
+                        if self._robust_click(page, chip, timeout=4000):
+                            page.wait_for_timeout(800)
+                            self.log(f"[FB] 已选择类别（快捷）：{label}")
+                            return True
                 except Exception:
                     continue
-        self.log("[FB] 未能自动选中类别，继续走建页流程（可稍后在主页设置里补选）")
+        try:
+            loc.fill("")
+        except Exception:
+            pass
+        self.log("[FB] 未能自动选中类别，等待你在浏览器手动选择或稍后补选")
+        return False
 
     def _fill_page_bio(self, page, bio: str) -> None:
         if not bio:
@@ -13286,6 +13360,9 @@ class App:
         creator_ok_logged = False
         name_tried_at = 0.0
         category_tried_at = 0.0
+        category_done = False
+        category_ok_logged = False
+        category_attempts = 0
         bio_tried_at = 0.0
         city_tried_at = 0.0
         city_done = False
@@ -13338,24 +13415,51 @@ class App:
                             progress = True
                 except Exception:
                     pass
-            if category and now - category_tried_at > 6:
-                try:
-                    cat_input = self._find_category_input(page)
-                except Exception:
-                    cat_input = None
-                if cat_input is not None:
+            if category:
+                # 类别一旦选中（输入框清空但出现类别标签也算）不再反复尝试，避免卡死在类别选择
+                if not category_done:
                     try:
-                        cur = (cat_input.input_value() or "").strip()
+                        if self._page_category_selected(page, category):
+                            category_done = True
+                            if not category_ok_logged:
+                                self.log("[建页] 类别已选中")
+                                category_ok_logged = True
+                            progress = True
                     except Exception:
-                        cur = ""
-                    if not cur:
-                        category_tried_at = now
-                        self.log("[建页] 检测到类别输入框为空，选择类别…")
+                        pass
+                if not category_done and category_attempts < 3 and now - category_tried_at > 6:
+                    try:
+                        cat_input = self._find_category_input(page)
+                    except Exception:
+                        cat_input = None
+                    if cat_input is not None:
                         try:
-                            self._pick_page_category(page, category)
-                        except Exception as exc:
-                            self.log(f"[建页] 选择类别异常：{exc}")
-                        progress = True
+                            cur = (cat_input.input_value() or "").strip()
+                        except Exception:
+                            cur = ""
+                        if cur and category.lower() in cur.lower():
+                            # 输入框已是正确类别名（或用户手动输入正确）：不再清空重试
+                            category_tried_at = now
+                            try:
+                                if self._page_category_selected(page, category):
+                                    category_done = True
+                                    category_ok_logged = True
+                                    progress = True
+                            except Exception:
+                                pass
+                        elif not cur:
+                            category_tried_at = now
+                            category_attempts += 1
+                            self.log(f"[建页] 选择类别（第 {category_attempts} 次）…")
+                            try:
+                                if self._pick_page_category(page, category):
+                                    category_done = True
+                                    category_ok_logged = True
+                                    progress = True
+                                elif category_attempts >= 3:
+                                    self.log("[建页] 自动选类别未成功，先等待页面/人工处理，不再反复尝试")
+                            except Exception as exc:
+                                self.log(f"[建页] 选择类别异常：{exc}")
             # 3) 签名（后续变体屏若出现且为空则补填）
             if bio and now - bio_tried_at > 1.5:
                 bio_tried_at = now
