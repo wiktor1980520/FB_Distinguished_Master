@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.33"
+CLIENT_VERSION = "2026-12-22.34"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -2828,10 +2828,17 @@ def upsert_account_local(platform: str, name: str, page_url: str = "",
                 "SELECT * FROM accounts WHERE platform=? AND name=?", (platform, name)
             ).fetchone()
         if row:
+            old_name = str(row["name"] or "").strip()
+            new_name = (name or "").strip()
+            # 真实名称保护：占位名/空名称不能把已有真实主页名覆盖掉
+            if _is_usable_account_name(old_name) and not _is_usable_account_name(new_name):
+                new_name = old_name
+            if not new_name:
+                new_name = old_name
             conn.execute(
                 "UPDATE accounts SET name=?, handle=?, page_url=?, external_id=?, status='active'"
                 " WHERE id=?",
-                (name or row["name"], handle or row["handle"], page_url or row["page_url"],
+                (new_name, handle or row["handle"], page_url or row["page_url"],
                  external_id or row["external_id"], row["id"]),
             )
             action, acct_id = "updated", row["id"]
@@ -3803,7 +3810,8 @@ def _click_visible_text(page, label: str, limit: int = 8) -> bool:
 
 
 _FB_AVATAR_SUFFIX_RE = re.compile(
-    r"\s*(?:的)?(?:大頭貼照|大頭貼|頭像|头像|相片|個人大頭貼|profile picture)\s*$", re.I
+    r"\s*(?:(?:的)|['’]s)?\s*(?:大頭貼照|大頭貼|頭像|头像|相片|個人大頭貼|profile picture|profile photo)\s*$",
+    re.I,
 )
 
 
@@ -3853,9 +3861,10 @@ _MANAGED_PAGES_JS = r"""() => {
   const main = document.querySelector('[role="main"]') || document.body;
   const out = new Map();
   const clean = (s) => String(s || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
-  const avatarText = /(?:的)?(?:大頭貼照|大頭貼|頭像|头像|相片|profile picture|profile photo)$/i;
+  const avatarText = /^(?:.*(?:的|['’]s))?\s*(?:大頭貼照|大頭貼|頭像|头像|相片|profile picture|profile photo)$/i;
   const badName = /^(?:facebook|home|pages?|about|profile|profile picture|cover photo|more|see more|manage pages?|你管理的專頁|你管理的主页|新增|create|通知|⋯|…)$/i;
-  const stripAvatar = (s) => clean(s).replace(/\s*(?:的)?(?:大頭貼照|大頭貼|頭像|头像|相片|profile picture|profile photo)\s*$/i, '').trim();
+  const stripAvatar = (s) => clean(s).replace(/\s*(?:(?:的)|['’]s)?\s*(?:大頭貼照|大頭貼|頭像|头像|相片|個人大頭貼|profile picture|profile photo)\s*$/i, '').trim();
+  const metricText = /(?:\d[\d,.]*\s*(?:[KkMm萬万]|\+)?\s*(?:followers?|likes?|friends?|follow|位朋友|位追蹤者|人追蹤|追蹤者|粉丝|粉絲)|(?:followers?|likes?|friends?)\s*[:：]?\s*\d[\d,.]*)/i;
   const pickName = (a, img) => {
     const cands = [];
     const push = (raw) => {
@@ -3877,8 +3886,8 @@ _MANAGED_PAGES_JS = r"""() => {
       if (!t || t.length < 2 || t.length > 80) continue;
       if (avatarText.test(t)) continue;
       if (badName.test(t)) continue;
-      if (/^[\d,.\s]+(?:followers?|likes?|friends?|位朋友|位追蹤者|人追蹤)$/i.test(t)) continue;
-      if (/^\d[\d,.\s]*$/.test(t)) continue;
+      if (metricText.test(t)) continue;
+      if (/^[\d,.\s]+$/.test(t)) continue;
       return t;
     }
     return '';
@@ -3937,10 +3946,13 @@ def _normalize_managed_page_rows(rows: list) -> list:
         if not url:
             continue
         name = _clean_fb_name(str(row.get("name") or ""))
+        synthesized = False
         if not name or _is_bogus_fb_name(name):
             name = _name_from_profile_url(url)
+            synthesized = bool(name)
         out.append({"name": name or str(row.get("name") or "").strip(),
-                    "url": url, "id": _page_id_from_url(url)})
+                    "url": url, "id": _page_id_from_url(url),
+                    "weak": synthesized or not _is_usable_account_name(name)})
     return out
 
 
@@ -3986,6 +3998,16 @@ def _detect_managed_pages_inner(page, personal_url: str = "") -> dict:
         if _is_bogus_fb_name(entry_name):
             entry_name = account_display_name("", url)
         filtered.append({"name": entry_name, "url": url})
+    # 名称缺失/占位/由 URL 猜测的条目：直接打开真实主页读取标题，避免用「个人主页 574500」这类兜底名入库
+    try:
+        ctx = page.context
+        for item in filtered:
+            if not _is_usable_account_name(item.get("name") or ""):
+                actual = _fetch_fb_page_actual_name(ctx, item["url"])
+                if actual:
+                    item["name"] = actual
+    except Exception:
+        pass
     empty_hints = (
         "you don't have any pages",
         "you don't have any pages yet",
@@ -4080,8 +4102,86 @@ def _is_bogus_fb_name(name: str) -> bool:
     return text in BOGUS_FB_NAMES or text.startswith("管理") or text.endswith("專頁")
 
 
-def _managed_page_links(page) -> list:
-    """返回当前账号管理的主页列表 [{name, url, id}]。"""
+# 本地/服务端临时兜底名不是真实 FB 主页名：既不能显示为最终名称，也不能覆盖已有的真实名称
+_PLACEHOLDER_ACCOUNT_NAME_RE = re.compile(
+    r"^(?:个人主页|我的个人主页|FB\s*个人号|FB账号|我的\s*Facebook\s*(?:个人)?主页|"
+    r"未识别主页(?:名)?|待识别主页名)\s*\d*$",
+    re.I,
+)
+
+
+def _is_placeholder_account_name(name: str) -> bool:
+    text = (name or "").strip()
+    if not text:
+        return True
+    return bool(_PLACEHOLDER_ACCOUNT_NAME_RE.match(text))
+
+
+def _is_usable_account_name(name: str) -> bool:
+    """真实主页/账号名：非空、非界面文案、非兜底占位名且去掉头像后缀后仍有效。"""
+    cleaned = _clean_fb_name((name or "").strip())
+    if not cleaned or _is_placeholder_account_name(cleaned) or _is_bogus_fb_name(cleaned):
+        return False
+    return True
+
+
+def _read_fb_actual_page_name(page, attempts: int = 1) -> str:
+    """从已打开的主页页面读取真实名称：以 og:title/主区域标题一致性校验结果为准，可重试等待渲染。"""
+    for idx in range(max(1, int(attempts or 1))):
+        try:
+            ident = read_fb_page_identity(page) or {}
+        except Exception:
+            ident = {}
+        candidates = []
+        if ident.get("consistent", True):
+            candidates.append(str(ident.get("name") or ""))
+        # 标题与元数据不一致时，og:title 仍是 FB 返回的当前页真实名称（且 og:url 已校验一致）
+        candidates.append(str(ident.get("meta_name") or ""))
+        candidates.append(str(ident.get("name") or ""))
+        for raw in candidates:
+            cleaned = _clean_fb_name(raw.strip())
+            if _is_usable_account_name(cleaned):
+                return cleaned
+        if idx + 1 < max(1, int(attempts or 1)):
+            try:
+                page.wait_for_timeout(2500)
+            except Exception:
+                break
+    return ""
+
+
+def _fetch_fb_page_actual_name(context, url: str, log=None) -> str:
+    """在独立标签页打开 FB 主页读取真实名称；不污染当前页，关闭标签页后返回。"""
+    target = normalize_fb_url(str(url or "").strip())
+    low = target.lower()
+    if not target or any(k in low for k in ("/login", "checkpoint", "login.php", "/recover")):
+        return ""
+    tab = None
+    try:
+        tab = context.new_page()
+        tab.goto(fb_english_url(target), wait_until="domcontentloaded", timeout=60000)
+        tab.wait_for_timeout(3000)
+        cur = (tab.url or "").lower()
+        if any(k in cur for k in ("/login", "checkpoint", "login.php", "/recover")):
+            return ""
+        name = _read_fb_actual_page_name(tab, attempts=2)
+        if name and log:
+            log(f"[FB] 读取到真实主页名称：{name}（{target}）")
+        return name
+    except Exception as exc:
+        if log:
+            log(f"[FB] 读取真实主页名称失败（{target}）：{str(exc).splitlines()[0][:120]}")
+        return ""
+    finally:
+        if tab is not None:
+            try:
+                tab.close()
+            except Exception:
+                pass
+
+
+def _managed_page_links(page, verify_all: bool = False) -> list:
+    """返回当前账号管理的主页列表 [{name, url, id}]；verify_all 时逐页读取真实名称。"""
     page.goto(
         fb_english_url("https://www.facebook.com/pages/?category=your_pages"),
         wait_until="domcontentloaded",
@@ -4097,7 +4197,19 @@ def _managed_page_links(page) -> list:
         rows = page.evaluate(_MANAGED_PAGES_JS) or []
     except Exception:
         rows = []
-    return _normalize_managed_page_rows(rows)
+    out = _normalize_managed_page_rows(rows)
+    # 主页名称以真实 FB 页面标题为准：弱名称必查，verify_all 时全量核对
+    try:
+        ctx = page.context
+        for row in out:
+            if verify_all or row.get("weak") or not _is_usable_account_name(row.get("name") or ""):
+                actual = _fetch_fb_page_actual_name(ctx, row.get("url") or "")
+                if actual:
+                    row["name"] = actual
+                    row["weak"] = False
+    except Exception:
+        pass
+    return out
 
 
 def _load_profile_cache() -> dict:
@@ -6601,9 +6713,11 @@ class App:
                     )
             except Exception as exc:
                 self.log(f"[环境] 同步前准备账号环境失败：{exc}")
+            local_display_name = str(acct_full.get("name") or "").strip()
             payload = {
                 "platform": acct_full.get("platform") or "facebook_profile",
-                "name": acct_full.get("name") or "",
+                # 占位名/空名不要上报覆盖服务端可能已有的真实名称
+                "name": local_display_name if _is_usable_account_name(local_display_name) else "",
                 "handle": acct_full.get("handle") or "",
                 "page_url": url,
                 "external_id": acct_full.get("external_id") or "",
@@ -6626,7 +6740,8 @@ class App:
                 server_account = (resp or {}).get("account") or {}
                 server_name = str(server_account.get("name") or "").strip()
                 local_name = str(acct.get("name") or "").strip()
-                if server_name and server_name != local_name:
+                if _is_usable_account_name(server_name) and server_name != local_name:
+                    # 仅在服务端返回真实名称时同步回本地；服务端占位名绝不覆盖本地真实名称
                     update_account_name_local(int(acct.get("id") or 0), server_name)
                     self.log(f"[工作流] 账号名称已修正：{local_name or '-'} → {server_name}")
                 server_env = (resp or {}).get("env")
@@ -6692,7 +6807,8 @@ class App:
                     ctx = launch_fb_context(p, env_dir, acct, headless=True)
                     try:
                         page = ctx.pages[0] if ctx.pages else ctx.new_page()
-                        links = _managed_page_links(page)
+                        # 同步关联时逐页读取真实主页名称，顺带校正名称错配/占位
+                        links = _managed_page_links(page, verify_all=True)
                     finally:
                         try:
                             ctx.close()
@@ -6704,6 +6820,13 @@ class App:
                 if not links:
                     self.log(f"[关联] 个人号「{name}」名下没有识别到主页")
                     continue
+                for item in links:
+                    try:
+                        self._reconcile_local_page_name_by_url(
+                            str(item.get("url") or ""), str(item.get("name") or ""), token
+                        )
+                    except Exception as exc:
+                        self.log(f"[关联] 校正主页名称失败：{exc}")
                 payload = {
                     "pages": [
                         {"name": x.get("name") or "", "url": x.get("url") or ""}
@@ -6720,6 +6843,162 @@ class App:
                     )
                 except Exception as exc:
                     self.log(f"[关联] 上报个人号「{name}」名下主页失败：{exc}")
+
+    def _reconcile_local_page_name_by_url(self, page_url: str, actual_name: str,
+                                          token: str = "") -> bool:
+        """用真实 FB 主页名称校正本地主页账号并回传服务端；名称为空/占位时拒绝写入。"""
+        actual = _clean_fb_name(str(actual_name or "").strip())
+        if not _is_usable_account_name(actual):
+            return False
+        target = normalize_fb_url(page_url).lower()
+        if not target:
+            return False
+        matches = []
+        for row in list_accounts_local():
+            if str(row.get("platform") or "") not in ("facebook", "facebook_page"):
+                continue
+            if normalize_fb_url(str(row.get("page_url") or "")).lower() == target:
+                matches.append(row)
+        if not matches:
+            return False
+        changed = False
+        for row in matches:
+            old = str(row.get("name") or "").strip()
+            if old != actual:
+                update_account_name_local(int(row.get("id") or 0), actual)
+                changed = True
+                self.log(f"[FB] 主页名称已按真实主页校正：{old or '（空）'} → {actual}")
+        if not changed:
+            return False
+        try:
+            tk = token or self._client_token()
+        except Exception as exc:
+            self.log(f"[FB] 回传主页真实名称跳过（机器凭证不可用）：{exc}")
+            try:
+                self.ui(self.refresh_all)
+            except Exception:
+                pass
+            return True
+        has_server_id = False
+        for row in matches:
+            srv_id = int(row.get("server_account_id") or 0)
+            if not srv_id:
+                continue
+            has_server_id = True
+            try:
+                self._api_request(
+                    "POST", f"/api/agent/accounts/{srv_id}/profile",
+                    {"name": actual, "note": "主页名称校正"}, token=tk,
+                )
+                self.log(f"[FB] 已回传服务端主页真实名称：{actual}")
+            except Exception as exc:
+                self.log(f"[FB] 回传主页真实名称失败（本地已校正）：{exc}")
+        if not has_server_id:
+            try:
+                updated = next(
+                    (a for a in list_accounts_local()
+                     if int(a.get("id") or 0) == int(matches[0].get("id") or 0)),
+                    None,
+                )
+                if updated is not None:
+                    self._sync_accounts_to_server(rows=[updated])
+            except Exception as exc:
+                self.log(f"[FB] 回传主页真实名称失败（本地已校正）：{exc}")
+        try:
+            self.ui(self.refresh_all)
+        except Exception:
+            pass
+        return True
+
+    def _reconcile_page_names_on_startup(self) -> int:
+        """启动时校正公共主页名称：打开真实主页读取标题，修复历史占位名/错配名（24 小时一轮）。"""
+        from playwright.sync_api import sync_playwright
+
+        state_path = BASE_DIR / ".state" / "page_names.json"
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+            if not isinstance(state, dict):
+                state = {}
+        except Exception:
+            state = {}
+        now = time.time()
+        page_rows = [
+            a for a in list_accounts_local()
+            if str(a.get("platform") or "") in ("facebook", "facebook_page")
+            and str(a.get("status") or "") != "ignored"
+            and str(a.get("page_url") or "").strip()
+            and not _is_avatar_url(str(a.get("page_url") or ""))
+        ]
+        targets = []
+        for acct in page_rows:
+            url = normalize_fb_url(str(acct.get("page_url") or ""))
+            if not url:
+                continue
+            name = str(acct.get("name") or "").strip()
+            weak = not _is_usable_account_name(name)
+            meta = state.get(url.lower()) if isinstance(state.get(url.lower()), dict) else {}
+            last = float(meta.get("checked_at_ts") or 0)
+            verified_name = str(meta.get("name") or "").strip()
+            if weak or now - last > 24 * 3600 or verified_name != name:
+                targets.append(acct)
+        if not targets:
+            return 0
+        if not ensure_chromium(self.log):
+            return 0
+        self.log(f"[FB] 开始核对 {len(targets)} 个公共主页的真实名称…")
+        fixed = 0
+        with sync_playwright() as p:
+            for acct in targets:
+                url = str(acct.get("page_url") or "").strip()
+                norm = normalize_fb_url(url).lower()
+                env_dir = ensure_account_profile(acct, create=False)
+                if not Path(env_dir).exists():
+                    continue
+                actual = ""
+                try:
+                    ctx = launch_fb_context(p, env_dir, acct, headless=True)
+                    try:
+                        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                        page.goto(fb_english_url(url), wait_until="domcontentloaded", timeout=60000)
+                        page.wait_for_timeout(3600)
+                        cur = (page.url or "").lower()
+                        if not any(k in cur for k in ("/login", "checkpoint", "login.php", "/recover")):
+                            actual = _read_fb_actual_page_name(page, attempts=2)
+                    finally:
+                        try:
+                            ctx.close()
+                        except Exception:
+                            pass
+                except Exception as exc:
+                    self.log(
+                        f"[FB] 核对主页名称失败 {acct.get('name') or url}："
+                        f"{str(exc).splitlines()[0][:110]}"
+                    )
+                if actual:
+                    old_name = str(acct.get("name") or "").strip()
+                    if actual != old_name:
+                        try:
+                            if self._reconcile_local_page_name_by_url(url, actual):
+                                fixed += 1
+                        except Exception as exc:
+                            self.log(f"[FB] 保存真实主页名称失败：{exc}")
+                    state[norm] = {"name": actual, "checked_at_ts": time.time(), "checked_at": now_text()}
+        try:
+            keep = {}
+            for acct in page_rows:
+                key = normalize_fb_url(str(acct.get("page_url") or "")).lower()
+                meta = state.get(key)
+                if isinstance(meta, dict):
+                    keep[key] = meta
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(json.dumps(keep, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+        if fixed:
+            self.log(f"[FB] 本轮已校正 {fixed} 个主页名称")
+        else:
+            self.log(f"[FB] 主页名称核对完成（本轮核对 {len(targets)} 个）")
+        return fixed
 
     def start_agent_sync(self) -> None:
         if self.busy:
@@ -6878,6 +7157,10 @@ class App:
                 self._prepare_agent_profiles()
             except Exception as exc:
                 self.log(f"[工作流] 准备独立浏览器环境失败：{exc}")
+            try:
+                self._reconcile_page_names_on_startup()
+            except Exception as exc:
+                self.log(f"[FB] 自动核对公共主页名称失败：{exc}")
         time.sleep(5)
         while True:
             try:
@@ -7900,13 +8183,16 @@ class App:
                                   note=f"客户端异常：{exc}")
 
     def _report_page_job(self, job_id: int, status: str, token: str,
-                         page_url: str = "", note: str = "") -> dict:
+                         page_url: str = "", note: str = "", page_name: str = "") -> dict:
         if not job_id:
             return {}
         try:
+            payload = {"status": status, "page_url": page_url, "note": note}
+            if page_name:
+                payload["name"] = page_name
             res = self._api_request(
                 "POST", f"/api/agent/page-jobs/{job_id}/result",
-                {"status": status, "page_url": page_url, "note": note}, token=token,
+                payload, token=token,
             )
             return res if isinstance(res, dict) else {}
         except Exception as exc:
@@ -8098,6 +8384,24 @@ class App:
                             page.wait_for_timeout(2000)
                         if not result and not error:
                             error = "15 分钟内未完成创建"
+                if result and result.get("url"):
+                    # 以新建 FB 主页上读到的真实名称为准（FB 可能微调/截断名称），避免本地与服务端继续用任务名猜测
+                    actual_page_name = ""
+                    try:
+                        page.goto(fb_english_url(str(result["url"])),
+                                  wait_until="domcontentloaded", timeout=60000)
+                        page.wait_for_timeout(3800)
+                        actual_page_name = _read_fb_actual_page_name(page, attempts=2)
+                    except Exception as exc:
+                        self.log(f"[建页] 读取新主页真实名称失败（暂按任务名）：{exc}")
+                    if actual_page_name:
+                        old_result_name = str(result.get("name") or name)
+                        if actual_page_name != old_result_name:
+                            self.log(
+                                f"[建页] 已读取新主页真实名称：{actual_page_name}"
+                                f"（任务名：{name}）"
+                            )
+                        result["name"] = actual_page_name
                 if result and result.get("url") and (avatar_path or cover_path):
                     try:
                         self.set_status("设置主页头像和封面")
@@ -8135,7 +8439,10 @@ class App:
                 if res.get("id"):
                     local_page_id = int(res["id"])
                     # 先回传建页结果让服务端创建全局环境，再按 env_id 复制个人号登录态
-                    report_res = self._report_page_job(job_id, "created", token, page_url=page_url)
+                    report_res = self._report_page_job(
+                        job_id, "created", token, page_url=page_url,
+                        page_name=str(result.get("name") or name),
+                    )
                     reported = True
                     server_env = report_res.get("env") if isinstance(report_res, dict) else None
                     server_acc_id = int((report_res or {}).get("account_id") or 0) or None
@@ -8184,7 +8491,10 @@ class App:
             except Exception as exc:
                 self.log(f"[建页] 本地登记失败：{exc}")
             if not reported:
-                self._report_page_job(job_id, "created", token, page_url=page_url)
+                self._report_page_job(
+                    job_id, "created", token, page_url=page_url,
+                    page_name=str(result.get("name") or name),
+                )
             self.log(f"[建页] 完成：{result.get('name') or name} → {page_url}")
         else:
             self._report_page_job(job_id, "failed", token, note=error or "建页未完成")
@@ -10277,6 +10587,14 @@ class App:
                             status, note = "active", "正常"
                         set_account_status(row["id"], status, note)
                         self.log(f"[检查] {row['name']}：{ACCOUNT_STATUS_LABELS.get(status, status)}")
+                        if status == "active":
+                            try:
+                                actual_name = _read_fb_actual_page_name(page, attempts=2)
+                                if actual_name and actual_name != str(row.get("name") or "").strip():
+                                    self._reconcile_local_page_name_by_url(url, actual_name)
+                                    row["name"] = actual_name
+                            except Exception as exc:
+                                self.log(f"[检查] 核对真实主页名称失败：{exc}")
                     except Exception as exc:
                         set_account_status(row["id"], "invalid", str(exc))
                         self.log(f"[检查] {row['name']}：失败 {exc}")
@@ -11079,14 +11397,14 @@ class App:
                                 u = normalize_fb_url(str(a.get("page_url") or ""))
                                 if u:
                                     local_pages[u.lower()] = a
-                        placeholder_re = re.compile(r"^(?:个人主页|FB 个人号)\s*\d*$")
                         for entry in page_entries:
                             entry_url = normalize_fb_url(entry["url"])
                             entry_name = entry["name"]
                             old = local_pages.get(entry_url.lower())
-                            if old and (not entry_name or _is_bogus_fb_name(entry_name)
-                                        or placeholder_re.match(entry_name)):
-                                entry_name = str(old.get("name") or entry_name)
+                            if old and not _is_usable_account_name(entry_name):
+                                old_name = str(old.get("name") or "")
+                                if _is_usable_account_name(old_name):
+                                    entry_name = old_name
                             res = upsert_account_local("facebook_page", entry_name, entry_url, "")
                             pid = int(res.get("id") or 0)
                             if not pid or pid == target_id:

@@ -78,6 +78,7 @@ import {
   createPageJob,
   ensurePageJobs,
   generatePageIdentity,
+  isPlaceholderPageName,
   pageLocaleFor,
   requeuePageJob,
   retryPageJob,
@@ -447,7 +448,7 @@ const FB_BOGUS_NAMES = new Set([
 ]);
 const FB_TITLE_BADGE = /^\s*\(\d+\+?\)\s*/;
 const FB_GENERIC_NAME = /^facebook(\s*[-–—|｜].*)?$/i;
-const FB_AVATAR_SUFFIX = /\s*(?:的)?(?:大頭貼照|大頭貼|頭像|头像|相片|個人大頭貼|profile picture)\s*$/i;
+const FB_AVATAR_SUFFIX = /\s*(?:(?:的)|['’]s)?\s*(?:大頭貼照|大頭貼|頭像|头像|相片|個人大頭貼|profile picture|profile photo)\s*$/i;
 /** 头像/相册类链接不是公共主页，登记时直接跳过。 */
 const FB_AVATAR_URL = /\/photos?\/|photo\.php|[?&]sk=photos?\b|\/media\/|\/picture\//i;
 
@@ -476,6 +477,7 @@ function cleanFbAccountName(raw: string): string {
     !text ||
     FB_BOGUS_NAMES.has(low) ||
     FB_GENERIC_NAME.test(text) ||
+    isPlaceholderPageName(text) ||
     text.startsWith("管理") ||
     text.endsWith("專頁")
   ) {
@@ -981,11 +983,13 @@ app.post("/api/accounts/upsert", async (c) => {
 
   let account: Account | null | undefined = existing;
   if (existing) {
-    // 主页链接被客户端当成「个人号」同步回来时，只补环境/链接，不要把主页名改成「FB 个人号 xxx」
-    const keepName =
-      platform === "facebook_profile" &&
-      existing.platform !== "facebook_profile" &&
-      Boolean((existing.name ?? "").trim());
+    // 名称保护：空/占位名不能覆盖已有真实主页名；主页链接被当成「个人号」同步时也不拿个人号名覆盖主页名
+    const existingName = (existing.name ?? "").trim();
+    const existingHasRealName = Boolean(cleanFbAccountName(existingName));
+    const keepExistingName =
+      (!name && Boolean(existingName)) ||
+      (platform === "facebook_profile" && existing.platform !== "facebook_profile" && existingHasRealName);
+    const nextName = keepExistingName ? existingName : (name || existingName);
     await db
       .prepare(
         "UPDATE accounts SET name=?, handle=?, page_url=?, external_id=?," +
@@ -994,7 +998,7 @@ app.post("/api/accounts/upsert", async (c) => {
           " WHERE user_id=? AND id=?",
       )
       .bind(
-        keepName ? existing.name : name || existing.name,
+        nextName,
         handle || existing.handle || "",
         pageUrl || existing.page_url || "",
         externalId || existing.external_id || "",
@@ -2896,6 +2900,7 @@ app.post("/api/agent/page-jobs/:id/result", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as {
     status?: string;
     page_url?: string;
+    name?: string;
     note?: string;
   };
   const db = c.env.DB;
@@ -2914,6 +2919,7 @@ app.post("/api/agent/page-jobs/:id/result", async (c) => {
       job,
       body.page_url ?? "",
       originOf(c),
+      body.name ?? "",
     );
     if (!account) return c.json({ error: "主页链接无效" }, 400);
     await db

@@ -44,6 +44,24 @@ export function pageLocaleFor(language: string | null | undefined): PageLocalePr
   const profile = PAGE_LOCALE_PROFILES[lang] ?? PAGE_LOCALE_PROFILES["英语"];
   return { language: lang, ...profile };
 }
+
+/** 客户端/服务端临时兜底名，不是 FB 真实主页名；不能当作真实名称写库或覆盖真实名称。 */
+const PLACEHOLDER_PAGE_NAME_RE =
+  /^(?:个人主页|我的个人主页|FB\s*个人号|FB账号|FB账号\s*\d+|我的\s*Facebook\s*(?:个人)?主页|未识别主页(?:名)?|待识别主页名)\s*\d*$/i;
+
+export function isPlaceholderPageName(raw: string | null | undefined): boolean {
+  const text = (raw ?? "").trim();
+  if (!text) return true;
+  return PLACEHOLDER_PAGE_NAME_RE.test(text);
+}
+
+/** 清洗客户端回报的真实主页名；占位名/界面文案返回空串，由调用方回退到任务名。 */
+export function cleanReportedPageName(raw: string | null | undefined): string {
+  const text = (raw ?? "").replace(/\s+/g, " ").trim();
+  if (!text || isPlaceholderPageName(text)) return "";
+  if (text.startsWith("管理") || text.endsWith("專頁")) return "";
+  return text.slice(0, 120);
+}
 const WARMUP_MIN_HOURS = 4;
 const WARMUP_MAX_HOURS = 8;
 const MAX_ATTEMPTS = 3;
@@ -461,9 +479,12 @@ export async function settlePageCreated(
   job: PageJob,
   rawUrl: string,
   origin: string,
+  actualName = "",
 ): Promise<Account | null> {
   const url = normalizePageUrl(rawUrl);
   if (!url) return null;
+  // 账号显示名优先用客户端从新建 FB 主页读回的真实名称；任务名 job.name 保留，用于重试/记录
+  const pageName = cleanReportedPageName(actualName) || job.name;
   const now = nowTs();
   // 新主页启动冷却随机 4–8 小时，避免所有新页同一时刻开跑
   const warmupHours =
@@ -480,10 +501,11 @@ export async function settlePageCreated(
   if (existing) {
     await db
       .prepare(
-        "UPDATE accounts SET status='active', page_status='warming', page_theme=?," +
+        "UPDATE accounts SET name=?, status='active', page_status='warming', page_theme=?," +
           " warmup_until=?, source_account_id=?, language=? WHERE user_id=? AND id=?",
       )
       .bind(
+        pageName,
         job.name,
         warmupUntil,
         job.account_id,
@@ -501,7 +523,7 @@ export async function settlePageCreated(
       )
       .bind(
         userId,
-        job.name,
+        pageName,
         url,
         `自动创建于个人号 #${job.account_id}`,
         now,
@@ -591,7 +613,7 @@ export function normalizePageUrl(raw: string): string {
   }
 }
 
-/** 建页失败/验证后的处理：可重试则换名重排，超限则暂停该账号建页。 */
+/** 建页失败/验证后的处理：可重试则保持原主页名称重排，超限则暂停该账号建页。 */
 export async function retryPageJob(
   db: D1Database,
   userId: number,
@@ -612,17 +634,17 @@ export async function retryPageJob(
       .run();
     return { retried: false, blocked: true };
   }
-  const identity = await generatePageIdentity(db, userId, job.language || "英语");
+  // 重试保持原主页名称/简介/语言，不再重新随机名称，避免重试后名称漂移
   await db
     .prepare(
-      "UPDATE page_jobs SET status='queued', attempts=?, error=?, name=?, bio=?," +
+      "UPDATE page_jobs SET status='queued', attempts=?, error=?," +
         " verify_note='', updated_at=? WHERE id=? AND user_id=?",
     )
-    .bind(attempts, reason.slice(0, 300), identity.name, identity.bio, now, job.id, userId)
+    .bind(attempts, reason.slice(0, 300), now, job.id, userId)
     .run();
   await db
     .prepare("UPDATE accounts SET page_status='queued', page_theme=? WHERE user_id=? AND id=?")
-    .bind(identity.name, userId, job.account_id)
+    .bind(job.name, userId, job.account_id)
     .run();
   return { retried: true, blocked: false };
 }
