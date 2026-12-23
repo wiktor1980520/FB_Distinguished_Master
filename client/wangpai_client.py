@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.32"
+CLIENT_VERSION = "2026-12-22.33"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -4128,6 +4128,22 @@ def _save_profile_cache(info: dict) -> None:
 
 PAGE_BIO_EN = "Daily picks of trending overseas short dramas. New episodes every day."
 PAGE_CATEGORY = "Reels creator"
+# 建页城市按主页语言匹配（服务端任务会下发 city；这里作为旧服务端/缺失时的兜底）
+PAGE_CITY_BY_LANGUAGE = {
+    "英语": "New York",
+    "繁体中文": "Hong Kong",
+    "中文": "Singapore",
+    "阿拉伯语": "Dubai",
+    "日语": "Tokyo",
+    "西班牙语": "Mexico City",
+    "韩语": "Seoul",
+    "泰语": "Bangkok",
+}
+
+
+def page_city_for_language(language: str) -> str:
+    lang = _normalize_drama_language(language) or "英语"
+    return PAGE_CITY_BY_LANGUAGE.get(lang, "New York")
 
 
 def _generate_page_variants(profile: dict) -> dict:
@@ -7905,6 +7921,9 @@ class App:
         name = str(job.get("name") or "").strip()
         category = str(job.get("category") or PAGE_CATEGORY).strip()
         bio = str(job.get("bio") or "").strip()
+        page_language = _normalize_drama_language(str(job.get("language") or "")) or "英语"
+        city = str(job.get("city") or "").strip() or page_city_for_language(page_language)
+        page_locale = str(job.get("locale") or "").strip()
         account = self._agent_find_account(str(job.get("account_page_url") or ""))
         if not name:
             self._report_page_job(job_id, "failed", token, note="任务缺少主页名称")
@@ -7935,7 +7954,11 @@ class App:
             self.log(f"[建页] 下载剧集封面素材失败，跳过头像/封面设置：{exc}")
 
         label = account_display_name(account.get("name") or "", account.get("page_url") or "")
-        self.log(f"[建页] 任务 #{job_id}：为「{label}」创建主页「{name}」（分类 {category}）")
+        self.log(
+            f"[建页] 任务 #{job_id}：为「{label}」创建主页「{name}」"
+            f"（语言 {page_language}，分类 {category}，城市 {city}"
+            f"{f'，locale {page_locale}' if page_locale else ''}）"
+        )
         result: dict | None = None
         error = ""
         verified = False
@@ -8002,8 +8025,7 @@ class App:
                         try:
                             self._click_create_page(
                                 page, bio=bio, category=category, name=name,
-                                avatar=avatar_path, cover=cover_path,
-                                city=str(job.get("city") or "New York").strip() or "New York",
+                                avatar=avatar_path, cover=cover_path, city=city,
                             )
                         except Exception as exc:
                             # 自动推进失败时先核对主页是否其实已经建好（例如人工点了 Next/Skip），

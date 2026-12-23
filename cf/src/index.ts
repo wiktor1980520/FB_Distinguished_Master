@@ -78,6 +78,7 @@ import {
   createPageJob,
   ensurePageJobs,
   generatePageIdentity,
+  pageLocaleFor,
   requeuePageJob,
   retryPageJob,
   settlePageCreated,
@@ -2778,7 +2779,8 @@ app.get("/api/agent/page-jobs", async (c) => {
     ok: true,
     items: rows.map((r) => {
       // 头像使用目标语言的文化主题头像库；封面从同语言剧集封面里取。
-      const pageLang = normalizeLanguage(r.language) || "英语";
+      const locale = pageLocaleFor(r.language);
+      const pageLang = locale.language;
       const coverCandidates =
         (pageLang && coversByLanguage.get(pageLang)?.length
           ? coversByLanguage.get(pageLang)
@@ -2804,6 +2806,9 @@ app.get("/api/agent/page-jobs", async (c) => {
         category: r.category,
         bio: r.bio,
         language: pageLang,
+        city: locale.city,
+        locale: locale.locale,
+        timezone: locale.timezone,
         attempts: r.attempts,
         page_url: r.page_url ?? "",
         avatar_url: avatarUrl,

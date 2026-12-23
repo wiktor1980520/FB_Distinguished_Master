@@ -15,6 +15,35 @@ import {
 /** 新建主页统一使用的分类与时区。 */
 export const PAGE_CATEGORY = "Reels creator";
 export const PAGE_TZ = "America/New_York";
+
+/**
+ * 各语言主页创建时的本地化档案：城市、浏览器/FB locale、市场时区。
+ * 建页主体（名称/简介/头像/封面）按个人号语言生成，城市等创建参数也跟着语言走；
+ * 后续接入「机器所在国家 → 语言/指纹」时可直接复用这份档案。
+ */
+export interface PageLocaleProfile {
+  city: string;
+  locale: string;
+  timezone: string;
+}
+
+export const PAGE_LOCALE_PROFILES: Record<string, PageLocaleProfile> = {
+  英语: { city: "New York", locale: "en_US", timezone: "America/New_York" },
+  繁体中文: { city: "Hong Kong", locale: "zh_TW", timezone: "Asia/Hong_Kong" },
+  中文: { city: "Singapore", locale: "zh_CN", timezone: "Asia/Singapore" },
+  阿拉伯语: { city: "Dubai", locale: "ar_AR", timezone: "Asia/Dubai" },
+  日语: { city: "Tokyo", locale: "ja_JP", timezone: "Asia/Tokyo" },
+  西班牙语: { city: "Mexico City", locale: "es_LA", timezone: "America/Mexico_City" },
+  韩语: { city: "Seoul", locale: "ko_KR", timezone: "Asia/Seoul" },
+  泰语: { city: "Bangkok", locale: "th_TH", timezone: "Asia/Bangkok" },
+};
+
+/** 取某语言对应的建页本地化档案；未知语言回落到英语档案。 */
+export function pageLocaleFor(language: string | null | undefined): PageLocaleProfile & { language: string } {
+  const lang = normalizeLanguage(language) || "英语";
+  const profile = PAGE_LOCALE_PROFILES[lang] ?? PAGE_LOCALE_PROFILES["英语"];
+  return { language: lang, ...profile };
+}
 const WARMUP_MIN_HOURS = 4;
 const WARMUP_MAX_HOURS = 8;
 const MAX_ATTEMPTS = 3;
