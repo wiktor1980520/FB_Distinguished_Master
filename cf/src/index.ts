@@ -10,6 +10,7 @@ import {
   PUBLISH_TIMEZONES,
   accountDailyLimit,
   assetFolder,
+  computeAutoSelectPlan,
   computeStats,
   detectLanguage,
   ensureAccountPlans,
@@ -2499,6 +2500,13 @@ app.post("/api/agent/post-urls", async (c) => {
   return c.json({ ok: true, saved });
 });
 
+/** 自动选剧动态配额：按各语言主页未来 7 天计划需求 ÷ 3集/部 计算每日新增剧数。 */
+app.get("/api/agent/auto-select-plan", async (c) => {
+  const user = c.get("user");
+  const plan = await computeAutoSelectPlan(c.env.DB, user.id, 7);
+  return c.json({ ok: true, ...plan });
+});
+
 // ---------------------------------------------------------------- 公共主页自动创建
 /** 客户端拉取待建页任务：先自动排队，再领取并置为 creating。 */
 app.get("/api/agent/page-jobs", async (c) => {
@@ -4536,6 +4544,37 @@ app.post("/admin/cloud-pcs/:id/delete", async (c) => {
 app.post("/accounts/:id/profile-reset", async (c) => {
   return c.redirect(
     `/accounts?msg=${encodeURIComponent("主页巡检功能已取消，头像在创建主页时处理")}`,
+    303,
+  );
+});
+
+/** 修改主页语言分类：排期时只匹配同语言剧集。 */
+app.post("/accounts/:id/language", async (c) => {
+  const user = c.get("user");
+  const id = Number(c.req.param("id"));
+  const f = await formReader(c);
+  const raw = f("language").trim();
+  if (raw && !/^[\u4e00-\u9fffA-Za-z-]{1,20}$/.test(raw)) {
+    return c.redirect(`/accounts?msg=${encodeURIComponent("语言格式不正确")}`, 303);
+  }
+  const acc = await c.env.DB.prepare("SELECT id, name, platform FROM accounts WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<{ id: number; name: string; platform: string }>();
+  if (!acc || acc.platform === "facebook_profile") {
+    return c.redirect(`/accounts?msg=${encodeURIComponent("主页不存在")}`, 303);
+  }
+  const language = raw === "英文" ? "英语" : raw === "繁體中文" ? "繁体中文" : raw;
+  await c.env.DB.prepare("UPDATE accounts SET language=? WHERE user_id=? AND id=?")
+    .bind(language, user.id, id)
+    .run();
+  await audit(
+    c,
+    "account_language",
+    `account:${id}`,
+    `${acc.name || ""} → ${language || "未分类"}`,
+  );
+  return c.redirect(
+    `/accounts?msg=${encodeURIComponent(`主页 #${id} 语言已设为 ${language || "未分类"}`)}`,
     303,
   );
 });

@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.23"
+CLIENT_VERSION = "2026-12-22.24"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -935,6 +935,44 @@ def _series_key(title: str) -> str:
     return s
 
 
+def _normalize_drama_language(value: str, title: str = "") -> str:
+    """把上游语言字段归一为后台主页语言分类（英语/繁体中文/阿拉伯语等）。"""
+    raw = str(value or "").strip()
+    low = raw.lower()
+    if raw:
+        if "阿拉伯" in raw or "arab" in low:
+            return "阿拉伯语"
+        if "繁体" in raw or "繁體" in raw or "traditional" in low or low in ("zh-tw", "zh-hk"):
+            return "繁体中文"
+        if "日语" in raw or "日語" in raw or "japanese" in low or low in ("ja", "jp") or low.startswith("ja-"):
+            return "日语"
+        if "西班牙" in raw or "spanish" in low or low in ("es",) or low.startswith("es-"):
+            return "西班牙语"
+        if "韩语" in raw or "韓語" in raw or "korean" in low or low in ("ko", "kr"):
+            return "韩语"
+        if "泰语" in raw or "泰語" in raw or "thai" in low or low in ("th",):
+            return "泰语"
+        if "中文" in raw or "chinese" in low or low in ("zh", "cn", "zh-cn"):
+            return "中文"
+        if "英语" in raw or "英文" in raw or "english" in low or low == "en" or low.startswith("en-"):
+            return "英语"
+        return raw
+    # 上游未标注语言时按标题字符粗略兜底，避免把阿拉伯语等误归到英语配额
+    if re.search(r"[\u0600-\u06ff]", title or ""):
+        return "阿拉伯语"
+    if re.search(r"[\u3040-\u30ff]", title or ""):
+        return "日语"
+    if re.search(r"[\uac00-\ud7af]", title or ""):
+        return "韩语"
+    if re.search(r"[\u0e00-\u0e7f]", title or ""):
+        return "泰语"
+    if re.search(r"[\u4e00-\u9fff]", title or ""):
+        return "中文"
+    if re.search(r"[A-Za-z]", title or ""):
+        return "英语"
+    return ""
+
+
 # ---------------------------------------------------------------- 爆款参考匹配
 def _norm_hit_title(text: str) -> str:
     import unicodedata
@@ -1057,7 +1095,7 @@ def _hit_priority(row: dict, confidence: float, max_hot: float, total_rows: int)
 
 def _load_auto_select_state() -> dict:
     today = time.strftime("%Y-%m-%d")
-    state = {"date": today, "daily_ids": [], "attempted": {}}
+    state = {"date": today, "daily_ids": [], "daily_lang_ids": {}, "attempted": {}}
     try:
         if AUTO_SELECT_STATE_PATH.is_file():
             raw = json.loads(AUTO_SELECT_STATE_PATH.read_text(encoding="utf-8"))
@@ -1066,6 +1104,13 @@ def _load_auto_select_state() -> dict:
                 ids = raw.get("daily_ids")
                 if isinstance(ids, list):
                     state["daily_ids"] = [str(x) for x in ids if str(x).strip()]
+                lang_ids = raw.get("daily_lang_ids")
+                if isinstance(lang_ids, dict):
+                    for lang, vals in lang_ids.items():
+                        if isinstance(vals, list):
+                            state["daily_lang_ids"][str(lang)] = [
+                                str(x) for x in vals if str(x).strip()
+                            ]
                 att = raw.get("attempted")
                 if isinstance(att, dict):
                     state["attempted"] = {str(k): float(v) for k, v in att.items()}
@@ -1074,6 +1119,7 @@ def _load_auto_select_state() -> dict:
     if state["date"] != today:
         state["date"] = today
         state["daily_ids"] = []
+        state["daily_lang_ids"] = {}
     cutoff = time.time() - 2 * 86400
     state["attempted"] = {k: v for k, v in state["attempted"].items() if v >= cutoff}
     return state
@@ -1196,6 +1242,7 @@ def load_config() -> dict:
         "client_token": "",
         "client_token_machine": "",
         "auto_select_enabled": True,
+        "auto_select_dynamic": True,
         "auto_select_daily": 10,
         "auto_select_cps_min": 50,
         "auto_select_exclude": "DramaBox,GoodShort",
@@ -4755,7 +4802,13 @@ class App:
         ttk.Checkbutton(auto_row, text="启用自动选剧", variable=self.auto_enabled_var).pack(
             side="left", padx=(0, 10)
         )
-        ttk.Label(auto_row, text="每天部数").pack(side="left")
+        self.auto_dynamic_var = tk.BooleanVar(
+            value=bool(self.cfg.get("auto_select_dynamic", True))
+        )
+        ttk.Checkbutton(
+            auto_row, text="按主页动态配额", variable=self.auto_dynamic_var
+        ).pack(side="left", padx=(0, 10))
+        ttk.Label(auto_row, text="备用部数").pack(side="left")
         self.auto_daily_var = tk.StringVar(value=str(self.cfg.get("auto_select_daily", 10)))
         ttk.Spinbox(auto_row, from_=1, to=100, width=5, textvariable=self.auto_daily_var).pack(
             side="left", padx=(4, 10)
@@ -8388,6 +8441,8 @@ class App:
                 cfg["agent_headless"] = bool(self.agent_headless_var.get())
         if self.role == "pull" and hasattr(self, "auto_enabled_var"):
             cfg["auto_select_enabled"] = bool(self.auto_enabled_var.get())
+            if hasattr(self, "auto_dynamic_var"):
+                cfg["auto_select_dynamic"] = bool(self.auto_dynamic_var.get())
             try:
                 cfg["auto_select_daily"] = max(1, min(100, int(float(self.auto_daily_var.get() or 10))))
             except Exception:
@@ -11965,9 +12020,12 @@ class App:
         except Exception:
             cps = 50.0
         excl = str(self.cfg.get("auto_select_exclude") or "").strip() or "无"
+        dynamic = bool(self.cfg.get("auto_select_dynamic", True))
+        mode_text = "动态配额（按主页未来7天计划需求）" if dynamic else f"{len(state['daily_ids'])}/{quota} 部"
+        lang_text = "按主页语言强制匹配" if dynamic else "语言不限"
         self.auto_progress_var.set(
-            f"今日已自动选剧 {len(state['daily_ids'])}/{quota} 部 · CPS≥{cps:g}% · "
-            f"排除剧场：{excl} · 语言不限"
+            f"今日已自动选剧 {len(state['daily_ids'])} 部 · {mode_text} · CPS≥{cps:g}% · "
+            f"排除剧场：{excl} · {lang_text}"
         )
 
     def _refresh_hitlist_label(self) -> None:
@@ -12191,13 +12249,59 @@ class App:
         except Exception:
             cps_min = 50.0
         excluded = parse_excluded_theaters(str(cfg.get("auto_select_exclude") or "DramaBox,GoodShort"))
+        dynamic = bool(cfg.get("auto_select_dynamic", True))
+        dynamic_quotas: dict = {}
+        if dynamic:
+            try:
+                plan = self._api_request(
+                    "GET", "/api/agent/auto-select-plan", token=self._client_token()
+                )
+                rows = plan.get("languages") if isinstance(plan, dict) else None
+                if isinstance(rows, list):
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            continue
+                        lang = _normalize_drama_language(str(row.get("language") or ""))
+                        q = int(row.get("quota") or 0)
+                        if lang and q > 0:
+                            dynamic_quotas[lang] = dynamic_quotas.get(lang, 0) + q
+                if dynamic_quotas:
+                    total_posts = plan.get("total_daily_posts") if isinstance(plan, dict) else ""
+                    self.log(
+                        "[自动选剧] 动态配额："
+                        + "、".join(f"{k} {v} 部" for k, v in dynamic_quotas.items())
+                        + f"（按主页未来7天计划需求换算，当前日均需求 {total_posts} 条，3集/部）"
+                    )
+                else:
+                    self.log("[自动选剧] 当前没有活跃主页的排期需求，本轮跳过")
+                    return
+            except Exception as exc:
+                self.log(f"[自动选剧] 获取动态配额失败，回退本地固定部数：{exc}")
+                dynamic = False
         state = _load_auto_select_state()
-        done = len(state["daily_ids"])
-        remaining = quota - done
+        remaining_by_lang: dict = {}
+        if dynamic:
+            lang_done = {
+                lang: len(state["daily_lang_ids"].get(lang, [])) for lang in dynamic_quotas
+            }
+            remaining_by_lang = {
+                lang: max(0, q - lang_done.get(lang, 0))
+                for lang, q in dynamic_quotas.items()
+            }
+            done = sum(lang_done.values())
+            remaining = sum(remaining_by_lang.values())
+            quota = sum(dynamic_quotas.values())
+            progress_text = "、".join(
+                f"{lang} {lang_done.get(lang, 0)}/{q}" for lang, q in dynamic_quotas.items()
+            )
+        else:
+            done = len(state["daily_ids"])
+            remaining = quota - done
+            progress_text = f"{done}/{quota}"
         self.ui(self._refresh_auto_select_label)
         if remaining <= 0:
             if manual:
-                self.log(f"[自动选剧] 今日配额已完成 {done}/{quota} 部，明天再选。")
+                self.log(f"[自动选剧] 今日配额已完成（{progress_text}），明天再选。")
             return
         if not STATE_PATH.exists():
             if manual or not self._auto_login_warned:
@@ -12206,8 +12310,9 @@ class App:
             return
         self._auto_login_warned = False
         self.log(
-            f"[自动选剧] 开始：今日 {done}/{quota}，本轮最多选 {remaining} 部；"
-            f"排除剧场={sorted(excluded) or '无'}，CPS≥{cps_min:g}%，语言不限"
+            f"[自动选剧] 开始：今日 {progress_text}，本轮最多选 {remaining} 部；"
+            f"排除剧场={sorted(excluded) or '无'}，CPS≥{cps_min:g}%，"
+            + ("按主页语言强制配额" if dynamic else "语言不限")
         )
         try:
             tasks = fetch_task_list("", 1, headed=False, log=self.log)
@@ -12288,7 +12393,7 @@ class App:
         attempted = set(state.get("attempted", {}).keys())
         batch_keys: set = set()
         candidates = []
-        skipped_theater = skipped_dup = skipped_cps = 0
+        skipped_theater = skipped_dup = skipped_cps = skipped_lang = 0
         for item in tasks:
             tid = str(item.get("id") or "").strip()
             if not tid or tid in existing_ids or tid in attempted:
@@ -12312,6 +12417,10 @@ class App:
                 rate = 0.0
             if rate < cps_min:
                 skipped_cps += 1
+                continue
+            item_lang = _normalize_drama_language(str(item.get("language") or ""), title)
+            if dynamic and remaining_by_lang.get(item_lang, 0) <= 0:
+                skipped_lang += 1
                 continue
             skey = _series_key(title or str(item.get("alias") or ""))
             if skey and (skey in existing_keys or skey in batch_keys):
@@ -12340,20 +12449,41 @@ class App:
                 score = base_score
             if skey:
                 batch_keys.add(skey)
-            candidates.append((score, item, thread, rate, title, hit_conf, hit_row))
+            candidates.append((score, item, thread, rate, title, hit_conf, hit_row, item_lang))
 
         self.log(
             f"[自动选剧] 列表 {len(tasks)} 条，排除剧场 {skipped_theater} 条、"
-            f"低于 CPS {skipped_cps} 条、重复 {skipped_dup} 条，候选 {len(candidates)} 部"
+            f"低于 CPS {skipped_cps} 条、语言配额已满 {skipped_lang} 条、重复 {skipped_dup} 条，"
+            f"候选 {len(candidates)} 部"
         )
         if not candidates:
+            self.log("[自动选剧] 没有符合当前语言配额且满足条件的候选剧")
             return
         candidates.sort(key=lambda x: x[0], reverse=True)
-        picked = candidates[:remaining]
+        if dynamic:
+            picked = []
+            lang_budget = dict(remaining_by_lang)
+            for cand in candidates:
+                lang = cand[7]
+                if lang_budget.get(lang, 0) <= 0:
+                    continue
+                picked.append(cand)
+                lang_budget[lang] -= 1
+                if len(picked) >= remaining:
+                    break
+            missing = sum(v for v in lang_budget.values() if v > 0)
+            if missing > 0:
+                self.log(
+                    f"[自动选剧] 语言配额尚有 {missing} 部缺口："
+                    + "、".join(f"{k} 缺 {v} 部" for k, v in lang_budget.items() if v > 0)
+                )
+        else:
+            picked = candidates[:remaining]
+        self.log(f"[自动选剧] 本轮计划选 {len(picked)} 部")
         hit_candidates = sum(1 for c in candidates if c[6] is not None)
         if hit_rows:
             self.log(f"[自动选剧] 爆款参考匹配到候选 {hit_candidates} 部，优先选取")
-        for idx, (score, item, theater, rate, title, hit_conf, hit_row) in enumerate(picked, 1):
+        for idx, (score, item, theater, rate, title, hit_conf, hit_row, pick_lang) in enumerate(picked, 1):
             tid = str(item.get("id") or "")
             self.set_status(f"自动选剧 {idx}/{len(picked)}：{title[:16]}")
             if hit_row is not None:
@@ -12365,7 +12495,7 @@ class App:
                 hit_note = "爆款=否"
             self.log(
                 f"[自动选剧] {idx}/{len(picked)} 选中 #{tid}《{title}》"
-                f"剧场={theater or '-'} 语言={item.get('language') or '-'} "
+                f"剧场={theater or '-'} 语言={pick_lang or '-'} "
                 f"分成={rate:g}% 分数={score:.1f} {hit_note}"
             )
             try:
@@ -12386,6 +12516,10 @@ class App:
                 continue
             if tid not in state["daily_ids"]:
                 state["daily_ids"].append(tid)
+            if pick_lang:
+                lang_ids = state["daily_lang_ids"].setdefault(pick_lang, [])
+                if tid not in lang_ids:
+                    lang_ids.append(tid)
             _save_auto_select_state(state)
             self.ui(self._refresh_auto_select_label)
             self.set_status(f"自动上传 {tid}")
@@ -12395,7 +12529,14 @@ class App:
                     self.log(f"[自动选剧] #{tid} 已拉取，但上传未全部成功，请到「上传状态」查看")
             except Exception as exc:
                 self.log(f"[自动选剧] #{tid} 上传异常：{exc}")
-        self.log(f"[自动选剧] 本轮结束：今日已自动选 {len(state['daily_ids'])}/{quota} 部")
+        if dynamic:
+            done_text = "、".join(
+                f"{lang} {len(state['daily_lang_ids'].get(lang, []))}/{q}"
+                for lang, q in dynamic_quotas.items()
+            )
+            self.log(f"[自动选剧] 本轮结束：今日各语言进度 {done_text}，共 {len(state['daily_ids'])} 部")
+        else:
+            self.log(f"[自动选剧] 本轮结束：今日已自动选 {len(state['daily_ids'])}/{quota} 部")
         self.ui(self.refresh_all)
         self.ui(self._refresh_auto_select_label)
 

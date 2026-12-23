@@ -32,6 +32,40 @@ export interface Account {
   profile_checked_at?: string | null;
   profile_note?: string | null;
   health?: string | null;
+  /** 主页语言分类（英语/繁体中文/阿拉伯语等）；排期时只匹配同语言剧集 */
+  language?: string | null;
+}
+
+/** 统一主页/剧集语言标签；空值表示未分类。 */
+export function normalizeLanguage(value: string | null | undefined): string {
+  const s = String(value ?? "").trim();
+  if (!s) return "";
+  const low = s.toLowerCase();
+  if (s === "英文" || low === "english" || low === "en" || low.startsWith("en-")) {
+    return "英语";
+  }
+  if (
+    s === "繁體中文" ||
+    low === "traditional chinese" ||
+    low === "zh-tw" ||
+    low === "zh-hk"
+  ) {
+    return "繁体中文";
+  }
+  if (s === "中文简体") return "中文";
+  if (low === "arabic" || low === "ar" || low.startsWith("ar-")) return "阿拉伯语";
+  if (low === "japanese" || low === "ja" || low === "jp" || low.startsWith("ja-")) {
+    return "日语";
+  }
+  if (low === "spanish" || low === "es" || low.startsWith("es-")) return "西班牙语";
+  if (low === "korean" || low === "ko" || low === "kr" || low.startsWith("ko-")) {
+    return "韩语";
+  }
+  if (low === "thai" || low === "th" || low.startsWith("th-")) return "泰语";
+  if (low === "chinese" || low === "zh" || low === "cn" || low === "zh-cn") {
+    return "中文";
+  }
+  return s;
 }
 
 export interface Episode {
@@ -1658,6 +1692,7 @@ export async function topUpPlanQuotas(
     .prepare(
       "SELECT ap.*, a.name AS account_name, a.platform AS account_platform, a.page_url AS account_page_url," +
         " a.created_at AS account_created_at, a.warmup_until AS account_warmup_until," +
+        " a.language AS account_language," +
         " t.stages AS t_stages, t.drama_scope AS t_scope, t.drama_ids AS t_drama_ids, t.timezone AS t_timezone" +
         " FROM account_plans ap" +
         " JOIN accounts a ON a.id=ap.account_id" +
@@ -1871,6 +1906,7 @@ export async function generatePlanPosts(
     .prepare(
       "SELECT ap.*, a.name AS account_name, a.platform AS account_platform, a.page_url AS account_page_url," +
         " a.created_at AS account_created_at, a.warmup_until AS account_warmup_until," +
+        " a.language AS account_language," +
         " t.name AS template_name, t.stages AS t_stages, t.daily_slots AS t_slots," +
         " t.drama_scope AS t_scope, t.drama_ids AS t_drama_ids, t.timezone AS t_timezone" +
         " FROM account_plans ap" +
@@ -1887,6 +1923,7 @@ export async function generatePlanPosts(
         account_page_url: string | null;
         account_created_at: string;
         account_warmup_until: string | null;
+        account_language: string | null;
         template_name: string | null;
         t_stages: string | null;
         t_slots: string | null;
@@ -1898,7 +1935,14 @@ export async function generatePlanPosts(
   if (!plans.results.length) return 0;
 
   let content:
-    | Array<{ episode: Episode; file: string; epNo: number; total: number; epOrder: number }>
+    | Array<{
+        episode: Episode;
+        file: string;
+        epNo: number;
+        total: number;
+        epOrder: number;
+        lang: string;
+      }>
     | null = null;
   let created = 0;
 
@@ -1964,6 +2008,9 @@ export async function generatePlanPosts(
         let epOrder = 0;
         for (const ep of episodes.results) {
           const files = await episodeVideoFiles(bucket, ep, userId);
+          const lang =
+            normalizeLanguage(ep.language) ||
+            normalizeLanguage(detectLanguage(ep.title, ep.promo_copy ?? ""));
           files.forEach((file, i) => {
             content!.push({
               episode: ep,
@@ -1971,6 +2018,7 @@ export async function generatePlanPosts(
               epNo: Number(/\d+/.exec(file)?.[0] ?? i + 1),
               total: files.length,
               epOrder,
+              lang,
             });
           });
           epOrder += 1;
@@ -1984,10 +2032,13 @@ export async function generatePlanPosts(
             .all<{ episode_id: number; video_file: string | null }>()
         ).results.map((r) => itemKey(r.episode_id, r.video_file)),
       );
-      const pool =
-        scope === "selected"
-          ? content.filter((item) => dramaIds.includes(item.episode.id))
-          : content;
+      // 主页语言强制匹配：已分类主页只排同语言剧集；未分类主页不限制。
+      const pageLanguage = normalizeLanguage(plan.account_language);
+      const pool = content.filter((item) => {
+        if (scope === "selected" && !dramaIds.includes(item.episode.id)) return false;
+        if (pageLanguage && item.lang !== pageLanguage) return false;
+        return true;
+      });
       // 排剧规则：
       // 1) 先过滤该主页已经排过/发过的素材（同账号不重复）；
       // 2) 优先选全平台使用次数最少的素材，没人排过的（次数 0）最先发布；
@@ -2108,7 +2159,7 @@ export async function computeMaterialGaps(
   const plans = await db
     .prepare(
       "SELECT ap.account_id, ap.start_date, ap.stages AS plan_stages, ap.daily_slots AS plan_slots," +
-        " a.name AS account_name, a.machine, a.created_at AS account_created_at," +
+        " a.name AS account_name, a.machine, a.created_at AS account_created_at, a.language AS account_language," +
         " t.stages AS t_stages, t.daily_slots AS t_slots, t.drama_scope AS t_scope, t.drama_ids AS t_drama_ids" +
         " FROM account_plans ap JOIN accounts a ON a.id=ap.account_id" +
         " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
@@ -2124,6 +2175,7 @@ export async function computeMaterialGaps(
       account_name: string;
       machine: string | null;
       account_created_at: string;
+      account_language: string | null;
       t_stages: string | null;
       t_slots: string | null;
       t_scope: string | null;
@@ -2135,10 +2187,13 @@ export async function computeMaterialGaps(
     .prepare("SELECT * FROM episodes WHERE user_id=? AND status='active' ORDER BY created_at, id")
     .bind(userId)
     .all<Episode>();
-  const content: Array<{ episodeId: number; file: string }> = [];
+  const content: Array<{ episodeId: number; file: string; lang: string }> = [];
   for (const ep of episodes.results) {
     const files = await episodeVideoFiles(bucket, ep, userId);
-    for (const file of files) content.push({ episodeId: ep.id, file });
+    const lang =
+      normalizeLanguage(ep.language) ||
+      normalizeLanguage(detectLanguage(ep.title, ep.promo_copy ?? ""));
+    for (const file of files) content.push({ episodeId: ep.id, file, lang });
   }
 
   const today = todayStr();
@@ -2153,7 +2208,12 @@ export async function computeMaterialGaps(
         scopeIds = [];
       }
     }
-    const pool = scopeIds ? content.filter((item) => scopeIds!.includes(item.episodeId)) : content;
+    const pageLanguage = normalizeLanguage(plan.account_language);
+    const pool = content.filter((item) => {
+      if (scopeIds && !scopeIds.includes(item.episodeId)) return false;
+      if (pageLanguage && item.lang !== pageLanguage) return false;
+      return true;
+    });
     const usedRows = await db
       .prepare("SELECT episode_id, video_file FROM posts WHERE user_id=? AND account_id=?")
       .bind(userId, plan.account_id)
@@ -2185,5 +2245,105 @@ export async function computeMaterialGaps(
     });
   }
   return gaps.sort((a, b) => a.remaining - a.need - (b.remaining - b.need));
+}
+
+export interface AutoSelectLanguageQuota {
+  language: string;
+  pages: number;
+  seven_day_posts: number;
+  daily_posts: number;
+  quota: number;
+}
+
+export interface AutoSelectQuotaPlan {
+  window_days: number;
+  episodes_per_drama: number;
+  total_daily_posts: number;
+  total_quota: number;
+  languages: AutoSelectLanguageQuota[];
+}
+
+/**
+ * 动态选剧配额：按各语言主页未来 7 天的计划发布条数（阶段 × 每日上限）换算。
+ * 保持 3 集/部的模式，每部剧可提供 3 条内容，因此每日新增剧数 = ceil(7天发布需求 / 7 / 3)。
+ */
+export async function computeAutoSelectPlan(
+  db: D1Database,
+  userId: number,
+  days = 7,
+): Promise<AutoSelectQuotaPlan> {
+  const policy = await getPublishPolicy(db, userId);
+  const plans = await db
+    .prepare(
+      "SELECT ap.account_id, ap.start_date, ap.stages AS plan_stages," +
+        " a.created_at AS account_created_at, a.language AS account_language," +
+        " t.stages AS t_stages, t.timezone AS t_timezone" +
+        " FROM account_plans ap JOIN accounts a ON a.id=ap.account_id" +
+        " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
+        " WHERE ap.user_id=? AND ap.status='active' AND a.status='active'" +
+        " AND a.platform='facebook'",
+    )
+    .bind(userId)
+    .all<{
+      account_id: number;
+      start_date: string;
+      plan_stages: string | null;
+      account_created_at: string;
+      account_language: string | null;
+      t_stages: string | null;
+      t_timezone: string | null;
+    }>();
+
+  const byLanguage = new Map<
+    string,
+    { pages: Set<number>; posts: number }
+  >();
+  const gap = Math.max(1, Number(policy.interval_min) || 10);
+  for (const plan of plans.results) {
+    const language = normalizeLanguage(plan.account_language) || "英语";
+    const entry = byLanguage.get(language) ?? {
+      pages: new Set<number>(),
+      posts: 0,
+    };
+    entry.pages.add(plan.account_id);
+    const stages = plan.t_stages || plan.plan_stages || DEFAULT_PLAN_STAGES;
+    const tz = plan.t_timezone || "Asia/Shanghai";
+    for (let i = 1; i <= days; i++) {
+      const target = tzDateStr(tz, i);
+      const cap = Math.max(
+        0,
+        Math.min(
+          stageDaily(stages, planDayNo(plan.start_date, target)),
+          accountDailyLimitOn(policy, plan.account_created_at, target),
+        ),
+      );
+      if (cap <= 0) continue;
+      const slots = dynamicPlanSlots(policy.windows, cap, gap).length;
+      entry.posts += Math.min(cap, slots);
+    }
+    byLanguage.set(language, entry);
+  }
+
+  const languages: AutoSelectLanguageQuota[] = Array.from(byLanguage.entries())
+    .map(([language, entry]) => {
+      const dailyPosts = Math.round((entry.posts / days) * 10) / 10;
+      return {
+        language,
+        pages: entry.pages.size,
+        seven_day_posts: entry.posts,
+        daily_posts: dailyPosts,
+        quota: entry.posts > 0 ? Math.max(1, Math.ceil(entry.posts / days / 3)) : 0,
+      };
+    })
+    .sort((a, b) => b.pages - a.pages || a.language.localeCompare(b.language));
+
+  const totalSevenDayPosts = languages.reduce((sum, x) => sum + x.seven_day_posts, 0);
+  return {
+    window_days: days,
+    episodes_per_drama: 3,
+    total_daily_posts: Math.round((totalSevenDayPosts / days) * 10) / 10,
+    total_quota: languages.reduce((sum, x) => sum + x.quota, 0),
+    languages,
+  };
 }
 

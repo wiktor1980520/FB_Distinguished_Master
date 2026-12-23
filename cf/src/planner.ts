@@ -1,5 +1,5 @@
 /** Phase 2：用大模型生成当天发布规划（主页 × 剧集 × 时段）。 */
-import { Plan, generatePost, nowTs } from "./data";
+import { Plan, detectLanguage, generatePost, normalizeLanguage, nowTs } from "./data";
 
 interface PlanEnv {
   DB: D1Database;
@@ -166,7 +166,7 @@ async function askAi(env: PlanEnv, prompt: string): Promise<string> {
 function buildPrompt(
   date: string,
   perAccount: number,
-  accounts: Array<{ id: number; name: string; platform: string }>,
+  accounts: Array<{ id: number; name: string; platform: string; language: string }>,
   episodes: Array<{
     id: number;
     title: string;
@@ -194,9 +194,10 @@ function buildPrompt(
     `1. Return exactly ${target} assignments when possible.`,
     `2. Each account gets at most ${perAccount} assignments; never assign the same episode twice to one account.`,
     `3. Prefer episodes with more clicks, but assign any single episode to at most ${perEpisodeCap} accounts.`,
-    "4. Spread languages and series across accounts; if an account name hints at a language, prefer that language.",
-    '5. slot must be one of "morning", "afternoon", "evening".',
-    "6. reason: at most 20 Chinese characters, explaining why this episode fits this account.",
+    "4. HARD LANGUAGE MATCH: if an account has a non-empty language, only assign episodes with the same language; unclassified accounts accept any language.",
+    "5. Spread series across accounts; do not assign the same episode to all accounts.",
+    '6. slot must be one of "morning", "afternoon", "evening".',
+    "7. reason: at most 20 Chinese characters, explaining why this episode fits this account.",
     "",
     'Return only JSON: {"plans":[{"account_id":1,"episode_id":2,"slot":"evening","reason":"高点击剧集"}]}',
   ].join("\n");
@@ -216,10 +217,10 @@ export async function generateAiPlans(
 
   const accountRows = await db
     .prepare(
-      "SELECT id, name, platform FROM accounts WHERE user_id=? AND status='active' ORDER BY id",
+      "SELECT id, name, platform, language FROM accounts WHERE user_id=? AND status='active' ORDER BY id",
     )
     .bind(userId)
-    .all<{ id: number; name: string; platform: string }>();
+    .all<{ id: number; name: string; platform: string; language: string | null }>();
   const accounts = accountRows.results.filter((a) => PUBLISHABLE.includes(a.platform));
 
   const episodeRows = await db
@@ -246,11 +247,17 @@ export async function generateAiPlans(
   const episodes = episodeRows.results.map((ep) => ({
     id: ep.id,
     title: ep.title,
-    language: ep.language ?? "",
+    language:
+      normalizeLanguage(ep.language) ||
+      normalizeLanguage(detectLanguage(ep.title, ep.promo_copy ?? "")),
     series: ep.series_name ?? "",
     clicks: ep.clicks,
     snippet: (ep.promo_copy ?? "").replace(/\s+/g, " ").slice(0, 180),
   }));
+  const accountLanguage = new Map(
+    accounts.map((a) => [a.id, normalizeLanguage(a.language)]),
+  );
+  const episodeLanguage = new Map(episodes.map((ep) => [ep.id, ep.language]));
 
   let warning = "";
   let usedAi = false;
@@ -261,7 +268,12 @@ export async function generateAiPlans(
       buildPrompt(
         date,
         perAccount,
-        accounts.map((a) => ({ id: a.id, name: a.name, platform: a.platform })),
+        accounts.map((a) => ({
+          id: a.id,
+          name: a.name,
+          platform: a.platform,
+          language: accountLanguage.get(a.id) || "",
+        })),
         episodes,
       ),
     );
@@ -279,6 +291,8 @@ export async function generateAiPlans(
   const perAccountCount = new Map<number, number>();
   for (const item of assignments) {
     if (!accountIds.has(item.account_id) || !episodeIds.has(item.episode_id)) continue;
+    const pageLang = accountLanguage.get(item.account_id) || "";
+    if (pageLang && episodeLanguage.get(item.episode_id) !== pageLang) continue;
     const key = `${item.account_id}:${item.episode_id}`;
     if (seen.has(key)) continue;
     const count = perAccountCount.get(item.account_id) ?? 0;
@@ -288,25 +302,23 @@ export async function generateAiPlans(
     valid.push(item);
   }
 
-  // 大模型给得不够时，用均衡轮换补齐，保证每个主页都有内容可发
+  // 大模型给得不够时，用均衡轮换补齐；补齐也严格遵守主页语言分类。
   const episodeIndexById = new Map(episodes.map((ep, i) => [ep.id, i]));
-  let cursor = 0;
   for (const account of accounts) {
+    const pageLang = accountLanguage.get(account.id) || "";
+    const matching = episodes.filter((ep) => !pageLang || ep.language === pageLang);
+    if (!matching.length) continue;
     let count = perAccountCount.get(account.id) ?? 0;
-    while (count < perAccount) {
-      const ep = episodes[cursor % episodes.length];
-      cursor += 1;
+    for (let guard = 0; count < perAccount && guard < matching.length * 3; guard++) {
+      const ep = matching[(count + guard) % matching.length];
       const key = `${account.id}:${ep.id}`;
-      if (seen.has(key)) {
-        if (seen.size >= accounts.length * perAccount) break;
-        continue;
-      }
+      if (seen.has(key)) continue;
       seen.add(key);
       perAccountCount.set(account.id, count + 1);
       valid.push({
         account_id: account.id,
         episode_id: ep.id,
-        slot: SLOT_ORDER[cursor % SLOT_ORDER.length],
+        slot: SLOT_ORDER[(count + guard) % SLOT_ORDER.length],
         reason: "均衡轮换",
       });
       count += 1;

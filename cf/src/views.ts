@@ -954,6 +954,17 @@ export interface ImportViewState {
   warnings?: Array<{ line: number; text: string }>;
 }
 
+const PAGE_LANGUAGE_OPTIONS = [
+  "英语",
+  "繁体中文",
+  "中文",
+  "阿拉伯语",
+  "日语",
+  "西班牙语",
+  "韩语",
+  "泰语",
+];
+
 const ACCOUNT_STATE: Record<string, [string, string]> = {
   active: ["active", "启用"],
   pending: ["pending", "待下发"],
@@ -1177,9 +1188,28 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
           `<button class="btn sm danger" type="submit">删除</button></form>`,
       );
 
+      const langValue = (r.language || "").trim();
+      const langOptions = Array.from(
+        new Set([...PAGE_LANGUAGE_OPTIONS, ...(langValue ? [langValue] : [])]),
+      );
+      const languageCell =
+        r.platform === "facebook_profile"
+          ? '<span class="muted">-</span>'
+          : `<form method="post" action="/accounts/${r.id}/language" style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">` +
+            '<select name="language" style="width:auto;padding:3px 6px;font-size:12px">' +
+            `<option value=""${langValue ? "" : " selected"}>未分类（不限）</option>` +
+            langOptions
+              .map(
+                (lang) =>
+                  `<option value="${e(lang)}"${lang === langValue ? " selected" : ""}>${e(lang)}</option>`,
+              )
+              .join("") +
+            '</select><button class="btn sm" type="submit">保存</button></form>';
+
       return (
         `<tr><td>${platformBadge(r.platform)}</td><td>${relCell}</td><td><strong>${e(r.name)}</strong>` +
         `<div class="muted mono">${e(r.handle ?? "")}</div></td>` +
+        `<td>${languageCell}</td>` +
         `<td class="mono">${e(machineShown || "-")}${envCell}</td>` +
         `<td>${authCell}</td>` +
         `<td class="mono muted" style="max-width:200px">${e(r.page_url ?? "")}</td>` +
@@ -1201,8 +1231,8 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
 <div class="sub">个人账号 ${profCount} 个 · 公共主页 ${pageCount} 个 · 已关联所属个人号 ${linkedCount}/${pageCount}。服务端导入的 FB 账号会加密保存并自动下发给在线客户端校验 Cookie、登记主页；校验失败或登录异常会转为「待人工处理」并停止分发。公共主页仍由绑定机器的客户端浏览器自动发布；个人账号只用于创建公共主页，不参与发布。每个账号 1 条独立短链，点击自动归因。</div>
 ${msg ? `<div class="banner"><div><strong>${e(msg)}</strong></div></div>` : ""}
 <div class="card nopad">
-<table><thead><tr><th>平台</th><th>类型 / 关联</th><th>主页</th><th>机器</th><th>凭证 / 分发</th><th>链接</th><th>已发布</th><th>点击</th><th>状态</th><th>操作</th></tr></thead>
-<tbody>${trs || '<tr><td colspan="10" class="muted">还没有主页账号。可以点右上角「导入 FB 账号」从服务端导入，或在客户端登录后同步上报。</td></tr>'}</tbody></table>
+<table><thead><tr><th>平台</th><th>类型 / 关联</th><th>主页</th><th>语言</th><th>机器</th><th>凭证 / 分发</th><th>链接</th><th>已发布</th><th>点击</th><th>状态</th><th>操作</th></tr></thead>
+<tbody>${trs || '<tr><td colspan="11" class="muted">还没有主页账号。可以点右上角「导入 FB 账号」从服务端导入，或在客户端登录后同步上报。</td></tr>'}</tbody></table>
 </div>
 `;
   return page("主页账号", "/accounts", body, user);
