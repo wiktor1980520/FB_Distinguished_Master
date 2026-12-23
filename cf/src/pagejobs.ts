@@ -7,6 +7,7 @@ import {
   Episode,
   ensureLink,
   ensurePlanTemplates,
+  normalizeLanguage,
   nowTs,
   todayStr,
 } from "./data";
@@ -28,6 +29,7 @@ export interface PageJob {
   name: string;
   category: string;
   bio: string;
+  language: string;
   status: string;
   attempts: number;
   error: string;
@@ -42,48 +44,166 @@ export interface PageJobRow extends PageJob {
   account_page_url: string | null;
 }
 
-const PAGE_ADJ = [
-  "Midnight",
-  "Golden",
-  "Velvet",
-  "Neon",
-  "Secret",
-  "Whisper",
-  "Crimson",
-  "Lunar",
-  "Urban",
-  "Wild",
-  "Silent",
-  "Amber",
-];
-const PAGE_NOUN = [
-  "Drama Hub",
-  "Reel Stories",
-  "Short Drama",
-  "Story Room",
-  "Episode Box",
-  "Binge Corner",
-  "Series Club",
-  "Drama Daily",
-];
-const PAGE_SUFFIX = ["", "", "", "TV", "Official", "HQ"];
-const PAGE_BIO = [
-  "Daily short drama clips and full episodes. New drops every day.",
-  "Binge-worthy short dramas, updated daily. Full episodes inside.",
-  "Romance, secrets and twists — new short drama episodes every day.",
-];
+interface PageLanguageTemplate {
+  order: "adj_noun" | "noun_adj";
+  join: string;
+  adj: string[];
+  noun: string[];
+  suffix: string[];
+  bio: string[];
+  watchLabel: string;
+}
+
+const PAGE_LANGUAGE_TEMPLATES: Record<string, PageLanguageTemplate> = {
+  英语: {
+    order: "adj_noun",
+    join: " ",
+    adj: [
+      "Midnight",
+      "Golden",
+      "Velvet",
+      "Neon",
+      "Secret",
+      "Whisper",
+      "Crimson",
+      "Lunar",
+      "Urban",
+      "Wild",
+      "Silent",
+      "Amber",
+    ],
+    noun: [
+      "Drama Hub",
+      "Reel Stories",
+      "Short Drama",
+      "Story Room",
+      "Episode Box",
+      "Binge Corner",
+      "Series Club",
+      "Drama Daily",
+    ],
+    suffix: ["", "", "", "TV", "Official", "HQ"],
+    bio: [
+      "Daily short drama clips and full episodes. New drops every day.",
+      "Binge-worthy short dramas, updated daily. Full episodes inside.",
+      "Romance, secrets and twists — new short drama episodes every day.",
+    ],
+    watchLabel: "Watch full series:",
+  },
+  阿拉伯语: {
+    order: "noun_adj",
+    join: " ",
+    adj: ["الليل", "الذهبية", "السرية", "الملكية", "المثيرة", "الغامضة", "المشرقة", "الأرجوانية"],
+    noun: ["دراما", "قصص", "حكايات", "مسلسلات", "مشاهد"],
+    suffix: ["", " TV", " Official", " HQ"],
+    bio: [
+      "مقاطع دراما قصيرة يومية وحلقات كاملة. جديد كل يوم.",
+      "قصص قصيرة مشوقة تُحدّث يومياً. الحلقات الكاملة بالداخل.",
+      "رومانسية وأسرار ومفاجآت — حلقات دراما قصيرة جديدة كل يوم.",
+    ],
+    watchLabel: "شاهد المسلسل الكامل:",
+  },
+  繁体中文: {
+    order: "adj_noun",
+    join: "",
+    adj: ["午夜", "黃金", "絲絨", "霓虹", "秘密", "低語", "緋紅", "月光", "都市", "野生", "寂靜", "琥珀"],
+    noun: ["短劇", "劇場", "故事館", "劇集社", "追劇站", "短劇社"],
+    suffix: ["", "", "TV", "Official", "HQ"],
+    bio: [
+      "每日精選海外短劇片段與完整劇集，天天更新。",
+      "精選熱門短劇，每日更新，完整劇集都在這裡。",
+      "愛情、秘密與反轉，每天都有新的短劇集數。",
+    ],
+    watchLabel: "觀看完整劇集：",
+  },
+  中文: {
+    order: "adj_noun",
+    join: "",
+    adj: ["午夜", "黄金", "丝绒", "霓虹", "秘密", "低语", "绯红", "月光", "都市", "野生", "寂静", "琥珀"],
+    noun: ["短剧", "剧场", "故事馆", "剧集社", "追剧站", "短剧社"],
+    suffix: ["", "", "TV", "Official", "HQ"],
+    bio: [
+      "每日精选海外短剧片段与完整剧集，天天更新。",
+      "精选热门短剧，每日更新，完整剧集都在这里。",
+      "爱情、秘密与反转，每天都有新的短剧集数。",
+    ],
+    watchLabel: "观看完整剧集：",
+  },
+  西班牙语: {
+    order: "adj_noun",
+    join: " ",
+    adj: ["Medianoche", "Dorado", "Terciopelo", "Neón", "Secreto", "Susurro", "Carmesí", "Lunar", "Urbano", "Salvaje"],
+    noun: ["Drama Hub", "Historias", "Cortos", "Sala de Series", "Club de Series", "Drama Diario"],
+    suffix: ["", "", "TV", "Official", "HQ"],
+    bio: [
+      "Clips diarios de dramas cortos y episodios completos. Nuevos estrenos cada día.",
+      "Dramas cortos adictivos, actualizados a diario. Episodios completos dentro.",
+      "Romance, secretos y giros: nuevos episodios de drama corto cada día.",
+    ],
+    watchLabel: "Ver serie completa:",
+  },
+  日语: {
+    order: "adj_noun",
+    join: "",
+    adj: ["毎日", "厳選", "人気", "新着", "深夜", "秘密の", "ゴールデン", "ネオン"],
+    noun: ["ショートドラマ", "ドラマハブ", "ストーリールーム", "シリーズクラブ", "ドラマ劇場"],
+    suffix: ["", "", " TV", " Official", " HQ"],
+    bio: [
+      "毎日更新のショートドラマ切り抜きと完全版。新作続々配信。",
+      "人気のショートドラマを毎日お届け。完全版はこちら。",
+      "恋愛、秘密、どんでん返し。毎日新しいショートドラマを配信。",
+    ],
+    watchLabel: "完全版はこちら：",
+  },
+  韩语: {
+    order: "adj_noun",
+    join: " ",
+    adj: ["자정", "골든", "벨벳", "네온", "비밀", "속삭임", "크림슨", "달빛", "도시", "와일드"],
+    noun: ["드라마 허브", "숏드라마", "스토리룸", "시리즈 클럽", "에피소드 박스"],
+    suffix: ["", "", " TV", " Official", " HQ"],
+    bio: [
+      "매일 업데이트되는 인기 숏드라마 클립과 전편. 새로운 에피소드가 매일 올라옵니다.",
+      "중독성 있는 숏드라마를 매일 만나보세요. 전편은 안에 있습니다.",
+      "로맨스, 비밀, 반전 — 매일 새로운 숏드라마가 올라옵니다.",
+    ],
+    watchLabel: "전편 보기:",
+  },
+  泰语: {
+    order: "adj_noun",
+    join: " ",
+    adj: ["เที่ยงคืน", "ทองคำ", "กำมะหยี่", "นีออน", "ลับ", "กระซิบ", "แดงฉาน", "จันทรา", "เมือง", "ป่า"],
+    noun: ["ดราม่าฮับ", "เรื่องสั้น", "ห้องเรื่องเล่า", "คลับซีรีส์", "กล่องตอน"],
+    suffix: ["", "", " TV", " Official", " HQ"],
+    bio: [
+      "คลิปดราม่าสั้นและตอนเต็มอัปเดตทุกวัน เรื่องใหม่ทุกวัน",
+      "ดราม่าสั้นน่าติดตาม อัปเดตทุกวัน ตอนเต็มอยู่ในนี้",
+      "ความรัก ความลับ และจุดพลิกผัน ตอนใหม่ทุกวัน",
+    ],
+    watchLabel: "ดูเรื่องเต็ม:",
+  },
+};
 
 const pick = <T,>(list: T[]): T => list[Math.floor(Math.random() * list.length)];
 
-/** 生成全局唯一的主页名称、分类与简介（名称与历史任务、现有账号都不冲突）。 */
+function pageTemplateFor(language: string | null | undefined): PageLanguageTemplate {
+  return PAGE_LANGUAGE_TEMPLATES[normalizeLanguage(language)] ?? PAGE_LANGUAGE_TEMPLATES["英语"];
+}
+
+/** 按主页语言生成全局唯一的名称、分类与简介（名称与历史任务、现有账号都不冲突）。 */
 export async function generatePageIdentity(
   db: D1Database,
   userId: number,
-): Promise<{ name: string; category: string; bio: string }> {
-  const bio = `${pick(PAGE_BIO)} Watch full series: ${APP_URL}`;
-  for (let i = 0; i < 20; i++) {
-    const suffix = pick(PAGE_SUFFIX);
-    const name = `${pick(PAGE_ADJ)} ${pick(PAGE_NOUN)}${suffix ? ` ${suffix}` : ""}`;
+  language = "英语",
+): Promise<{ name: string; category: string; bio: string; language: string }> {
+  const lang = normalizeLanguage(language) || "英语";
+  const tpl = pageTemplateFor(lang);
+  const bio = `${pick(tpl.bio)} ${tpl.watchLabel} ${APP_URL}`;
+  for (let i = 0; i < 24; i++) {
+    const suffix = pick(tpl.suffix);
+    const a = pick(tpl.adj);
+    const n = pick(tpl.noun);
+    const base = tpl.order === "noun_adj" ? `${n}${tpl.join}${a}` : `${a}${tpl.join}${n}`;
+    const name = `${base}${suffix ? `${tpl.join === "" ? " " : " "}${suffix.trim()}` : ""}`.trim();
     const dupJob = await db.prepare("SELECT 1 AS x FROM page_jobs WHERE name=?")
       .bind(name)
       .first();
@@ -93,10 +213,10 @@ export async function generatePageIdentity(
       .bind(userId, name)
       .first();
     if (dupAccount) continue;
-    return { name, category: PAGE_CATEGORY, bio };
+    return { name, category: PAGE_CATEGORY, bio, language: lang };
   }
-  const fallback = `Drama Hub ${Date.now().toString(36).slice(-4).toUpperCase()}`;
-  return { name: fallback, category: PAGE_CATEGORY, bio };
+  const fallback = `Drama Hub ${lang === "英语" ? "" : `${lang} `}${Date.now().toString(36).slice(-4).toUpperCase()}`.trim();
+  return { name: fallback, category: PAGE_CATEGORY, bio, language: lang };
 }
 
 /**
@@ -120,8 +240,8 @@ export async function ensurePageJobs(db: D1Database, userId: number): Promise<nu
 
   const rows = await db
     .prepare(
-      "SELECT a.id, a.name, COALESCE(a.machine,'') AS machine FROM accounts a" +
-        " WHERE a.user_id=? AND a.platform='facebook_profile' AND a.status='active'" +
+      "SELECT a.id, a.name, COALESCE(a.machine,'') AS machine, a.language" +
+        " FROM accounts a WHERE a.user_id=? AND a.platform='facebook_profile' AND a.status='active'" +
         " AND a.page_auto=1" +
         " AND (a.page_block_until='' OR datetime(a.page_block_until)<=datetime(?))" +
         " AND NOT EXISTS (SELECT 1 FROM page_jobs j WHERE j.account_id=a.id" +
@@ -132,7 +252,7 @@ export async function ensurePageJobs(db: D1Database, userId: number): Promise<nu
         " ORDER BY a.id",
     )
     .bind(userId, now, MAX_AUTO_PAGES_PER_PROFILE)
-    .all<{ id: number; name: string; machine: string }>();
+    .all<{ id: number; name: string; machine: string; language: string | null }>();
 
   let created = 0;
   for (const account of rows.results) {
@@ -143,12 +263,13 @@ export async function ensurePageJobs(db: D1Database, userId: number): Promise<nu
       .bind(account.id, today)
       .first<{ c: number }>();
     if (Number(mine?.c ?? 0) >= DAILY_PER_ACCOUNT) continue;
-    const identity = await generatePageIdentity(db, userId);
+    const language = normalizeLanguage(account.language) || "英语";
+    const identity = await generatePageIdentity(db, userId, language);
     const res = await db
       .prepare(
-        "INSERT OR IGNORE INTO page_jobs(user_id,account_id,name,category,bio,status," +
+        "INSERT OR IGNORE INTO page_jobs(user_id,account_id,name,category,bio,language,status," +
           "attempts,error,page_url,verify_note,created_at,updated_at)" +
-          " VALUES(?,?,?,?,?,'queued',0,'','','',?,?)",
+          " VALUES(?,?,?,?,?,?,'queued',0,'','','',?,?)",
       )
       .bind(
         userId,
@@ -156,6 +277,7 @@ export async function ensurePageJobs(db: D1Database, userId: number): Promise<nu
         identity.name,
         identity.category,
         identity.bio,
+        identity.language,
         now,
         now,
       )
@@ -208,6 +330,7 @@ export async function createPageJob(
   db: D1Database,
   userId: number,
   accountId: number,
+  languageOverride = "",
 ): Promise<{ ok: boolean; id?: number; deduped?: boolean; error?: string }> {
   const account = await db
     .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
@@ -224,15 +347,27 @@ export async function createPageJob(
     .bind(accountId)
     .first();
   if (active) return { ok: true, deduped: true };
-  const identity = await generatePageIdentity(db, userId);
+  // 手动建页可以选择目标语言；不选则继承个人号语言（默认英语）。
+  const language =
+    normalizeLanguage(languageOverride) || normalizeLanguage(account.language) || "英语";
+  const identity = await generatePageIdentity(db, userId, language);
   const now = nowTs();
   const res = await db
     .prepare(
-      "INSERT OR IGNORE INTO page_jobs(user_id,account_id,name,category,bio,status," +
+      "INSERT OR IGNORE INTO page_jobs(user_id,account_id,name,category,bio,language,status," +
         "attempts,error,page_url,verify_note,created_at,updated_at)" +
-        " VALUES(?,?,?,?,?,'queued',0,'','','',?,?)",
+        " VALUES(?,?,?,?,?,?,'queued',0,'','','',?,?)",
     )
-    .bind(userId, accountId, identity.name, identity.category, identity.bio, now, now)
+    .bind(
+      userId,
+      accountId,
+      identity.name,
+      identity.category,
+      identity.bio,
+      identity.language,
+      now,
+      now,
+    )
     .run();
   await db
     .prepare("UPDATE accounts SET page_status='queued', page_theme=? WHERE user_id=? AND id=?")
@@ -317,16 +452,23 @@ export async function settlePageCreated(
     await db
       .prepare(
         "UPDATE accounts SET status='active', page_status='warming', page_theme=?," +
-          " warmup_until=?, source_account_id=? WHERE user_id=? AND id=?",
+          " warmup_until=?, source_account_id=?, language=? WHERE user_id=? AND id=?",
       )
-      .bind(job.name, warmupUntil, job.account_id, userId, existing.id)
+      .bind(
+        job.name,
+        warmupUntil,
+        job.account_id,
+        normalizeLanguage(job.language) || "英语",
+        userId,
+        existing.id,
+      )
       .run();
   } else {
     const res = await db
       .prepare(
         "INSERT INTO accounts(user_id,platform,name,handle,page_url,external_id,access_token," +
-          "status,note,created_at,page_status,page_theme,warmup_until,source_account_id)" +
-          " VALUES(?,'facebook',?,'',?,'','','active',?,?,'warming',?,?,?)",
+          "status,note,created_at,page_status,page_theme,warmup_until,source_account_id,language)" +
+          " VALUES(?,'facebook',?,'',?,'','','active',?,?,'warming',?,?,?,?)",
       )
       .bind(
         userId,
@@ -337,6 +479,7 @@ export async function settlePageCreated(
         job.name,
         warmupUntil,
         job.account_id,
+        normalizeLanguage(job.language) || "英语",
       )
       .run();
     accountId = Number(res.meta.last_row_id);
@@ -440,7 +583,7 @@ export async function retryPageJob(
       .run();
     return { retried: false, blocked: true };
   }
-  const identity = await generatePageIdentity(db, userId);
+  const identity = await generatePageIdentity(db, userId, job.language || "英语");
   await db
     .prepare(
       "UPDATE page_jobs SET status='queued', attempts=?, error=?, name=?, bio=?," +

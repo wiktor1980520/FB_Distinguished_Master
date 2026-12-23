@@ -1193,18 +1193,18 @@ export async function viewAccounts(env: Env, user: User, msg = ""): Promise<stri
         new Set([...PAGE_LANGUAGE_OPTIONS, ...(langValue ? [langValue] : [])]),
       );
       const languageCell =
-        r.platform === "facebook_profile"
-          ? '<span class="muted">-</span>'
-          : `<form method="post" action="/accounts/${r.id}/language" style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">` +
-            '<select name="language" style="width:auto;padding:3px 6px;font-size:12px">' +
-            `<option value=""${langValue ? "" : " selected"}>未分类（不限）</option>` +
-            langOptions
-              .map(
-                (lang) =>
-                  `<option value="${e(lang)}"${lang === langValue ? " selected" : ""}>${e(lang)}</option>`,
-              )
-              .join("") +
-            '</select><button class="btn sm" type="submit">保存</button></form>';
+        `<form method="post" action="/accounts/${r.id}/language" title="${
+          r.platform === "facebook_profile" ? "个人号语言：自动建页默认语言" : "主页语言：排期强制匹配同语言剧集"
+        }" style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">` +
+        '<select name="language" style="width:auto;padding:3px 6px;font-size:12px">' +
+        `<option value=""${langValue ? "" : " selected"}>未分类（不限）</option>` +
+        langOptions
+          .map(
+            (lang) =>
+              `<option value="${e(lang)}"${lang === langValue ? " selected" : ""}>${e(lang)}</option>`,
+          )
+          .join("") +
+        '</select><button class="btn sm" type="submit">保存</button></form>';
 
       return (
         `<tr><td>${platformBadge(r.platform)}</td><td>${relCell}</td><td><strong>${e(r.name)}</strong>` +
@@ -3613,8 +3613,8 @@ export function viewManual(user: User): string {
 
       <h3>6.2 资料完善</h3>
       <ul>
-        <li>头像、封面、简介、分类完整，名称与内容定位一致；主页名称与简介使用英文。</li>
-        <li>自动创建主页时主题固定为短剧，分类固定为 Reel creator，简介固定为「Daily picks of trending overseas short dramas. New episodes every day.」</li>
+        <li>头像、封面、简介、分类完整，名称与内容定位一致；主页名称与简介使用该主页的目标语言。</li>
+        <li>自动创建主页时继承个人号的语言设置（个人号语言在「主页账号」修改），名称与简介按目标语言生成，头像/封面优先取同语言剧集，分类固定为 Reel creator。</li>
         <li>每个 Facebook 账号每天最多创建 1 个主页；遇到验证码、手机验证或身份确认时暂停，等待人工完成，不自动重试。</li>
       </ul>
 
@@ -3734,6 +3734,7 @@ export async function viewPageJobs(env: Env, user: User, msg = ""): Promise<stri
       id: number;
       account_id: number;
       name: string;
+      language: string | null;
       status: string;
       attempts: number;
       error: string;
@@ -3744,7 +3745,7 @@ export async function viewPageJobs(env: Env, user: User, msg = ""): Promise<stri
     }>();
   const profiles = await db
     .prepare(
-      "SELECT a.id,a.name,a.page_url,a.page_auto,a.page_status," +
+      "SELECT a.id,a.name,a.page_url,a.page_auto,a.page_status,a.language," +
         " (SELECT COUNT(*) FROM page_jobs j WHERE j.account_id=a.id AND j.status IN ('queued','creating','verify_required')) AS active_jobs," +
         " (SELECT COUNT(*) FROM accounts p WHERE p.user_id=a.user_id AND p.source_account_id=a.id) AS pages" +
         " FROM accounts a WHERE a.user_id=? AND a.platform='facebook_profile' AND a.status='active' ORDER BY a.id",
@@ -3756,6 +3757,7 @@ export async function viewPageJobs(env: Env, user: User, msg = ""): Promise<stri
       page_url: string | null;
       page_auto: number;
       page_status: string;
+      language: string | null;
       active_jobs: number;
       pages: number;
     }>();
@@ -3783,22 +3785,30 @@ export async function viewPageJobs(env: Env, user: User, msg = ""): Promise<stri
   const profileRows =
     profiles.results
       .map((p) => {
+        const profileLang = (p.language || "英语").trim();
         const action =
           Number(p.active_jobs) > 0
             ? '<span class="muted">进行中</span>'
-            : '<form method="post" action="/page-jobs" style="display:inline">' +
+            : '<form method="post" action="/page-jobs" style="display:inline-flex;gap:4px;align-items:center">' +
               '<input type="hidden" name="action" value="create">' +
               `<input type="hidden" name="account_id" value="${p.id}">` +
+              '<select name="language" style="width:auto;padding:3px 6px;font-size:12px">' +
+              PAGE_LANGUAGE_OPTIONS.map(
+                (lang) =>
+                  `<option value="${e(lang)}"${lang === profileLang ? " selected" : ""}>${e(lang)}</option>`,
+              ).join("") +
+              '</select>' +
               '<button class="btn sm" type="submit">创建公共主页</button></form>';
         return (
           `<tr><td>#${p.id} ${e(p.name)}<div class="muted mono" style="font-size:11px">${e(p.page_url || "-")}</div></td>` +
+          `<td>${e(profileLang || "英语")}<div class="muted" style="font-size:11px">在「主页账号」修改</div></td>` +
           `<td>${p.page_auto ? "自动排队" : "手动"}</td>` +
           `<td>${e(p.page_status || "-")}</td><td>${Number(p.pages)}</td>` +
           `<td>${action}</td></tr>`
         );
       })
       .join("") ||
-    '<tr><td colspan="5" class="muted">还没有个人主页账号：请先在客户端完成 FB 登录并同步账号。</td></tr>';
+    '<tr><td colspan="6" class="muted">还没有个人主页账号：请先在客户端完成 FB 登录并同步账号。</td></tr>';
 
   const jobRows =
     jobs.results
@@ -3819,6 +3829,7 @@ export async function viewPageJobs(env: Env, user: User, msg = ""): Promise<stri
           : "";
         return (
           `<tr><td>#${j.id}</td><td>${e(j.account_name)}</td><td>${e(j.name)}</td>` +
+          `<td>${e(j.language || "英语")}</td>` +
           `<td>${statusText(j.status)}</td><td>${j.attempts}</td>` +
           `<td class="mono">${e(fmtOrDash(j.created_at))}</td>` +
           `<td class="muted" style="max-width:260px">${e(
@@ -3828,7 +3839,7 @@ export async function viewPageJobs(env: Env, user: User, msg = ""): Promise<stri
         );
       })
       .join("") ||
-    '<tr><td colspan="8" class="muted">还没有建页任务。</td></tr>';
+    '<tr><td colspan="9" class="muted">还没有建页任务。</td></tr>';
 
   const pending = jobs.results.filter((j) =>
     ["queued", "creating", "verify_required"].includes(j.status),
@@ -3839,7 +3850,7 @@ export async function viewPageJobs(env: Env, user: User, msg = ""): Promise<stri
   const body =
     `<div class="card">
   <h1>主页创建</h1>
-  <div class="sub">个人号 → 自动创建公共主页 → 自动挂默认运营计划模板（默认计划（全部剧集））→ 冷却 4–8 小时后开始发布。</div>
+  <div class="sub">个人号 → 按个人号语言自动创建对应语言公共主页（名称/简介本地化、头像封面取同语言剧集）→ 自动挂默认运营计划模板 → 冷却 4–8 小时后开始发布。</div>
   ${msg ? `<div class="tag" style="margin-top:8px">${e(msg)}</div>` : ""}
   <div class="kpis" style="margin-top:12px">
     <div class="kpi"><div class="label">进行中</div><div class="val${pending ? " warn" : " zero"}">${pending}</div></div>
@@ -3852,13 +3863,13 @@ export async function viewPageJobs(env: Env, user: User, msg = ""): Promise<stri
 </div>
 <div class="card">
   <h2>个人号</h2>
-  <div class="muted" style="font-size:12px;margin-bottom:8px">点「创建公共主页」立即排队，不必等自动窗口。已有公共主页的个人号会显示已建数量。</div>
-  <table><thead><tr><th>账号</th><th>建页方式</th><th>主页状态</th><th>已建主页（自动最多 3）</th><th>操作</th></tr></thead>
+  <div class="muted" style="font-size:12px;margin-bottom:8px">自动建页继承个人号的语言设置；个人号语言在「主页账号」列表修改。手动点「创建公共主页」时可临时选择目标语言，不必等自动窗口。已有公共主页的个人号会显示已建数量。</div>
+  <table><thead><tr><th>账号</th><th>建页语言</th><th>建页方式</th><th>主页状态</th><th>已建主页（自动最多 3）</th><th>操作</th></tr></thead>
   <tbody>${profileRows}</tbody></table>
 </div>
 <div class="card">
   <h2>建页任务</h2>
-  <table><thead><tr><th>#</th><th>个人号</th><th>目标主页</th><th>状态</th><th>尝试</th><th>创建时间</th><th>说明</th><th>操作</th></tr></thead>
+  <table><thead><tr><th>#</th><th>个人号</th><th>目标主页</th><th>语言</th><th>状态</th><th>尝试</th><th>创建时间</th><th>说明</th><th>操作</th></tr></thead>
   <tbody>${jobRows}</tbody></table>
 </div>`;
   return page("主页创建", "/page-jobs", body, user);

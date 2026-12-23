@@ -23,6 +23,7 @@ import {
   markPlanPublished,
   markPostPublished,
   maybeSyncPolicySchedule,
+  normalizeLanguage,
   nowTs,
   publishPost,
   publishPlan,
@@ -2522,23 +2523,34 @@ app.get("/api/agent/page-jobs", async (c) => {
   // 复用剧集封面图作为新建主页的头像和背景封面；按任务 ID 取两张不同封面
   const origin = originOf(c);
   const covers = await c.env.DB.prepare(
-    "SELECT id,external_id,cover_file FROM episodes" +
-      " WHERE user_id=? AND cover_file IS NOT NULL AND cover_file<>'' ORDER BY id DESC LIMIT 60",
+    "SELECT id,external_id,cover_file,language FROM episodes" +
+      " WHERE user_id=? AND cover_file IS NOT NULL AND cover_file<>'' ORDER BY id DESC LIMIT 120",
   )
     .bind(user.id)
-    .all<{ id: number; external_id: string | null; cover_file: string }>();
-  const coverUrls = covers.results.map((ep) => {
+    .all<{ id: number; external_id: string | null; cover_file: string; language: string | null }>();
+  const coverUrls: string[] = [];
+  const coversByLanguage = new Map<string, string[]>();
+  for (const ep of covers.results) {
     const folder = [`u${user.id}`, ep.external_id || String(ep.id)]
       .map(encodeURIComponent)
       .join("/");
-    return `${origin}/assets/${folder}/${encodeURIComponent(ep.cover_file)}`;
-  });
-  const pickCover = (index: number) =>
-    coverUrls.length ? coverUrls[index % coverUrls.length] : "";
+    const url = `${origin}/assets/${folder}/${encodeURIComponent(ep.cover_file)}`;
+    coverUrls.push(url);
+    const key = normalizeLanguage(ep.language);
+    const list = coversByLanguage.get(key) ?? [];
+    list.push(url);
+    coversByLanguage.set(key, list);
+  }
   return c.json({
     ok: true,
     items: rows.map((r) => {
-      const n = coverUrls.length;
+      // 头像/封面优先从目标主页语言的剧集里取，避免阿拉伯语主页配英语素材。
+      const pageLang = normalizeLanguage(r.language) || "";
+      const candidates =
+        (pageLang && coversByLanguage.get(pageLang)?.length
+          ? coversByLanguage.get(pageLang)
+          : undefined) ?? coverUrls;
+      const n = candidates.length;
       const avatarIdx = n ? Math.abs(r.id) % n : 0;
       const coverIdx = n > 1 ? (avatarIdx + 1) % n : avatarIdx;
       return {
@@ -2549,10 +2561,11 @@ app.get("/api/agent/page-jobs", async (c) => {
         name: r.name,
         category: r.category,
         bio: r.bio,
+        language: r.language || "英语",
         attempts: r.attempts,
         page_url: r.page_url ?? "",
-        avatar_url: pickCover(avatarIdx),
-        cover_url: pickCover(coverIdx),
+        avatar_url: n ? candidates[avatarIdx] : "",
+        cover_url: n ? candidates[coverIdx] : "",
       };
     }),
   });
@@ -2561,7 +2574,10 @@ app.get("/api/agent/page-jobs", async (c) => {
 /** 手动提交建页任务：指定某个已登录的个人号。 */
 app.post("/api/agent/page-jobs", async (c) => {
   const user = c.get("user");
-  const body = (await c.req.json().catch(() => ({}))) as { account_id?: unknown };
+  const body = (await c.req.json().catch(() => ({}))) as {
+    account_id?: unknown;
+    language?: unknown;
+  };
   const accountId = Number(body.account_id);
   if (!Number.isInteger(accountId) || accountId <= 0) {
     return c.json({ error: "缺少 account_id" }, 400);
@@ -2582,7 +2598,8 @@ app.post("/api/agent/page-jobs", async (c) => {
     .bind(accountId)
     .first();
   if (active) return c.json({ ok: true, deduped: true });
-  const created = await createPageJob(db, user.id, accountId);
+  const language = typeof body.language === "string" ? body.language.trim().slice(0, 20) : "";
+  const created = await createPageJob(db, user.id, accountId, language);
   if (!created.ok) return c.json({ error: created.error ?? "提交失败" }, 400);
   await audit(c, "page_job_create", `account:${accountId}`, "");
   return c.json({ ok: true, id: created.id ?? 0 });
@@ -2607,7 +2624,7 @@ app.post("/page-jobs", async (c) => {
   let message = "";
   if (action === "create") {
     const accountId = Number(f("account_id"));
-    const res = await createPageJob(db, user.id, accountId);
+    const res = await createPageJob(db, user.id, accountId, f("language").trim());
     if (!res.ok) message = res.error ?? "提交失败";
     else if (res.deduped) message = "该账号已有进行中的建页任务";
     else {
@@ -4560,8 +4577,8 @@ app.post("/accounts/:id/language", async (c) => {
   const acc = await c.env.DB.prepare("SELECT id, name, platform FROM accounts WHERE user_id=? AND id=?")
     .bind(user.id, id)
     .first<{ id: number; name: string; platform: string }>();
-  if (!acc || acc.platform === "facebook_profile") {
-    return c.redirect(`/accounts?msg=${encodeURIComponent("主页不存在")}`, 303);
+  if (!acc) {
+    return c.redirect(`/accounts?msg=${encodeURIComponent("账号不存在")}`, 303);
   }
   const language = raw === "英文" ? "英语" : raw === "繁體中文" ? "繁体中文" : raw;
   await c.env.DB.prepare("UPDATE accounts SET language=? WHERE user_id=? AND id=?")
