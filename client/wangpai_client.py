@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.31"
+CLIENT_VERSION = "2026-12-22.32"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -8000,7 +8000,11 @@ class App:
                             self._fill_page_bio(page, bio)
                         page.wait_for_timeout(800)
                         try:
-                            self._click_create_page(page, bio=bio, category=category)
+                            self._click_create_page(
+                                page, bio=bio, category=category, name=name,
+                                avatar=avatar_path, cover=cover_path,
+                                city=str(job.get("city") or "New York").strip() or "New York",
+                            )
                         except Exception as exc:
                             # 自动推进失败时先核对主页是否其实已经建好（例如人工点了 Next/Skip），
                             # 避免明明创建成功却上报失败、改名重试导致重复建页
@@ -8654,10 +8658,21 @@ class App:
                 notes.append(f"头像设置异常：{exc}")
                 self.log(f"[建页] 设置头像异常：{exc}")
         page.wait_for_timeout(1500)
-        # 巡检功能已取消：创建主页阶段只要求头像设置成功，背景封面有难度直接忽略
         if cover and cover.exists():
-            self.log("[建页] 跳过主页封面设置（创建阶段只处理头像）")
-        # 重新打开主页核对头像是否真正生效，避免上传了却未保存仍上报成功
+            try:
+                # 头像上传后可能停留在弹窗/重定向，先回到主页再设置封面
+                page.goto(fb_english_url(page_url), wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(4500)
+                self.set_status("设置主页封面")
+                self.log("[建页] 开始设置主页封面…")
+                if self._set_page_photo(page, cover, "cover"):
+                    notes.append("封面已设置")
+                else:
+                    notes.append("封面未设置")
+            except Exception as exc:
+                notes.append(f"封面设置异常：{exc}")
+                self.log(f"[建页] 设置封面异常：{exc}")
+        # 重新打开主页核对头像/封面是否真正生效，避免上传了却未保存仍上报成功
         if notes:
             page.wait_for_timeout(2500)
             try:
@@ -8665,6 +8680,8 @@ class App:
                 page.wait_for_timeout(4500)
                 if "头像已设置" in notes and self._page_photo_presence(page, "avatar") == "missing":
                     notes = ["头像未设置" if n == "头像已设置" else n for n in notes]
+                if "封面已设置" in notes and self._page_photo_presence(page, "cover") == "missing":
+                    notes = ["封面未设置" if n == "封面已设置" else n for n in notes]
             except Exception as exc:
                 self.log(f"[建页] 核对主页资料失败（按上传结果记录）：{exc}")
         return "，".join(notes)
@@ -11925,21 +11942,104 @@ class App:
                  else "[FB] 语言切换结果未确认，继续按多语言文案识别")
         return ok
 
+    def _cr_handle_type_and_start(self, page) -> None:
+        """类型选择屏：先选中创作者并校验，再点「开始/Get started」进入表单。"""
+        try:
+            cr = self._cr_pick_creator(page)
+        except Exception:
+            return
+        if not cr.get("present"):
+            return
+        deadline = time.time() + 12
+        while time.time() < deadline and not cr.get("picked"):
+            try:
+                page.wait_for_timeout(800)
+                cr = self._cr_pick_creator(page)
+            except Exception:
+                break
+        if not cr.get("picked"):
+            self.log(f"[建页] 类型屏未选上「创作者」，暂不点击开始：{(cr.get('labels') or [])[:6]}")
+            return
+        self.log("[建页] 类型屏已确认选中「创作者」")
+        for pat in (r"^开始$", r"^開始$", r"^开始使用$", r"^開始使用$", r"^Get started$",
+                    r"^Start$", r"^继续$", r"^繼續$", r"^Continue$", r"^下一步$", r"^Next$",
+                    r"^创建公共主页$", r"^建立公共主页$", r"^Create Page$", r"^Create a Page$"):
+            btn = self._find_button(page, (pat,), enabled_only=True)
+            if btn is not None:
+                self._cr_click_btn(page, btn, "[建页] 类型屏点击「{text}」进入创建表单")
+                try:
+                    page.wait_for_timeout(2500)
+                except Exception:
+                    pass
+                return
+
     def _open_create_form(self, page, personal_url: str, job_id: int, token: str) -> bool:
-        """打开建页表单并等到名称输入框出现；若入口不可用（主页身份），自动切回个人账号或等人工切回。"""
-        def try_open() -> bool:
+        """打开建页表单并等到名称输入框出现（参考爆爆龙入口流程）。
+
+        优先直达 /pages/create；若出现类型选择屏先选「创作者」再开始；
+        仍不行再走 /pages/ 列表的「+ 创建公共主页」入口；最后才尝试切回个人账号。
+        """
+        def try_direct() -> bool:
             try:
                 page.goto(fb_english_url("https://www.facebook.com/pages/create"),
                           wait_until="domcontentloaded", timeout=60000)
-                page.wait_for_timeout(3000)
+                page.wait_for_timeout(2800)
             except Exception as exc:
                 self.log(f"[建页] 打开建页页失败：{exc}")
                 return False
             if "login" in (page.url or "").lower():
                 return False
-            return self._find_page_name_input(page, wait_ms=6000) is not None
+            if self._find_page_name_input(page, wait_ms=2500) is not None:
+                return True
+            self._cr_handle_type_and_start(page)
+            if self._find_page_name_input(page, wait_ms=6000) is not None:
+                return True
+            # 部分账号先落在介绍/引导页，需要点「开始使用/Get started」
+            for pat in (r"^开始使用$", r"^開始使用$", r"^Get started$", r"^创建公共主页$",
+                        r"^建立公共主页$", r"^Create Page$", r"^Create a Page$"):
+                btn = self._find_button(page, (pat,), enabled_only=True)
+                if btn is None:
+                    continue
+                self._cr_click_btn(page, btn, "[建页] 点击「{text}」进入建页流程")
+                try:
+                    page.wait_for_timeout(2500)
+                except Exception:
+                    pass
+                self._cr_handle_type_and_start(page)
+                if self._find_page_name_input(page, wait_ms=6000) is not None:
+                    return True
+                break
+            return False
 
-        if try_open():
+        def try_pages_list() -> bool:
+            try:
+                page.goto(fb_english_url("https://www.facebook.com/pages/"),
+                          wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(3500)
+            except Exception as exc:
+                self.log(f"[建页] 打开公共主页列表失败：{exc}")
+                return False
+            if "login" in (page.url or "").lower():
+                return False
+            btn = self._find_button(page, (
+                r"^(?:\+\s*)?(?:创建公共主页|建立公共主页|創建主頁|创建主页|Create Page|Create a Page|Create new Page)$",
+            ), enabled_only=True)
+            if btn is None:
+                return False
+            self._cr_click_btn(page, btn, "[建页] 列表页点击「{text}」")
+            try:
+                page.wait_for_timeout(2500)
+            except Exception:
+                pass
+            if self._find_page_name_input(page, wait_ms=1500) is not None:
+                return True
+            self._cr_handle_type_and_start(page)
+            return self._find_page_name_input(page, wait_ms=8000) is not None
+
+        if try_direct():
+            return True
+        self.log("[建页] 直达建页入口未出现表单，改走公共主页列表入口…")
+        if try_pages_list():
             return True
         self.log("[建页] 建页入口不可用（当前浏览器可能停在公共主页身份），尝试切回个人账号…")
         try:
@@ -11949,7 +12049,7 @@ class App:
             self._try_switch_to_personal(page, personal_url, personal_name)
         except Exception as exc:
             self.log(f"[建页] 自动切换身份异常：{exc}")
-        if try_open():
+        if try_direct() or try_pages_list():
             self.log("[建页] 已切回个人账号身份，继续建页")
             return True
         self.log("[建页] 自动切回未成功，已上报待人工；请在浏览器里切回个人账号（最长等待 15 分钟）")
@@ -11961,13 +12061,19 @@ class App:
                 return False
             page.wait_for_timeout(5000)
             cur = (page.url or "").lower()
-            if "/pages/create" in cur:
-                # 仍停在建页错误页：等人工切换后被 FB 重新加载出表单
+            if "/pages/create" in cur or "/pages/" in cur:
                 if self._find_page_name_input(page, wait_ms=500) is not None:
                     self.log("[建页] 检测到已切回个人账号，继续建页")
                     return True
+                # 人工切回后出现类型屏时，帮用户选中创作者并进入表单
+                try:
+                    cr = self._cr_pick_creator(page)
+                    if cr.get("present") and cr.get("picked"):
+                        self._cr_handle_type_and_start(page)
+                except Exception:
+                    pass
                 continue
-            if try_open():
+            if try_direct():
                 self.log("[建页] 检测到已切回个人账号，继续建页")
                 return True
         self.log(f"[FB] 页面诊断：{self._page_probe(page)[:900]}")
@@ -12011,6 +12117,15 @@ class App:
 
     def _fill_page_name(self, page, name: str) -> None:
         loc = self._find_page_name_input(page, wait_ms=15000)
+        if loc is None:
+            # 类型选择屏（创作者/商舍）先选创作者再开始，避免误点默认项
+            try:
+                cr = self._cr_pick_creator(page)
+                if cr.get("present"):
+                    self._cr_handle_type_and_start(page)
+                    loc = self._find_page_name_input(page, wait_ms=8000)
+            except Exception:
+                pass
         if loc is None:
             # 改版后的引导页/入口按钮：尝试点开后再找
             for pat in (
@@ -12172,19 +12287,11 @@ class App:
         self.log("[FB] 未能自动选中类别，继续走建页流程（可稍后在主页设置里补选）")
 
     def _fill_page_bio(self, page, bio: str) -> None:
-        loc = self._first_visible(page, [
-            'textarea[aria-label*="Bio" i]',
-            'textarea[aria-label*="简介"]',
-            'textarea[aria-label*="簡介"]',
-            'textarea[aria-label*="Tiểu sử" i]',
-            'textarea[placeholder*="Tiểu sử" i]',
-            "textarea",
-        ])
-        if loc is None:
-            self.log("[FB] 未找到简介输入框，跳过简介")
+        if not bio:
             return
-        loc.click()
-        loc.fill(bio)
+        if self._fill_bio_if_present(page, bio):
+            return
+        self.log("[FB] 未找到简介输入框，跳过简介")
 
     # 建页提交按钮文案：FB 在「一步建页」与「多步向导」之间改过版本，这里都覆盖。
     PAGE_SUBMIT_BUTTONS = (
@@ -12286,28 +12393,65 @@ class App:
         """是否仍停在建页表单（/pages/create、/pages/creation、/page_creation 都算）。"""
         return bool(re.search(r"/pages?[/_]?creat", (page.url or "").lower()))
 
-    def _fill_bio_if_present(self, page, bio: str) -> None:
-        """建页向导里如果出现简介输入框且为空就填入；没有则安静跳过。"""
+    def _fill_bio_if_present(self, page, bio: str) -> bool:
+        """建页向导/变体详情屏出现签名框且为空时补填；没有或已有内容返回 False。"""
+        if not bio:
+            return False
         try:
             loc = self._first_visible(page, [
                 'textarea[aria-label*="Bio" i]',
                 'textarea[aria-label*="简介"]',
                 'textarea[aria-label*="簡介"]',
+                'textarea[aria-label*="签名"]',
+                'textarea[aria-label*="簽名"]',
                 'textarea[aria-label*="Tiểu sử" i]',
+                'textarea[placeholder*="Bio" i]',
+                'textarea[placeholder*="简介"]',
                 'textarea[placeholder*="Tiểu sử" i]',
-                "textarea",
+                'div[contenteditable="true"][aria-label*="Bio" i]',
+                'div[contenteditable="true"][aria-label*="简介"]',
+                'div[contenteditable="true"][aria-label*="簡介"]',
             ])
             if loc is None:
-                return
+                loc = self._cr_find_near_label_input(
+                    page,
+                    ("Bio", "简介", "簡介", "个性签名", "個性簽名", "Description", "About",
+                     "Tiểu sử"),
+                )
+            if loc is None:
+                return False
+            is_ce = False
             try:
-                if (loc.input_value() or "").strip():
-                    return
+                is_ce = bool(loc.evaluate(
+                    "el => el.getAttribute('contenteditable') === 'true'"
+                ))
             except Exception:
-                pass
-            loc.click()
-            loc.fill(bio)
+                is_ce = False
+            if is_ce:
+                try:
+                    if (loc.inner_text() or "").strip():
+                        return False
+                except Exception:
+                    pass
+                try:
+                    loc.click(timeout=3000)
+                except Exception:
+                    self._robust_click(page, loc, timeout=3000)
+                page.keyboard.press("Control+a")
+                page.keyboard.press("Backspace")
+                page.keyboard.insert_text(bio)
+            else:
+                try:
+                    if (loc.input_value() or "").strip():
+                        return False
+                except Exception:
+                    pass
+                loc.click()
+                loc.fill(bio)
+            page.wait_for_timeout(400)
+            return True
         except Exception:
-            pass
+            return False
 
     def _detect_created_page(self, page, name: str, before: list) -> dict | None:
         """建页流程被中断或人工接手后，核对主页是否其实已经创建成功。"""
@@ -12349,110 +12493,730 @@ class App:
             except Exception:
                 return None
 
-    def _click_create_page(self, page, bio: str = "", category: str = "") -> None:
-        """推进建页向导并提交。
+    def _cr_find_text_locator(self, page, labels, timeout: float = 0.0,
+                              require_clickable: bool = False):
+        """按可见文案找元素（参考爆爆龙 JS_MARK_TEXT）：允许“添加头像 或拖放”等后缀文案。"""
+        labels = [str(x) for x in labels if str(x)]
+        if not labels:
+            return None
+        js = r"""(args) => {
+          const labels = args.labels, needClick = args.needClick;
+          const S = (el) => (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+          const vis = (el) => {
+            if (!el || !el.getBoundingClientRect) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            const st = getComputedStyle(el);
+            return st.visibility !== 'hidden' && st.display !== 'none' && parseFloat(st.opacity || '1') > 0.05;
+          };
+          const norms = labels.map(x => x.replace(/\s+/g, ' ').trim().toLowerCase());
+          let best = null, bestScore = 99;
+          for (const el of document.querySelectorAll(
+              'button,a,[role="button"],[role="link"],[role="tab"],[role="radio"],label,div,span')) {
+            if (!vis(el)) continue;
+            if ([...el.children].some(c => S(c).length > 0)) continue;
+            const raw = S(el);
+            if (!raw || raw.length > 90) continue;
+            const t = raw.toLowerCase();
+            for (const L of norms) {
+              let score = 99;
+              if (t === L) score = 0;
+              else if (t.startsWith(L + ' ') || t.startsWith(L + '*') || t.startsWith(L + ' ×' ) ||
+                       t.startsWith(L + ' 或') || t.startsWith(L + '或') || t.startsWith(L + '，'))
+                score = 1;
+              else if (raw.length <= L.length + 20 && t.includes(L)) score = 2;
+              if (score < bestScore) {
+                const clickable = el.closest(
+                  'button,a,[role="button"],[role="link"],[role="tab"],[role="radio"],label');
+                if (needClick && !clickable) continue;
+                best = clickable || el;
+                bestScore = score;
+              }
+            }
+            if (bestScore === 0) break;
+          }
+          if (!best) return '';
+          const mark = 'wpcr' + Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
+          best.setAttribute('data-wpcr-mark', mark);
+          return mark;
+        }"""
+        deadline = time.time() + max(0.0, float(timeout))
+        while True:
+            for root in self._button_roots(page):
+                try:
+                    mark = root.evaluate(
+                        js, {"labels": labels, "needClick": require_clickable}
+                    )
+                except Exception:
+                    continue
+                if not mark:
+                    continue
+                try:
+                    loc = root.locator(f'[data-wpcr-mark="{mark}"]').first
+                    if loc.count() and loc.is_visible():
+                        return loc
+                except Exception:
+                    continue
+            if time.time() >= deadline:
+                return None
+            try:
+                page.wait_for_timeout(500)
+            except Exception:
+                return None
 
-        FB 新版建页表单会一直显示禁用的 Create Page 按钮，必须靠 Next / Skip
-        分步推进；这里循环只点可用按钮：提交 > 下一步 > 跳过，禁用的按钮不再
-        盲目等待后强点（会 30 秒超时并把浏览器关掉）。
+    def _cr_find_near_label_input(self, page, labels):
+        """按可见标签文字找最近的输入框（网站/地址/城市等无 placeholder/aria 的字段）。"""
+        js = r"""(args) => {
+          const norms = args.labels.map(x =>
+            String(x || '').replace(/\s+/g, ' ').trim().replace(/[:：*]+$/, '').trim().toLowerCase());
+          const vis = (el) => {
+            if (!el || !el.getBoundingClientRect) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            const st = getComputedStyle(el);
+            if (st.visibility === 'hidden' || st.display === 'none') return false;
+            if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+              if (el.disabled || el.readOnly) return false;
+            }
+            return true;
+          };
+          const isField = (el) => {
+            if (!el || !vis(el)) return false;
+            if (el.tagName === 'INPUT') {
+              const ty = (el.type || 'text').toLowerCase();
+              return !['hidden', 'checkbox', 'radio', 'file', 'submit', 'button', 'image'].includes(ty);
+            }
+            if (el.tagName === 'TEXTAREA') return true;
+            return el.getAttribute('contenteditable') === 'true';
+          };
+          const markField = (el) => {
+            const mark = 'wpin' + Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
+            el.setAttribute('data-wpcr-in', mark);
+            return mark;
+          };
+          const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode())) {
+            const raw = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+            const t = raw.replace(/[:：*]+$/, '').trim().toLowerCase();
+            if (!t || !norms.includes(t)) continue;
+            const el = node.parentElement;
+            if (!el || !vis(el)) continue;
+            // 1) 标签后面紧跟的兄弟节点里找
+            let sib = el;
+            for (let step = 0; step < 4 && sib; step++) {
+              let cur = sib.nextElementSibling;
+              for (let k = 0; k < 3 && cur; k++, cur = cur.nextElementSibling) {
+                if (isField(cur)) return markField(cur);
+                const nested = [...cur.querySelectorAll('input,textarea,[contenteditable="true"]')]
+                  .find(f => isField(f));
+                if (nested) return markField(nested);
+              }
+              sib = sib.parentElement;
+            }
+            // 2) 同一容器内最靠近标签之后的字段
+            let p = el.parentElement;
+            for (let depth = 0; depth < 5 && p; depth++, p = p.parentElement) {
+              const fields = [...p.querySelectorAll('input,textarea,[contenteditable="true"]')]
+                .filter(f => isField(f));
+              if (fields.length) {
+                const after = fields.find(f =>
+                  (el.compareDocumentPosition(f) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0);
+                return markField(after || fields[0]);
+              }
+            }
+          }
+          return '';
+        }"""
+        for root in self._button_roots(page):
+            try:
+                mark = root.evaluate(js, {"labels": [str(x) for x in labels]})
+            except Exception:
+                continue
+            if not mark:
+                continue
+            try:
+                loc = root.locator(f'[data-wpcr-in="{mark}"]').first
+                if loc.count() and loc.is_visible():
+                    return loc
+            except Exception:
+                continue
+        return None
+
+    def _cr_pick_first_option(self, page) -> bool:
+        """联想下拉里选第一条可见选项（城市等必填自动补全）。"""
+        for _ in range(6):
+            for sel in ('[role="option"]', 'div[role="listbox"] [role="option"]',
+                        'ul[role="listbox"] li'):
+                try:
+                    loc = page.locator(sel)
+                    for i in range(min(loc.count(), 8)):
+                        it = loc.nth(i)
+                        if not it.is_visible():
+                            continue
+                        txt = (it.inner_text() or "").strip()
+                        if not txt:
+                            continue
+                        if self._robust_click(page, it, timeout=2500):
+                            page.wait_for_timeout(500)
+                            return True
+                except Exception:
+                    continue
+            try:
+                page.wait_for_timeout(500)
+            except Exception:
+                break
+        try:
+            page.keyboard.press("ArrowDown")
+            page.wait_for_timeout(250)
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(400)
+            return True
+        except Exception:
+            return False
+
+    def _cr_fill_near_label(self, page, labels, value: str, timeout: float = 0.0,
+                            select_option: bool = False,
+                            selectors: tuple = ()) -> bool:
+        """按标签文字/选择器找输入框并填值；已填过直接返回 True。"""
+        if not value:
+            return False
+        deadline = time.time() + max(0.0, float(timeout))
+        loc = None
+        while True:
+            loc = self._cr_find_near_label_input(page, labels)
+            if loc is None and selectors:
+                loc = self._first_visible(page, list(selectors))
+            if loc is not None:
+                break
+            if time.time() >= deadline:
+                return False
+            page.wait_for_timeout(500)
+        try:
+            is_ce = False
+            try:
+                is_ce = bool(loc.evaluate(
+                    "el => el.getAttribute('contenteditable') === 'true'"
+                ))
+            except Exception:
+                is_ce = False
+            cur = ""
+            if is_ce:
+                try:
+                    cur = (loc.inner_text() or "").strip()
+                except Exception:
+                    cur = ""
+            else:
+                try:
+                    cur = (loc.input_value() or "").strip()
+                except Exception:
+                    cur = ""
+            if cur:
+                return True
+            try:
+                loc.click(timeout=3000)
+            except Exception:
+                self._robust_click(page, loc, timeout=3000)
+            if is_ce:
+                page.keyboard.press("Control+a")
+                page.keyboard.press("Backspace")
+                page.keyboard.insert_text(value)
+            else:
+                try:
+                    loc.fill(value)
+                except Exception:
+                    loc.click()
+                    page.keyboard.type(value)
+            page.wait_for_timeout(650)
+            if select_option:
+                self._cr_pick_first_option(page)
+            return True
+        except Exception as exc:
+            self.log(f"[建页] 填写字段「{labels[0] if labels else ''}」失败：{exc}")
+            return False
+
+    def _cr_pick_creator(self, page) -> dict:
+        """类型选择屏必须选中「创作者/Creator」并回读 checked 才放行（移植爆爆龙 JS_CREATOR_PICK）。
+
+        只认视口内可见的 radio 选项或其容器，避免被 off-screen 预加载屏误判把下一步堵死。
         """
+        js = r"""() => {
+          const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+          const KEY = /创作者|創作者|Creator/i;
+          const TYPE = /商舍|商家|品牌|創作者|创作者|内容创作|Business|Brand|Creator/i;
+          const checked = el => {
+            try { if (typeof el.checked === 'boolean' && el.checked) return true; } catch (e) {}
+            return (el.getAttribute('aria-checked') || '') === 'true';
+          };
+          const ownText = el => {
+            let t = el.getAttribute('aria-label') || '';
+            if (!t) {
+              try { if (el.labels && el.labels.length) t = el.labels[0].innerText || ''; } catch (e) {}
+            }
+            if (!t) {
+              let p = el.closest('label') || el.parentElement;
+              for (let i = 0; i < 4 && p; i++) {
+                if (p.querySelectorAll('[role=radio], input[type=radio]').length > 1) break;
+                const s = norm(p.innerText || '');
+                if (s) { t = s; break; }
+                p = p.parentElement;
+              }
+            }
+            return norm(t);
+          };
+          const inview = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            if (!(r.width > 0 && r.height > 0)) return false;
+            try { if (getComputedStyle(el).visibility === 'hidden') return false; } catch (e) {}
+            return r.bottom > 0 && r.right > 0 &&
+                   r.top < (window.innerHeight || 99999) && r.left < (window.innerWidth || 99999);
+          };
+          const inDialog = el => {
+            const d = el.closest('[role=dialog]');
+            return !!(d && d.getBoundingClientRect().width > 0);
+          };
+          const opts = [];
+          for (const el of document.querySelectorAll('[role=radio], input[type=radio]')) {
+            let vis = inview(el), clickEl = el;
+            if (!vis) {
+              const c = el.closest('label') || el.parentElement;
+              if (c && inview(c)) { vis = true; clickEl = c; }
+            }
+            if (!vis) continue;
+            opts.push({el, clickEl, txt: ownText(el), dlg: inDialog(el)});
+          }
+          let pool = opts;
+          const dlgOpts = opts.filter(o => o.dlg);
+          if (dlgOpts.length) pool = dlgOpts;
+          const labels = pool.map(o => o.txt).filter(Boolean).slice(0, 8);
+          const typeLike = pool.filter(o => TYPE.test(o.txt)).length;
+          let headingType = false;
+          if (pool.length >= 2) {
+            for (const h of document.querySelectorAll('[role=heading], h1, h2, h3')) {
+              if (!inview(h)) continue;
+              const t = norm(h.innerText || '');
+              if (t && /类型|類型|哪种|哪種|类别|類別|type/i.test(t)) { headingType = true; break; }
+            }
+          }
+          const present = typeLike > 0 || headingType;
+          const cands = pool.filter(o => KEY.test(o.txt));
+          if (!cands.length) {
+            return {present, picked: false, labels, total: pool.length, txt: ''};
+          }
+          const t = cands[0];
+          if (!checked(t.el)) {
+            try { t.clickEl.click(); } catch (e) {}
+            if (!checked(t.el)) {
+              const lb = t.el.closest('label');
+              if (lb) { try { lb.click(); } catch (e) {} }
+            }
+            if (!checked(t.el)) {
+              let inp = null;
+              try { inp = t.el.querySelector('input[type=radio]'); } catch (e) {}
+              if (inp) { try { inp.click(); } catch (e) {} }
+            }
+          }
+          return {present: true, picked: checked(t.el), labels, total: pool.length,
+                  txt: t.txt.slice(0, 60)};
+        }"""
+        try:
+            info = page.evaluate(js) or {}
+        except Exception:
+            return {"present": False, "picked": False, "labels": []}
+        if not info.get("present"):
+            return {"present": False, "picked": False, "labels": info.get("labels") or []}
+        if not info.get("picked"):
+            try:
+                page.wait_for_timeout(700)
+                info2 = page.evaluate(js) or {}
+                if info2.get("picked"):
+                    info = info2
+            except Exception:
+                pass
+        return {
+            "present": bool(info.get("present")),
+            "picked": bool(info.get("picked")),
+            "labels": info.get("labels") or [],
+        }
+
+    def _cr_upload_card_image(self, page, labels, image: Path | None, kind: str) -> bool:
+        """向导里的「添加头像/添加封面照片」卡片上传（参考爆爆龙 _cr_upload_image）。"""
+        if not image or not Path(image).exists():
+            return False
+        loc = self._cr_find_text_locator(page, labels, timeout=0)
+        if loc is None:
+            return False
+        label = "头像" if kind == "avatar" else "封面照片"
+        self.log(f"[建页] 向导开始上传{label}…")
+        picked = False
+        try:
+            with page.expect_file_chooser(timeout=6000) as info:
+                if not self._robust_click(page, loc, timeout=3500):
+                    raise RuntimeError("点击上传卡片失败")
+            info.value.set_files(str(image))
+            picked = True
+        except Exception:
+            picked = False
+        if not picked:
+            picked = self._fb_choose_photo_in_dialog(page, image)
+        if not picked:
+            self.log(f"[建页] 向导{label}卡片未弹出文件选择器（稍后建页后补设置）")
+            return False
+        self.log(f"[建页] 向导{label}图片已选择，等待上传生效…")
+        try:
+            self._fb_confirm_photo_dialog(page)
+        except Exception:
+            pass
+        if kind == "avatar":
+            hints = ("删除头像", "更换头像", "Delete profile picture", "Change profile picture")
+        else:
+            hints = ("删除封面照片", "更换封面照片", "Delete cover photo", "Change cover photo")
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if self._cr_find_text_locator(page, hints, timeout=0) is not None:
+                self.log(f"[建页] 向导{label}图片已生效")
+                return True
+            try:
+                page.wait_for_timeout(800)
+            except Exception:
+                break
+        self.log(f"[建页] 向导{label}已选择但 30 秒未见生效标记，建页后会再次核对")
+        return True
+
+    def _cr_click_btn(self, page, btn, note: str) -> bool:
+        text = self._button_text(btn)
+        self.log(note.format(text=text))
+        try:
+            btn.scroll_into_view_if_needed(timeout=3000)
+        except Exception:
+            pass
+        try:
+            btn.click(timeout=8000)
+            return True
+        except Exception as exc:
+            self.log(f"[建页] 普通点击「{text}」失败：{exc}")
+        return self._robust_click(page, btn, timeout=4000)
+
+    # 建页按钮文案：覆盖一步建页、多步向导、繁简中英越文；「创建公共主页」是新版主按钮
+    PAGE_CREATE_BUTTONS = (
+        r"^创建公共主页$", r"^創建公共主页$", r"^建立公共主頁$", r"^建立公共主页$",
+        r"^建立專頁$", r"^建立粉絲專頁$", r"^建立粉丝专页$", r"^建立主頁$", r"^创建主页$",
+        r"^建立新的專頁$", r"^Create Page$", r"^Create a Page$",
+        r"^Tạo Trang$", r"^Tạo trang$",
+    )
+    PAGE_SUBMIT_BUTTONS = PAGE_CREATE_BUTTONS + (
+        r"^完成$", r"^Done$", r"^Finish$", r"^建立$", r"^Create$", r"^Xong$", r"^Hoàn tất$",
+    )
+    PAGE_NEXT_BUTTONS = (
+        r"^下一步$", r"^下一步驟$", r"^下一個$", r"^下一个$", r"^Next$", r"^Continue$",
+        r"^繼續$", r"^继续$", r"^Tiếp tục$",
+        r"^Get started$", r"^Start$", r"^开始$", r"^開始$", r"^开始使用$", r"^開始使用$",
+    )
+    PAGE_SKIP_BUTTONS = (
+        r"^Skip$", r"^Skip for now$", r"^Not now$", r"^Later$", r"^Do this later$",
+        r"^略過$", r"^略过$", r"^跳過$", r"^跳过$", r"^稍後再說$", r"^暂不$", r"^之後再說$",
+        r"^Bỏ qua$", r"^Để sau$",
+    )
+    PAGE_FINISH_BUTTONS = (
+        r"^完成$", r"^Done$", r"^Finish$", r"^Xong$", r"^Hoàn tất$", r"^Save$",
+    )
+
+    def _click_create_page(self, page, bio: str = "", category: str = "",
+                           name: str = "", avatar: Path | None = None,
+                           cover: Path | None = None, city: str = "New York") -> None:
+        """推进建页向导（参考爆爆龙尾部状态机）：
+
+        提交「创建公共主页」后，类型选择 / 头像+签名 / 市镇 / 邀请好友 / 完成设置等
+        屏幕会随机穿插出现。这里每轮按“当前屏幕上有什么就处理什么”：
+        1) 类型屏必须先选中「创作者」并校验，否则绝不点下一步/跳过；
+        2) 有城市框就填默认城市并选联想第一条；有签名框空着就补；
+        3) 有头像/封面卡片就上传（每类最多试两次，避免重复）；
+        4) 有「下一页/跳过/完成」才点；提交前绝不点跳过，避免漏填必填项。
+        """
+        started = time.time()
+        deadline = started + 420
         clicked_step = 0
         submit_clicks = 0
+        finish_clicks = 0
+        submitted = False
+        last_action = started
         last_note = 0.0
-        category_retried = False
-        deadline = time.time() + 300  # 自动推进最多 5 分钟，期间人工操作也能被接住
+        last_creator_log = 0.0
+        creator_ok_logged = False
+        name_tried_at = 0.0
+        category_tried_at = 0.0
+        bio_tried_at = 0.0
+        city_tried_at = 0.0
+        city_done = False
+        avatar_tried_at = 0.0
+        cover_tried_at = 0.0
+        avatar_attempts = 0
+        cover_attempts = 0
+        avatar_done = False
+        cover_done = False
+        radio_tried_at = 0.0
+        radio_done = False
         while time.time() < deadline:
             if not self._on_create_form(page):
                 return
-            if bio:
-                self._fill_bio_if_present(page, bio)
-            # 新版向导可能把类别放到后续步骤：进入下一步后再试一次类别选择
-            if category and clicked_step > 0 and not category_retried:
-                cat_input = self._find_category_input(page)
+            now = time.time()
+            # 1) 类型选择屏：未真正选中创作者前不放行
+            try:
+                creator = self._cr_pick_creator(page)
+            except Exception:
+                creator = {"present": False, "picked": False, "labels": []}
+            if creator.get("present"):
+                if not creator.get("picked"):
+                    if now - last_creator_log > 8:
+                        labels = creator.get("labels") or []
+                        self.log(f"[建页] 类型屏需先选「创作者」，当前选项：{labels[:6]}")
+                        last_creator_log = now
+                    try:
+                        page.wait_for_timeout(900)
+                    except Exception:
+                        break
+                    continue
+                if not creator_ok_logged:
+                    self.log("[建页] 类型屏已确认选中「创作者」")
+                    creator_ok_logged = True
+                    last_action = now
+
+            progress = False
+            # 2) 名称/类别（后续屏若再次出现且为空则补填）
+            if name and now - name_tried_at > 3:
+                try:
+                    ni = self._find_page_name_input(page, wait_ms=0)
+                    if ni is not None:
+                        name_tried_at = now
+                        try:
+                            cur = (ni.input_value() or "").strip()
+                        except Exception:
+                            cur = ""
+                        if not cur:
+                            ni.fill(name)
+                            progress = True
+                except Exception:
+                    pass
+            if category and now - category_tried_at > 6:
+                try:
+                    cat_input = self._find_category_input(page)
+                except Exception:
+                    cat_input = None
                 if cat_input is not None:
-                    category_retried = True
-                    cur = ""
                     try:
                         cur = (cat_input.input_value() or "").strip()
                     except Exception:
-                        pass
+                        cur = ""
                     if not cur:
-                        self._pick_page_category(page, category)
-
-            # 1) 可用的提交按钮
-            btn = self._find_button(page, self.PAGE_SUBMIT_BUTTONS, enabled_only=True)
-            if btn is not None and submit_clicks < 3:
-                submit_clicks += 1
-                clicked_step += 1
-                self.log(f"[FB] 点击建页按钮「{self._button_text(btn)}」")
+                        category_tried_at = now
+                        self.log("[建页] 检测到类别输入框为空，选择类别…")
+                        try:
+                            self._pick_page_category(page, category)
+                        except Exception as exc:
+                            self.log(f"[建页] 选择类别异常：{exc}")
+                        progress = True
+            # 3) 签名（后续变体屏若出现且为空则补填）
+            if bio and now - bio_tried_at > 1.5:
+                bio_tried_at = now
                 try:
-                    btn.scroll_into_view_if_needed()
+                    if self._fill_bio_if_present(page, bio):
+                        progress = True
                 except Exception:
                     pass
+            # 4) 「完成公共主页设置」屏：市/镇必填 + 联想第一条
+            if city and not city_done and now - city_tried_at > 4:
+                city_tried_at = now
                 try:
-                    btn.click(timeout=8000)
-                except Exception as exc:
-                    self.log(f"[FB] 点击「{self._button_text(btn)}」失败：{exc}")
-                page.wait_for_timeout(3000)
-                continue
-
-            # 2) 可用的「下一步」按钮
-            nav = self._find_button(page, self.PAGE_NEXT_BUTTONS, enabled_only=True)
-            if nav is not None and clicked_step < 16:
-                clicked_step += 1
-                self.log(f"[FB] 建页向导点击「{self._button_text(nav)}」（第 {clicked_step} 步）")
-                try:
-                    nav.scroll_into_view_if_needed()
+                    if self._cr_fill_near_label(
+                        page,
+                        ("市/镇", "市鎮", "城市", "城镇", "City", "Town"),
+                        city, timeout=0, select_option=True,
+                        selectors=(
+                            'input[aria-label*="City" i]',
+                            'input[placeholder*="City" i]',
+                            'input[aria-label*="Town" i]',
+                            'input[aria-label*="市/镇"]',
+                            'input[placeholder*="市/镇"]',
+                        ),
+                    ):
+                        city_done = True
+                        progress = True
+                        self.log(f"[建页] 已填写市/镇：{city}")
                 except Exception:
                     pass
+            # 5) 24 小时营业（有就点，没有就跳过）
+            if not radio_done and now - radio_tried_at > 3:
+                radio_tried_at = now
                 try:
-                    nav.click(timeout=8000)
-                except Exception as exc:
-                    self.log(f"[FB] 点击「{self._button_text(nav)}」失败：{exc}")
-                page.wait_for_timeout(2500)
-                continue
-
-            # 3) 可用的「跳过 / 暂不」按钮（例如添加到头像/封面的步骤）
-            skip = self._find_button(page, self.PAGE_SKIP_BUTTONS, enabled_only=True)
-            if skip is not None and clicked_step < 16:
-                clicked_step += 1
-                self.log(f"[FB] 建页向导跳过「{self._button_text(skip)}」（第 {clicked_step} 步）")
-                try:
-                    skip.scroll_into_view_if_needed()
+                    radio = self._cr_find_text_locator(
+                        page,
+                        ("24 小时营业", "24 小時營業", "Open 24 hours",
+                         "Open 24 hours a day"),
+                        timeout=0,
+                    )
+                    if radio is not None:
+                        try:
+                            if (radio.get_attribute("aria-checked") or "") != "true":
+                                if self._robust_click(page, radio, timeout=2500):
+                                    page.wait_for_timeout(500)
+                                    progress = True
+                        except Exception:
+                            pass
+                        radio_done = True
                 except Exception:
                     pass
+            # 6) 头像/封面卡片
+            if avatar and not avatar_done and avatar_attempts < 2 and now - avatar_tried_at > 3:
                 try:
-                    skip.click(timeout=8000)
-                except Exception as exc:
-                    self.log(f"[FB] 点击「{self._button_text(skip)}」失败：{exc}")
-                page.wait_for_timeout(2500)
-                continue
+                    card = self._cr_find_text_locator(
+                        page, ("添加照片", "添加头像", "Add photo", "Add profile picture"),
+                        timeout=0,
+                    )
+                except Exception:
+                    card = None
+                if card is not None:
+                    avatar_tried_at = now
+                    avatar_attempts += 1
+                    if self._cr_upload_card_image(
+                        page, ("添加照片", "添加头像", "Add photo", "Add profile picture"),
+                        avatar, "avatar",
+                    ):
+                        avatar_done = True
+                        progress = True
+            if cover and not cover_done and cover_attempts < 2 and now - cover_tried_at > 3:
+                try:
+                    card = self._cr_find_text_locator(
+                        page, ("添加封面照片", "Add cover photo"), timeout=0
+                    )
+                except Exception:
+                    card = None
+                if card is not None:
+                    cover_tried_at = now
+                    cover_attempts += 1
+                    if self._cr_upload_card_image(
+                        page, ("添加封面照片", "Add cover photo"), cover, "cover"
+                    ):
+                        cover_done = True
+                        progress = True
+            if progress:
+                last_action = time.time()
 
-            # 4) 没有可用按钮：等待异步渲染或必填项就绪（可人工补选类别）
-            now = time.time()
-            if now - last_note > 20:
-                waiting = (self._find_button(page, self.PAGE_SUBMIT_BUTTONS)
-                           or self._find_button(page, self.PAGE_NEXT_BUTTONS)
-                           or self._find_button(page, self.PAGE_SKIP_BUTTONS))
+            # 7) 按钮推进：提交前不点跳过；提交后按 下一页 > 跳过 > 完成
+            if not submitted:
+                btn = self._find_button(page, self.PAGE_CREATE_BUTTONS, enabled_only=True)
+                if btn is not None and submit_clicks < 2:
+                    submit_clicks += 1
+                    clicked_step += 1
+                    submitted = True
+                    last_action = time.time()
+                    self._cr_click_btn(page, btn, "[建页] 点击「{text}」创建公共主页")
+                    try:
+                        page.wait_for_timeout(3000)
+                    except Exception:
+                        break
+                    continue
+                nav = self._find_button(page, self.PAGE_NEXT_BUTTONS, enabled_only=True)
+                if nav is not None and clicked_step < 24:
+                    clicked_step += 1
+                    last_action = time.time()
+                    self._cr_click_btn(page, nav, "[建页] 向导点击「{text}」（第 " + str(clicked_step) + " 步）")
+                    try:
+                        page.wait_for_timeout(2500)
+                    except Exception:
+                        break
+                    continue
+                fin = self._find_button(page, self.PAGE_FINISH_BUTTONS, enabled_only=True)
+                if fin is not None and finish_clicks < 2:
+                    finish_clicks += 1
+                    clicked_step += 1
+                    submitted = True
+                    last_action = time.time()
+                    self._cr_click_btn(page, fin, "[建页] 点击「{text}」提交（一步建页）")
+                    try:
+                        page.wait_for_timeout(3000)
+                    except Exception:
+                        break
+                    continue
+            else:
+                nav = self._find_button(page, self.PAGE_NEXT_BUTTONS, enabled_only=True)
+                if nav is not None and clicked_step < 24:
+                    clicked_step += 1
+                    last_action = time.time()
+                    self._cr_click_btn(page, nav, "[建页] 向导点击「{text}」（第 " + str(clicked_step) + " 步）")
+                    try:
+                        page.wait_for_timeout(2500)
+                    except Exception:
+                        break
+                    continue
+                skip = self._find_button(page, self.PAGE_SKIP_BUTTONS, enabled_only=True)
+                if skip is not None and clicked_step < 24:
+                    clicked_step += 1
+                    last_action = time.time()
+                    self._cr_click_btn(page, skip, "[建页] 向导点击「{text}」（第 " + str(clicked_step) + " 步）")
+                    try:
+                        page.wait_for_timeout(2500)
+                    except Exception:
+                        break
+                    continue
+                fin = self._find_button(page, self.PAGE_FINISH_BUTTONS, enabled_only=True)
+                if fin is not None and finish_clicks < 2:
+                    finish_clicks += 1
+                    clicked_step += 1
+                    last_action = time.time()
+                    self._cr_click_btn(page, fin, "[建页] 点击「{text}」完成设置")
+                    try:
+                        page.wait_for_timeout(3000)
+                    except Exception:
+                        break
+                    continue
+
+            # 8) 没有动作：等待异步渲染/表单校验，超时给出明确错误
+            idle = now - last_action
+            idle_limit = 90 if submitted else 180
+            if idle > idle_limit:
+                try:
+                    self.log(f"[建页] 页面诊断：{self._page_probe(page)[:900]}")
+                except Exception:
+                    pass
+                if submitted:
+                    raise RuntimeError(
+                        f"点完「创建公共主页」后 {int(idle)} 秒页面一直没推进"
+                        f"（当前地址 {page.url}），可能被类目/市镇字段或风控拦住"
+                    )
+                raise RuntimeError(
+                    f"建页表单 {int(idle)} 秒没有可推进动作（当前地址 {page.url}），"
+                    "请检查类别/名称是否已正确填写"
+                )
+            if now - last_note > 15:
+                waiting = (self._find_button(page, self.PAGE_SUBMIT_BUTTONS + self.PAGE_NEXT_BUTTONS)
+                           or self._find_button(page, self.PAGE_SKIP_BUTTONS)
+                           or self._find_button(page, self.PAGE_FINISH_BUTTONS))
                 if waiting is not None:
-                    self.log("[FB] 建页按钮暂不可用，等待选择类别/表单就绪（也可在浏览器手动补选）…")
-                    self.set_status("请在浏览器选择类别")
+                    self.log("[建页] 建页按钮暂不可用，等待必填项/表单校验就绪（也可在浏览器手动补选）…")
+                    try:
+                        self.set_status("请在浏览器补选必填项")
+                    except Exception:
+                        pass
                 else:
-                    self.log("[FB] 等待建页表单渲染/跳转…")
+                    self.log("[建页] 等待建页表单渲染/跳转…")
                 last_note = now
             try:
-                page.wait_for_timeout(1500)
+                page.wait_for_timeout(1200)
             except Exception:
                 break
         if not self._on_create_form(page):
             return
-        self.log(f"[FB] 页面诊断：{self._page_probe(page)[:900]}")
+        try:
+            self.log(f"[建页] 页面诊断：{self._page_probe(page)[:900]}")
+        except Exception:
+            pass
         if clicked_step == 0:
             raise RuntimeError(
                 f"未找到可用的建页按钮（当前地址 {page.url}），Facebook 建页表单可能已改版"
             )
         raise RuntimeError(
-            f"建页向导未完成（当前地址 {page.url}），表单仍停留在创建页"
+            f"建页向导 7 分钟内未完成（当前地址 {page.url}），表单仍停留在创建页"
         )
 
     def _wait_page_created(self, page, name: str, before_links: list,
