@@ -1277,7 +1277,7 @@ app.post("/api/agent/envs/:env_id/release", async (c) => {
 // ---------------------------------------------------------------- 服务端导入账号自动下发
 /** 账号异常是否属于登录态/风控问题：需要转人工处理，不再自动重试。 */
 const AUTH_FAIL_RE =
-  /登录|登入|login|checkpoint|two[_-]?step|验证码|身份验证|账号被停用|账户被停用|被封|环境未登录/i;
+  /登录|登入|login|checkpoint|two[_-]?step|验证码|身份验证|账号被停用|账户被停用|被封|环境未登录|扫码|qr\s*code|scan the qr|logged in on your phone|session expired/i;
 const AUTH_ERROR_KINDS = new Set([
   "checkpoint",
   "login_required",

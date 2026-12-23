@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.24"
+CLIENT_VERSION = "2026-12-22.25"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -11453,6 +11453,37 @@ class App:
                 continue
         return dialog_has_page()
 
+    def _fb_auth_problem(self, page) -> str:
+        """识别浏览器环境是否掉登录/被风控跳转到登录或扫码验证页。"""
+        try:
+            cur_url = str(page.url or "")
+        except Exception:
+            cur_url = ""
+        low_url = cur_url.lower()
+        if any(k in low_url for k in ("/login", "checkpoint", "two_step", "recover", "suspended")):
+            return f"页面跳转到登录/验证地址 {cur_url[:120]}"
+        try:
+            text = re.sub(r"\s+", " ", page.inner_text("body") or "").strip()
+        except Exception:
+            text = ""
+        low = text.lower()
+        markers = (
+            "logged in on your phone",
+            "scan the qr code",
+            "enter the code shown on your phone",
+            "log in to facebook",
+            "log into facebook",
+            "session expired",
+            "your session has ended",
+            "扫描二维码",
+            "扫码登录",
+            "登录 facebook",
+            "登入 facebook",
+        )
+        if any(m in low for m in markers):
+            return f"页面停留在 Facebook 登录/扫码验证页（文案：{text[:100]}）"
+        return ""
+
     def _fb_post_reel(self, page, post: dict, video: Path) -> None:
         """通过主页的「Reel」入口发布竖版短视频。"""
         account_url = post.get("account_page_url") or ""
@@ -11460,6 +11491,11 @@ class App:
         page.goto(fb_english_url(f"{account_url}{sep}sk=reels_tab"), wait_until="domcontentloaded",
                   timeout=60000)
         page.wait_for_timeout(6000)
+        auth_problem = self._fb_auth_problem(page)
+        if auth_problem:
+            raise RuntimeError(
+                f"FB 登录已失效：{auth_problem}，请在云电脑重新登录该账号的浏览器环境"
+            )
         dialog = None
         saw_button = False
         for attempt in range(2):
@@ -11497,6 +11533,12 @@ class App:
                     page.goto(fb_english_url(compose), wait_until="domcontentloaded", timeout=60000)
                 except Exception as exc:
                     self.log(f"[FB] 打开 Reels 建立页失败：{exc}")
+                page.wait_for_timeout(2500)
+                auth_problem = self._fb_auth_problem(page)
+                if auth_problem:
+                    raise RuntimeError(
+                        f"FB 登录已失效：{auth_problem}，请在云电脑重新登录该账号的浏览器环境"
+                    )
                 for _ in range(30):
                     page.wait_for_timeout(1500)
                     dialog = self._find_reel_dialog(page)
@@ -11777,8 +11819,15 @@ class App:
             except Exception:
                 pass
             self.log(f"[FB] 未找到主页发布框 · 页面文案样本：{sample}")
+            auth_problem = self._fb_auth_problem(page)
+            if auth_problem:
+                raise RuntimeError(
+                    f"FB 登录已失效：{auth_problem}，请在云电脑重新登录该账号的浏览器环境"
+                )
+            cur_url = str(page.url or "")[:120]
             raise RuntimeError(
-                "未找到主页发布框（分享想法 / 在想些什麼 / Create post 都没匹配到）"
+                "未找到主页发布框（分享想法 / 在想些什麼 / Create post 都没匹配到）。"
+                f"当前页面：{cur_url} · 文案样本：{sample[:120]}"
             )
         try:
             composer.scroll_into_view_if_needed()
