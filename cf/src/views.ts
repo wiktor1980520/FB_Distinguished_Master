@@ -1932,14 +1932,14 @@ export async function viewQueue(
   const currentPage = Math.min(pageReq, totalPages);
   const offset = (currentPage - 1) * pageSize;
   const plans = await env.DB.prepare(
-    "SELECT p.*, a.name AS account_name, e.title AS ep_title" +
+    "SELECT p.*, a.name AS account_name, COALESCE(a.machine,'') AS account_machine, e.title AS ep_title" +
       " FROM plans p JOIN accounts a ON p.account_id=a.id JOIN episodes e ON p.episode_id=e.id" +
       " WHERE " +
       whereSql +
       " ORDER BY p.scheduled_at DESC, p.id DESC LIMIT ? OFFSET ?",
   )
     .bind(...whereBinds, pageSize, offset)
-    .all<Plan & { account_name: string; ep_title: string }>();
+    .all<Plan & { account_name: string; account_machine: string; ep_title: string }>();
 
   // 只为当前页计划聚合帖子状态，避免整表逐行相关子查询
   interface QueueAgg {
@@ -2036,13 +2036,14 @@ export async function viewQueue(
     rows +=
       `<tr><td class="mono">${e(p.scheduled_at)}</td><td>${platformBadge(p.platform)}</td>` +
       `<td>${e(p.account_name)}</td>` +
+      `<td class="mono">${p.account_machine ? e(p.account_machine) : '<span class="muted">未绑定</span>'}</td>` +
       `<td class="muted" style="max-width:260px">` +
       `${epLabel ? `<span class="tag" style="margin-right:6px">${epLabel}</span>` : ""}` +
       `${e(p.ep_title)}${p.post_parts > 1 ? ` · ${p.post_parts} 集` : ""}</td>` +
       `<td>${statusBadge(p.post_status ?? p.status)}</td><td>${action}</td></tr>`;
   }
   if (!rows) {
-    rows = `<tr><td colspan="6" class="muted">${
+    rows = `<tr><td colspan="7" class="muted">${
       q || status || from || to ? "没有符合条件的计划。" : "暂无计划。"
     }</td></tr>`;
   }
@@ -2160,7 +2161,7 @@ ${await packageSection(env, user)}
 <div class="card nopad">
 ${pagerBar}
 <div style="overflow-x:auto">
-<table><thead><tr><th>计划时间</th><th>平台</th><th>主页</th><th>剧集</th><th>状态</th><th>操作</th></tr></thead>
+<table><thead><tr><th>计划时间</th><th>平台</th><th>主页</th><th>机器</th><th>剧集</th><th>状态</th><th>操作</th></tr></thead>
 <tbody>${rows}</tbody></table>
 </div>
 ${pagerBar}
