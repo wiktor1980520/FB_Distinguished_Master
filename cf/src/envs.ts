@@ -21,6 +21,7 @@ export interface BrowserEnv {
   created_at: string;
   updated_at: string;
   last_used_at: string;
+  refresh_from_source_at?: string;
 }
 
 export interface Fingerprint {
@@ -52,6 +53,7 @@ export interface PublicEnv {
   timezone: string;
   lease_machine: string;
   lease_until: string;
+  refresh_from_source_at: string;
 }
 
 /** 与 nowTs 同格式（北京时间秒级字符串）偏移若干分钟。 */
@@ -249,6 +251,7 @@ export function envPublic(env: BrowserEnv): PublicEnv {
     timezone: env.timezone || fp.tz,
     lease_machine: env.lease_machine || "",
     lease_until: env.lease_until || "",
+    refresh_from_source_at: env.refresh_from_source_at || "",
   };
 }
 

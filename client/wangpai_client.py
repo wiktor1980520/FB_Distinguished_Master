@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.25"
+CLIENT_VERSION = "2026-12-22.26"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -1740,6 +1740,7 @@ def write_env_meta(env_dir, env: dict) -> None:
             "platform": str(env.get("platform") or ""),
             "timezone": str(env.get("timezone") or ""),
             "egress_region": str(env.get("egress_region") or ""),
+            "refresh_from_source_at": str(env.get("refresh_from_source_at") or ""),
             "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
         tmp = path / f"{ENV_META_FILE}.tmp"
@@ -2045,6 +2046,7 @@ def adopt_server_env(
     env: dict | None,
     server_account_id: int | None = None,
     source_dir: Path | None = None,
+    source_server_account_id: int | None = None,
     log=APP_LOG,
 ) -> Path | None:
     """把服务端返回的环境绑定到本地账号，必要时复制现有/来源 profile 并写 meta。"""
@@ -2070,6 +2072,44 @@ def adopt_server_env(
     row = _load_local_account(aid)
     prev = account_profile_path(row) if row else None
     try:
+        refresh_marker = str(env.get("refresh_from_source_at") or "").strip()
+        current_meta = read_env_meta(target) if target.exists() else None
+        need_refresh = bool(
+            refresh_marker
+            and int(source_server_account_id or 0) > 0
+            and str((current_meta or {}).get("refresh_from_source_at") or "") != refresh_marker
+        )
+        if need_refresh:
+            source_row = next(
+                (
+                    a for a in list_accounts_local()
+                    if str(a.get("platform") or "") == "facebook_profile"
+                    and int(a.get("server_account_id") or 0) == int(source_server_account_id or 0)
+                ),
+                None,
+            )
+            src = account_profile_path(_hydrate_account(source_row)) if source_row else None
+            if not (src and src.exists()) and source_dir:
+                src = Path(source_dir)
+            if src and src.exists():
+                tmp = target.with_name(f"{target.name}.refresh{int(time.time())}")
+                if tmp.exists():
+                    shutil.rmtree(tmp, ignore_errors=True)
+                _copy_browser_profile(src, tmp)
+                old = target.with_name(f"{target.name}.old{int(time.time())}")
+                try:
+                    if target.exists():
+                        target.rename(old)
+                    tmp.rename(target)
+                except Exception:
+                    if old.exists() and not target.exists():
+                        old.rename(target)
+                    raise
+                shutil.rmtree(old, ignore_errors=True)
+                log(
+                    f"[环境] 已从个人号 #{source_server_account_id} 刷新登录态到 {env_id}"
+                    f"（{env.get('egress_region') or ''}/{env.get('timezone') or ''}）"
+                )
         if not target.exists():
             src = Path(source_dir) if source_dir else None
             if src and src.exists() and src.resolve() != target.resolve():
@@ -6236,7 +6276,13 @@ class App:
                 acct_id = int(acct_full.get("id") or 0)
                 if isinstance(server_env, dict) and server_env.get("env_id") and acct_id:
                     # 以服务端环境为准（若服务端已有同账号环境，本地会切换到该全局 env_id）
-                    adopt_server_env(acct_id, server_env, server_account_id=server_id, log=self.log)
+                    adopt_server_env(
+                        acct_id,
+                        server_env,
+                        server_account_id=server_id,
+                        source_server_account_id=int(server_account.get("source_account_id") or 0) or None,
+                        log=self.log,
+                    )
                 elif acct_id and server_id:
                     conn = local_db()
                     try:
@@ -6638,6 +6684,39 @@ class App:
             self.log(f"[工作流] 领取任务失败：{exc}（{delay:.0f} 秒后重试）")
             return
         self._agent_fail_streak = 0
+        env_refreshes = res.get("env_refreshes") or []
+        if isinstance(env_refreshes, list) and env_refreshes:
+            local_rows_cache = list_accounts_local()
+            for item in env_refreshes:
+                if not isinstance(item, dict):
+                    continue
+                env_data = item.get("env") if isinstance(item.get("env"), dict) else None
+                if not env_data or not str(env_data.get("env_id") or "").strip():
+                    continue
+                env_id = str(env_data.get("env_id") or "").strip()
+                target_server_id = int(env_data.get("account_id") or 0)
+                if not target_server_id:
+                    continue
+                local_row = next(
+                    (
+                        a for a in local_rows_cache
+                        if int(a.get("server_account_id") or 0) == target_server_id
+                    ),
+                    None,
+                )
+                if not local_row:
+                    continue
+                marker = str(env_data.get("refresh_from_source_at") or "")
+                meta = read_env_meta(BROWSER_ENVS_DIR / env_id)
+                if marker and str((meta or {}).get("refresh_from_source_at") or "") == marker:
+                    continue
+                adopt_server_env(
+                    int(local_row.get("id") or 0),
+                    env_data,
+                    server_account_id=target_server_id,
+                    source_server_account_id=int(item.get("source_account_id") or 0) or None,
+                    log=self.log,
+                )
         jobs = res.get("jobs") or []
         if not jobs:
             reason = res.get("reason")

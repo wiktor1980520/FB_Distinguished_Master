@@ -2136,6 +2136,20 @@ app.get("/api/agent/jobs", async (c) => {
   const now = tsPlusMinutes(0);
   const lease = tsPlusMinutes(30);
   const db = c.env.DB;
+  // 待客户端修复的环境（例如页面环境区域/登录态需要从来源个人号重新继承）。
+  const envRefreshRows = await db
+    .prepare(
+      "SELECT e.*, a.source_account_id FROM browser_envs e" +
+        " LEFT JOIN accounts a ON a.id=e.account_id AND a.user_id=e.user_id" +
+        " WHERE e.user_id=? AND e.status='active' AND e.refresh_from_source_at<>''" +
+        " AND (e.machine_id=? OR e.lease_machine=?)",
+    )
+    .bind(user.id, machine, machine)
+    .all<BrowserEnv & { source_account_id: number | null }>();
+  const envRefreshes = envRefreshRows.results.map((row) => ({
+    env: envPublic(row),
+    source_account_id: Number(row.source_account_id || 0),
+  }));
 
   // 客户端异常退出会遗留「发布中」占位，租约过期 2 小时仍无人回传则自动标记失败
   // 直接比较时间字符串（统一 YYYY-MM-DD HH:MM:SS），避免 datetime() 包装导致索引失效
@@ -2261,11 +2275,25 @@ app.get("/api/agent/jobs", async (c) => {
       .first<{ next_at: string | null }>();
     const nextAt = nextRow?.next_at ?? "";
     if (windowSkipped) {
-      return c.json({ ok: true, count: 0, jobs: [], reason: "outside_window", next_due_at: nextAt });
+      return c.json({
+        ok: true,
+        count: 0,
+        jobs: [],
+        reason: "outside_window",
+        next_due_at: nextAt,
+        env_refreshes: envRefreshes,
+      });
     }
-    return c.json({ ok: true, count: 0, jobs: [], reason: "no_due_jobs", next_due_at: nextAt });
+    return c.json({
+      ok: true,
+      count: 0,
+      jobs: [],
+      reason: "no_due_jobs",
+      next_due_at: nextAt,
+      env_refreshes: envRefreshes,
+    });
   }
-  return c.json({ ok: true, count: jobs.length, jobs });
+  return c.json({ ok: true, count: jobs.length, jobs, env_refreshes: envRefreshes });
 });
 
 /** 客户端回传任务结果：成功标记已发布并保存帖子链接；失败记录原因并延后重试。 */
@@ -2708,13 +2736,23 @@ app.post("/api/agent/page-jobs/:id/result", async (c) => {
       account.machine = createdMachine;
       account.assigned_machine = createdMachine;
     }
+    // 新主页环境继承来源个人号的出口区域/时区，避免个人号 US、新主页 Environment 默认落到 HK 导致 Facebook 验证。
+    const sourceEnv = await db
+      .prepare(
+        "SELECT egress_region, timezone FROM browser_envs WHERE user_id=? AND account_id=? AND status<>'retired' ORDER BY id LIMIT 1",
+      )
+      .bind(user.id, job.account_id)
+      .first<{ egress_region: string; timezone: string }>();
     const env = await ensureBrowserEnv(
       db,
       user.id,
       account.id,
       envPlatformOf(account.platform),
       createdMachine,
-      { egressRegion: requestRegion(c) },
+      {
+        egressRegion: sourceEnv?.egress_region || requestRegion(c),
+        timezone: sourceEnv?.timezone || undefined,
+      },
     );
     await audit(c, "page_job_created", `account:${account.id}`, `${job.name} ${account.page_url ?? ""}`);
     return c.json({
