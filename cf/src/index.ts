@@ -2584,6 +2584,18 @@ app.post("/api/agent/page-jobs/:id/result", async (c) => {
       .run();
     const createdMachine =
       c.get("client")?.machine ?? (account.machine || account.assigned_machine || "");
+    // 建页完成的账号自动绑定到创建它的机器，避免后台显示「未绑定机器 / 待绑定」
+    if (createdMachine) {
+      await db
+        .prepare(
+          "UPDATE accounts SET machine=?, assigned_machine=? WHERE user_id=? AND id=?" +
+            " AND (machine='' OR machine IS NULL OR machine=?)",
+        )
+        .bind(createdMachine, createdMachine, user.id, account.id, createdMachine)
+        .run();
+      account.machine = createdMachine;
+      account.assigned_machine = createdMachine;
+    }
     const env = await ensureBrowserEnv(
       db,
       user.id,
