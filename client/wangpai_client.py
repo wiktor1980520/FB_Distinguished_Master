@@ -34,6 +34,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
@@ -49,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.21"
+CLIENT_VERSION = "2026-12-22.22"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -6373,6 +6374,27 @@ class App:
         )
         self.set_status("工作流：当前不在发布时段，等待窗口开启")
 
+    @staticmethod
+    def _agent_wait_seconds(next_due_at, default: int = 60, cap: int = 300) -> int:
+        """没有到期任务时，按服务端给出的下一条计划时间决定等待多久再领取。
+
+        服务端时间统一为东八区字符串，这里换算成时间戳；到期前 5 秒就唤醒，
+        避免固定 5 分钟空转导致槽位长期空闲。
+        """
+        text = str(next_due_at or "").strip()
+        if not text:
+            return default
+        try:
+            due = datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S").replace(
+                tzinfo=timezone(timedelta(hours=8))
+            ).timestamp()
+        except Exception:
+            return default
+        delta = due - time.time()
+        if delta <= 0:
+            return 15
+        return int(max(15, min(cap, delta + 5)))
+
     def _agent_tick(self) -> None:
         if self.role != "publish":
             return
@@ -6464,7 +6486,8 @@ class App:
                     )
                 self.set_status("工作流：未授权或订阅已到期")
             else:
-                self._agent_next_at = now + 300
+                # 按服务端给出的下一条计划时间精准唤醒，避免固定空转 5 分钟
+                self._agent_next_at = now + self._agent_wait_seconds(res.get("next_due_at"))
             self.ui(self._update_agent_status)
             return
         self._agent_next_at = 0.0

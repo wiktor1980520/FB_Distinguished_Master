@@ -2246,8 +2246,22 @@ app.get("/api/agent/jobs", async (c) => {
       daily_limit: cap,
     });
   }
-  if (!jobs.length && windowSkipped) {
-    return c.json({ ok: true, count: 0, jobs: [], reason: "outside_window" });
+  if (!jobs.length) {
+    // 没有到期任务时把「下一条计划时间」告诉客户端，避免固定等 5 分钟才发现新任务
+    const nextRow = await db
+      .prepare(
+        "SELECT MIN(pl.scheduled_at) AS next_at FROM posts p JOIN plans pl ON pl.id=p.plan_id" +
+          " JOIN accounts a ON a.id=p.account_id JOIN episodes e ON e.id=p.episode_id" +
+          " WHERE p.user_id=? AND a.machine=? AND a.status='active' AND a.platform='facebook'" +
+          " AND e.status='active' AND p.status='draft' AND pl.scheduled_at>?",
+      )
+      .bind(user.id, machine, now)
+      .first<{ next_at: string | null }>();
+    const nextAt = nextRow?.next_at ?? "";
+    if (windowSkipped) {
+      return c.json({ ok: true, count: 0, jobs: [], reason: "outside_window", next_due_at: nextAt });
+    }
+    return c.json({ ok: true, count: 0, jobs: [], reason: "no_due_jobs", next_due_at: nextAt });
   }
   return c.json({ ok: true, count: jobs.length, jobs });
 });
