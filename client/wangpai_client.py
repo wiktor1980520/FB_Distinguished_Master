@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.29"
+CLIENT_VERSION = "2026-12-22.30"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -1626,6 +1626,261 @@ def fb_install_context_guards(ctx) -> None:
     except Exception:
         pass
     fb_deny_permissions(ctx)
+
+
+MBS_ASSET_CACHE_PATH = BASE_DIR / ".state" / "mbs_assets.json"
+MBS_CACHE_LOCK = threading.Lock()
+MBS_LINK_SELECTORS = [
+    'a:has-text("Meta Business Suite")',
+    '[role=link]:has-text("Meta Business Suite")',
+    '[role=button]:has-text("Meta Business Suite")',
+    'a:has-text("Meta 商务套件")',
+    '[role=link]:has-text("Meta 商务套件")',
+    '[role=button]:has-text("Meta 商务套件")',
+    'a:has-text("商务套件")',
+    'a:has-text("Business Suite")',
+]
+
+MBS_JS_ROWS = r"""(scr) => {
+    const S = e => (e.textContent || '').replace(/\s+/g, ' ').trim();
+    const vis = e => { const r = e.getBoundingClientRect();
+                       return r.width > 0 && r.height > 0; };
+    const NOW = ['立即发布', 'Publish now', 'Publish Now', '马上发布'];
+    const SCHED = ['发定时帖', '定时发布', '排期发布', 'Schedule', 'Schedule post', 'Schedule Post'];
+    const DRAFT = ['存为草稿', '保存草稿', 'Save as draft', 'Save draft'];
+    const isNow = t => NOW.indexOf(t) >= 0;
+    const isSched = t => SCHED.some(x => t === x || t.indexOf(x) === 0);
+    const popups = [];
+    for (const e of document.querySelectorAll('div')) {
+        const r = e.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0 || r.width > 700 || r.height > 700) continue;
+        const ins = [...e.querySelectorAll('div,span,button')]
+            .filter(x => x.childElementCount === 0 && vis(x));
+        const has = f => ins.some(x => f(S(x)));
+        if (has(isNow) && has(isSched) && has(isDraft)) popups.push(e);
+    }
+    const inPopup = el => popups.some(p => p.contains(el));
+    const out = [];
+    for (const e of document.querySelectorAll('div,span,button')) {
+        if (!vis(e)) continue;
+        if ([...e.children].some(c => S(c).length > 0)) continue;
+        const t = S(e);
+        if (!isNow(t) && !isSched(t)) continue;
+        if (inPopup(e)) continue;
+        let row = null, p = e;
+        for (let k = 0; k < 14 && p; k++) {
+            p = p.parentElement;
+            if (!p || p.tagName === 'BODY' || p.tagName === 'HTML') break;
+            if (p.querySelector('div[contenteditable="true"]')) { row = p; break; }
+        }
+        if (!row) continue;
+        const hasTime = s => /月\d{1,2}日|\d{1,2}:\d{2}|\d{4}\/\d{1,2}\/\d{1,2}/.test(s);
+        let rt = S(row).slice(0, 1500);
+        let up = e;
+        for (let k = 0; k < 6 && up; k++) {
+            up = up.parentElement;
+            if (!up) break;
+            const s2 = S(up);
+            if (hasTime(s2)) { rt = s2.slice(0, 400); break; }
+            if (up === row) break;
+        }
+        if (out.length === scr) {
+            try { e.scrollIntoView({block: 'center'}); } catch (err) {}
+        }
+        const r = e.getBoundingClientRect();
+        out.push({x: r.x + r.width / 2, y: r.y + r.height / 2, text: t, rowText: rt});
+    }
+    return out;
+}"""
+
+MBS_JS_POPUP_TAB = r"""() => {
+    const vis = e => e.getBoundingClientRect().width > 0;
+    const txt = e => (e.innerText || '').trim();
+    const nows = ['立即发布', 'Publish now', 'Publish Now'];
+    const scheds = ['发定时帖', '定时发布', 'Schedule', 'Schedule post'];
+    const drafts = ['存为草稿', '保存草稿', 'Save as draft', 'Save draft'];
+    const cands = [];
+    for (const e of document.querySelectorAll('div')) {
+        const r = e.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0 || r.width > 800 || r.height > 800) continue;
+        const ins = [...e.querySelectorAll('div,span,button')]
+            .filter(x => x.childElementCount === 0 && vis(x));
+        const has = arr => ins.some(x => arr.indexOf(txt(x)) >= 0);
+        if (has(nows) && has(scheds) && has(drafts)) cands.push([ins.length, e]);
+    }
+    if (!cands.length) return null;
+    cands.sort((a, b) => a[0] - b[0]);
+    const popup = cands[0][1];
+    const opt = [...popup.querySelectorAll('div,span,button')].find(
+        x => x.childElementCount === 0 && vis(x) && scheds.indexOf(txt(x)) >= 0);
+    if (!opt) return null;
+    const r = opt.getBoundingClientRect();
+    return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+}"""
+
+MBS_JS_UPDATE = r"""() => {
+    const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+    const labels = ['更新', 'Update'];
+    const findIn = root => [...root.querySelectorAll('div,span,button')].find(
+        x => x.childElementCount === 0 && labels.indexOf((x.textContent || '').trim()) >= 0 && vis(x));
+    const din = document.querySelector('input[placeholder*="年"]') ||
+                document.querySelector('input[placeholder*="year" i]');
+    let o = null;
+    if (din) {
+        let p = din;
+        for (let i = 0; i < 10 && p; i++) {
+            p = p.parentElement;
+            if (!p) break;
+            o = findIn(p);
+            if (o) break;
+        }
+    }
+    if (!o) o = findIn(document);
+    if (!o) return null;
+    const r = o.getBoundingClientRect();
+    return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+}"""
+
+MBS_JS_DIAG = r"""(i) => {
+    const S = e => (e.textContent || '').replace(/\s+/g, ' ').trim();
+    const heads = [...document.querySelectorAll('div,span,button')].filter(e => {
+        if (e.childElementCount !== 0) return false;
+        const r = e.getBoundingClientRect();
+        if (!(r.width > 0 && r.height > 0)) return false;
+        const t = S(e);
+        return ['立即发布', 'Publish now', '发定时帖', '定时发布', 'Schedule', 'Schedule post']
+            .some(x => t === x || t.indexOf(x) === 0);
+    });
+    const din = document.querySelector('input[placeholder*="年"]') ||
+                document.querySelector('input[placeholder*="year" i]');
+    const hin = document.querySelector('input[aria-label="小时"]') ||
+                document.querySelector('input[aria-label*="Hour" i]') ||
+                document.querySelector('input[aria-label*="时间" i]');
+    const boxes = [...document.querySelectorAll('div[contenteditable="true"]')]
+        .filter(e => e.getBoundingClientRect().width > 0);
+    return {i: i, boxes: boxes.length, heads: heads.length,
+            headTexts: heads.map(e => S(e)).slice(0, 12),
+            dateVal: din ? din.value : null,
+            hourVal: hin ? hin.value : null};
+}"""
+
+MBS_JS_FIND_PUBLISH = r"""(labels) => {
+    const norm = t => (t || '')
+        .replace(/[\u200b-\u200d\ufeff\u00a0]/g, '')
+        .replace(/\s+/g, ' ').trim();
+    const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+    const inRow = el => {
+        let p = el;
+        for (let i = 0; i < 10; i++) {
+            p = p.parentElement;
+            if (!p || p.tagName === 'BODY' || p.tagName === 'HTML') return false;
+            if (!p.querySelector || !p.querySelector('div[contenteditable="true"]')) continue;
+            const r = p.getBoundingClientRect();
+            return r.height > 0 && r.height < window.innerHeight * 0.5;
+        }
+        return false;
+    };
+    const isDisabled = e => {
+        if (!e) return true;
+        if (e.getAttribute('aria-disabled') === 'true' || e.disabled === true ||
+            e.hasAttribute('disabled')) return true;
+        const cls = String(e.className || '');
+        if (/\bdisabled\b/i.test(cls)) return true;
+        return false;
+    };
+    const out = [];
+    for (const e of document.querySelectorAll('div,span,button,[role=button]')) {
+        if (!vis(e)) continue;
+        if ([...e.children].some(c => norm(c.textContent).length > 0)) continue;
+        const t = norm(e.innerText || e.textContent);
+        if (labels.indexOf(t) < 0) continue;
+        if (inRow(e)) continue;
+        const r = e.getBoundingClientRect();
+        let onTop = null, covered = '';
+        const x = r.x + r.width / 2, y = r.y + r.height / 2;
+        try {
+            const e2 = document.elementFromPoint(x, y);
+            if (e2) {
+                onTop = e2 === e || e.contains(e2) || e2.contains(e);
+                if (!onTop) covered = norm(e2.innerText || e2.tagName || '');
+            }
+        } catch (err) {}
+        out.push({el: e, x: x, y: y, text: t, disabled: isDisabled(e),
+                  onTop: onTop, covered: covered, top: r.top});
+    }
+    if (!out.length) return null;
+    out.sort((a, b) => b.top - a.top);
+    const best = out[0];
+    window.__mbsPubEl = best.el;
+    return {x: best.x, y: best.y, text: best.text, disabled: best.disabled,
+            onTop: best.onTop, covered: best.covered, count: out.length};
+}"""
+
+MBS_JS_PUBLISH_STATE = r"""() => {
+    const norm = t => (t || '')
+        .replace(/[\u200b-\u200d\ufeff\u00a0]/g, '')
+        .replace(/\s+/g, ' ').trim();
+    const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+    const dialogs = [...document.querySelectorAll('[role=dialog],[role=alertdialog],[aria-modal="true"]')]
+        .filter(d => { const r = d.getBoundingClientRect(); return r.width > 120 && r.height > 60; });
+    const dialogTexts = dialogs.map(d => norm(d.innerText)).filter(Boolean);
+    const body = norm(document.body.innerText);
+    const failWords = ['无法处理你的 Reels', '以下 Reels 未处理', 'Unable to process your Reels',
+                       "We couldn't process your Reels", '部分 Reels 未处理', 'Reels 未处理'];
+    let fail = '';
+    for (const t of dialogTexts) {
+        if (failWords.some(w => t.indexOf(w) >= 0)) { fail = t; break; }
+    }
+    if (!fail && body.indexOf('无法处理你的 Reels') >= 0) {
+        const i = body.indexOf('无法处理你的 Reels');
+        fail = body.slice(Math.max(0, i - 40), i + 320);
+    }
+    const leafBtn = (d, names) => {
+        for (const e of d.querySelectorAll('div,span,button,[role=button]')) {
+            if (!vis(e)) continue;
+            if ([...e.children].some(c => norm(c.textContent).length > 0)) continue;
+            const t = norm(e.innerText || e.textContent);
+            if (names.indexOf(t) >= 0) {
+                const r = e.getBoundingClientRect();
+                return {x: r.x + r.width / 2, y: r.y + r.height / 2, text: t};
+            }
+        }
+        return null;
+    };
+    let done = null, close = null;
+    for (const d of dialogs) {
+        if (!done) done = leafBtn(d, ['完成', 'Done', '确定', 'OK']);
+        if (!close) close = leafBtn(d, ['关闭', 'Close', '取消', 'Cancel']);
+    }
+    const successLike = dialogTexts.some(t =>
+        /批量上传处理中|Bulk upload|已排期|Scheduled|发布成功|Reels?.*(处理|排期|发布)|已提交/i.test(t));
+    const mbsPub = document.querySelector('[role=button]');
+    return {fail: fail, done: done, close: close, dialogs: dialogTexts.slice(0, 3),
+            successLike: successLike};
+}"""
+
+
+def load_mbs_asset_cache() -> dict:
+    with MBS_CACHE_LOCK:
+        try:
+            if MBS_ASSET_CACHE_PATH.exists():
+                data = json.loads(MBS_ASSET_CACHE_PATH.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+    return {}
+
+
+def save_mbs_asset_cache(data: dict) -> None:
+    with MBS_CACHE_LOCK:
+        try:
+            MBS_ASSET_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            MBS_ASSET_CACHE_PATH.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception:
+            pass
 
 
 def launch_fb_context(p, env_dir, key, headless: bool = False):
@@ -6757,7 +7012,7 @@ class App:
             return
         with self._agent_state_lock:
             skip_ids = [aid for aid, ts in self._agent_account_next.items() if ts > now]
-        path = f"/api/agent/jobs?limit={min(5, free)}"
+        path = f"/api/agent/jobs?batch=1&limit={min(5, free)}"
         if skip_ids:
             path += "&skip_accounts=" + ",".join(str(x) for x in sorted(skip_ids))
         try:
@@ -6805,7 +7060,8 @@ class App:
                     log=self.log,
                 )
         jobs = res.get("jobs") or []
-        if not jobs:
+        batches = res.get("batches") or []
+        if not jobs and not batches:
             reason = res.get("reason")
             if reason == "outside_window":
                 self._agent_next_at = now + 300
@@ -6825,6 +7081,30 @@ class App:
             self.ui(self._update_agent_status)
             return
         self._agent_next_at = 0.0
+        for batch in batches:
+            if active >= slots:
+                break
+            active += 1
+            posts = batch.get("posts") or []
+            ep_title = batch.get("episode_title") or (
+                posts[0].get("ep_title") if posts else ""
+            ) or ""
+            parts = sorted(int(p.get("part") or 1) for p in posts)
+            span = f"EP{parts[0]:02d}-EP{parts[-1]:02d}" if len(parts) > 1 else (
+                f"EP{parts[0]:02d}" if parts else ""
+            )
+            self._begin_task_log(f"批量任务 {batch.get('batch_id') or batch.get('account_id')}")
+            self.log(
+                f"[批量] 领取批量任务：{batch.get('account_name') or ''} · "
+                f"{ep_title} {span}（{len(posts)} 集）"
+            )
+            self.set_status(f"批量发集 {span}")
+            slot_label = f"批量 {batch.get('account_name') or ''} {span}".strip()
+            self._spawn_agent_slot(
+                "batch",
+                lambda b=batch: self._agent_publish_batch_slot_worker(cfg, b, token),
+                slot_label,
+            )
         for job in jobs:
             if active >= slots:
                 break
@@ -6848,6 +7128,16 @@ class App:
         ok = False
         try:
             ok = self._agent_execute(job, token, headless=bool(cfg.get("agent_headless", True)))
+        finally:
+            self._set_account_cooldown(account_id, ok)
+
+    def _agent_publish_batch_slot_worker(self, cfg: dict, batch: dict, token: str) -> None:
+        account_id = int(batch.get("account_id") or 0)
+        ok = False
+        try:
+            ok = self._agent_execute_batch(
+                batch, token, headless=bool(cfg.get("agent_headless", True))
+            )
         finally:
             self._set_account_cooldown(account_id, ok)
 
@@ -7372,11 +7662,20 @@ class App:
         return None
 
     def _agent_report(self, job: dict, token: str, ok: bool,
-                      post_url: str = "", error: str = "") -> None:
+                      post_url: str = "", error: str = "",
+                      publish_at: str = "", batch: bool = False,
+                      count_fail: bool = True) -> None:
+        payload = {"ok": bool(ok), "post_url": post_url, "error": error}
+        if publish_at:
+            payload["publish_at"] = publish_at
+        if batch:
+            payload["batch"] = True
+        if not count_fail:
+            payload["count_fail"] = False
         try:
             self._api_request(
                 "POST", f"/api/agent/jobs/{int(job.get('id'))}/result",
-                {"ok": bool(ok), "post_url": post_url, "error": error}, token=token,
+                payload, token=token,
             )
         except Exception as exc:
             self.log(f"[工作流] 回传任务结果失败：{exc}")
@@ -8400,6 +8699,1057 @@ class App:
         tmp.replace(target)
         self.log(f"[工作流] 视频已下载到本地库：{target}（{human_size(target.stat().st_size)}）")
         return target
+
+    # ---------- Meta Business Suite 批量上传 Reels（账号每日可发 >=3 条时启用）
+    @staticmethod
+    def _mbs_is_immediate_text(text: str) -> bool:
+        t = (text or "").strip()
+        return t in ("立即发布", "Publish now", "Publish Now", "马上发布")
+
+    @staticmethod
+    def _mbs_scheduled_text(text: str) -> bool:
+        t = (text or "").strip()
+        return (
+            t.startswith("发定时帖")
+            or t in ("定时发布", "排期发布", "Schedule", "Schedule post", "Schedule Post")
+            or t.startswith("Schedule")
+        )
+
+    def _mbs_rows(self, page, scroll_idx: int = -1) -> list:
+        try:
+            rows = page.evaluate(MBS_JS_ROWS, scroll_idx)
+            return rows if isinstance(rows, list) else []
+        except Exception:
+            return []
+
+    def _mbs_row_matches_dt(self, row_text: str, dt: datetime) -> bool:
+        t = (row_text or "").replace("\u00a0", " ")
+        y, mo, d, h = dt.year, dt.month, dt.day, dt.hour
+        day_pats = [
+            f"{mo}月{d}日",
+            f"{mo}月{d:02d}日",
+            f"{y}/{mo:02d}/{d:02d}",
+            f"{y}/{mo}/{d}",
+            f"{y}-{mo:02d}-{d:02d}",
+            f"{mo:02d}/{d:02d}",
+        ]
+        if not any(p in t for p in day_pats):
+            return False
+        hour_pats = [
+            f"{h:02d}:00", f"{h}:00", f"{h:02d}点", f"{h}点",
+        ]
+        h12 = h % 12 or 12
+        hour_pats.extend([f"{h12}:00", f"{h12:02d}:00", f"{h12}点"])
+        return any(p in t for p in hour_pats)
+
+    @staticmethod
+    def _mbs_accept_cookies(page) -> None:
+        for label in (
+            "允许所有 Cookie", "允许所有Cookie", "全部接受", "仅允许必要 Cookie",
+            "Accept all", "Accept All", "Only allow essential cookies",
+        ):
+            try:
+                btn = page.get_by_role(
+                    "button", name=re.compile(rf"^\s*{re.escape(label)}\s*$", re.I)
+                )
+                for i in range(min(btn.count(), 2)):
+                    it = btn.nth(i)
+                    if it.is_visible():
+                        it.click(timeout=3000)
+                        page.wait_for_timeout(500)
+                        return
+            except Exception:
+                continue
+
+    def _mbs_find_mbs_link(self, page, timeout: float = 25.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for sel in MBS_LINK_SELECTORS:
+                try:
+                    loc = page.locator(sel)
+                    cnt = min(loc.count(), 8)
+                    best = None
+                    best_area = float("inf")
+                    for i in range(cnt):
+                        it = loc.nth(i)
+                        try:
+                            if not it.is_visible():
+                                continue
+                            box = it.bounding_box()
+                            if not box or box.get("width", 0) <= 0 or box.get("height", 0) <= 0:
+                                continue
+                            area = box["width"] * box["height"]
+                            if area < best_area:
+                                best_area = area
+                                best = it
+                        except Exception:
+                            continue
+                    if best is not None:
+                        return best
+                except Exception:
+                    continue
+            try:
+                page.mouse.wheel(0, 600)
+            except Exception:
+                pass
+            page.wait_for_timeout(900)
+        return None
+
+    def _mbs_resolve_asset(self, ctx, page, page_url: str, log):
+        log("[批量] 打开主页查找 Meta Business Suite 资产 ID…")
+        try:
+            page.goto(fb_english_url(page_url), wait_until="domcontentloaded", timeout=60000)
+        except Exception as exc:
+            raise RuntimeError(f"打开主页资料页失败：{exc}")
+        page.wait_for_timeout(2200)
+        if self._fb_auth_problem(page):
+            raise RuntimeError("主页登录失效，无法打开 Meta Business Suite")
+        self._mbs_accept_cookies(page)
+        link = self._mbs_find_mbs_link(page, timeout=25.0)
+        if link is None:
+            try:
+                texts = page.evaluate(
+                    """() => [...document.querySelectorAll('a,[role=link],[role=button]')]
+                        .filter(e => e.getBoundingClientRect().width > 0)
+                        .map(e => (e.innerText || '').trim().slice(0, 40))
+                        .filter(Boolean).slice(0, 30)"""
+                )
+            except Exception:
+                texts = []
+            raise RuntimeError(f"主页侧栏没有 Meta Business Suite 入口：{texts[:12]}")
+        pages_before = {id(pg) for pg in ctx.pages}
+        try:
+            link.click(timeout=8000)
+        except Exception:
+            try:
+                link.evaluate("el => el.click()")
+                log("[批量] Meta Business Suite 普通点击失败，已改用元素级点击")
+            except Exception as exc:
+                raise RuntimeError(f"点击 Meta Business Suite 入口失败：{exc}")
+        mbs_page = None
+        mbs_url = ""
+        deadline = time.time() + 18
+        while time.time() < deadline:
+            for pg in list(ctx.pages):
+                try:
+                    u = pg.url or ""
+                except Exception:
+                    continue
+                if "business.facebook.com" in u:
+                    if id(pg) in pages_before or len(ctx.pages) == 1:
+                        mbs_page = pg
+                        mbs_url = u
+                        break
+                    mbs_page = pg
+                    mbs_url = u
+                    break
+            if mbs_page:
+                break
+            page.wait_for_timeout(500)
+        if mbs_page is None:
+            raise RuntimeError("点击 Meta Business Suite 后未打开管理页")
+        m = re.search(r"[?&]asset_id=(\d+)", mbs_url or "")
+        deadline = time.time() + 15
+        while not m and time.time() < deadline:
+            mbs_page.wait_for_timeout(600)
+            try:
+                mbs_url = mbs_page.url or ""
+            except Exception:
+                mbs_url = ""
+            m = re.search(r"[?&]asset_id=(\d+)", mbs_url or "")
+        if not m:
+            try:
+                html = mbs_page.content()
+                m = re.search(r"asset_id[=:%3D]+(\d{5,})", html)
+            except Exception:
+                m = None
+        if not m:
+            raise RuntimeError(f"Meta Business Suite 地址里未找到 asset_id：{(mbs_url or '')[:120]}")
+        asset_id = m.group(1)
+        log(f"[批量] 已获取 MBS 资产 ID：{asset_id}")
+        return mbs_page, asset_id
+
+    def _mbs_has_upload_ui(self, page) -> bool:
+        try:
+            if page.locator('input[type="file"]').count() > 0:
+                return True
+        except Exception:
+            pass
+        try:
+            if page.locator('div[contenteditable="true"]').count() > 0:
+                return True
+        except Exception:
+            pass
+        for sel in (
+            'button:has-text("添加视频")', 'div[role=button]:has-text("添加视频")',
+            'button:has-text("Add videos")', 'div[role=button]:has-text("Add videos")',
+            'button:has-text("Add video")', 'div[role=button]:has-text("Add video")',
+        ):
+            try:
+                loc = page.locator(sel)
+                for i in range(min(loc.count(), 3)):
+                    if loc.nth(i).is_visible():
+                        return True
+            except Exception:
+                continue
+        return False
+
+    def _mbs_dismiss_overlays(self, page) -> None:
+        for label in (
+            "知道了", "我知道了", "关闭", "稍后", "跳过",
+            "Got it", "Close", "Not now", "Skip",
+        ):
+            try:
+                btn = page.get_by_role(
+                    "button", name=re.compile(rf"^\s*{re.escape(label)}\s*$", re.I)
+                )
+                for i in range(min(btn.count(), 3)):
+                    it = btn.nth(i)
+                    if it.is_visible():
+                        it.click(timeout=2500)
+                        page.wait_for_timeout(400)
+                        break
+            except Exception:
+                continue
+
+    def _mbs_open_composer(self, ctx, page, asset_id: str, log) -> bool:
+        try:
+            ctx.add_cookies([
+                {"name": "locale", "value": "zh_CN", "domain": ".facebook.com", "path": "/"},
+                {"name": "locale", "value": "zh_CN", "domain": ".business.facebook.com", "path": "/"},
+            ])
+        except Exception:
+            pass
+        url = (
+            f"https://business.facebook.com/latest/bulk_upload_composer"
+            f"?asset_id={asset_id}&locale=zh_CN"
+        )
+        last_err = ""
+        for attempt in range(2):
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            except Exception as exc:
+                last_err = str(exc)
+                log(f"[批量] 打开批量上传页失败（第{attempt + 1}次）：{exc}")
+                page.wait_for_timeout(1500)
+                continue
+            page.wait_for_timeout(2600)
+            self._mbs_dismiss_overlays(page)
+            try:
+                body = page.inner_text("body") or ""
+            except Exception:
+                body = ""
+            if any(k in body for k in (
+                "处理申请时遇到问题", "處理申請時遇到問題", "Something went wrong",
+                "无法加载", "出错了",
+            )):
+                self._mbs_dismiss_overlays(page)
+                try:
+                    page.reload(wait_until="domcontentloaded", timeout=60000)
+                    page.wait_for_timeout(2500)
+                except Exception:
+                    pass
+            deadline = time.time() + 35
+            while time.time() < deadline:
+                if self._fb_auth_problem(page):
+                    raise RuntimeError("Meta Business Suite 登录失效，请重新登录该主页环境")
+                if self._mbs_has_upload_ui(page):
+                    log("[批量] 已进入批量上传 Reels 页面")
+                    return True
+                page.wait_for_timeout(1000)
+            last_err = "批量上传页未渲染出上传控件"
+            log(f"[批量] 批量上传页未加载出上传控件（第{attempt + 1}次），重试…")
+        raise RuntimeError(f"无法进入批量上传 Reels 页面：{last_err}")
+
+    @staticmethod
+    def _mbs_input_has_files(page) -> bool:
+        try:
+            return bool(page.evaluate(
+                r"""() => {
+                    const walk = (r) => {
+                        for (const el of r.querySelectorAll('*')) {
+                            if (el.tagName === 'INPUT' && el.type === 'file' &&
+                                el.files && el.files.length > 0) return true;
+                            if (el.shadowRoot && walk(el.shadowRoot)) return true;
+                        }
+                        return false;
+                    };
+                    return walk(document);
+                }"""
+            ))
+        except Exception:
+            return False
+
+    def _mbs_upload_evidence(self, page, video_paths, wait_sec: float = 12.0) -> bool:
+        names = [Path(str(p)).name.lower() for p in video_paths]
+        deadline = time.time() + wait_sec
+        while time.time() < deadline:
+            if self._mbs_input_has_files(page):
+                return True
+            try:
+                body = page.inner_text("body") or ""
+                low = body.lower()
+                if "%" in body or any(n and n in low for n in names):
+                    return True
+            except Exception:
+                pass
+            if self._mbs_editor_count(page) > 0 or self._mbs_rows(page, -1):
+                return True
+            page.wait_for_timeout(700)
+        return False
+
+    def _mbs_attach_videos(self, page, video_paths: list, log) -> bool:
+        if self._mbs_input_has_files(page):
+            return True
+        paths = [str(x) for x in video_paths]
+        # 1) 页面已有 file input：直接塞入多个本地路径
+        for frame in list(page.frames):
+            try:
+                loc = frame.locator('input[type="file"]')
+                cnt = min(loc.count(), 5)
+                for i in range(cnt - 1, -1, -1):
+                    try:
+                        loc.nth(i).set_input_files(paths, timeout=30000)
+                        if self._mbs_upload_evidence(page, video_paths, wait_sec=12):
+                            log(f"[批量] 已通过文件输入框提交 {len(paths)} 个视频")
+                            return True
+                    except Exception:
+                        continue
+            except Exception:
+                continue
+        # 2) 点击「添加视频」并拦截文件选择框
+        for label in ("添加视频", "Add videos", "Add video"):
+            try:
+                btn = page.get_by_role(
+                    "button", name=re.compile(rf"^\s*{re.escape(label)}\s*$", re.I)
+                )
+                for i in range(min(btn.count(), 3)):
+                    it = btn.nth(i)
+                    if not it.is_visible():
+                        continue
+                    try:
+                        with page.expect_file_chooser(timeout=10000) as fc:
+                            it.click(timeout=5000)
+                        fc.value.set_files(paths)
+                        if self._mbs_upload_evidence(page, video_paths, wait_sec=12):
+                            log(f"[批量] 已通过「{label}」提交 {len(paths)} 个视频")
+                            return True
+                    except Exception:
+                        if self._mbs_upload_evidence(page, video_paths, wait_sec=5):
+                            return True
+            except Exception:
+                continue
+        return False
+
+    @staticmethod
+    def _mbs_editor_count(page) -> int:
+        try:
+            return int(page.evaluate(
+                """() => [...document.querySelectorAll('div[contenteditable="true"]')]
+                    .filter(e => e.getBoundingClientRect().width > 0).length"""
+            ) or 0)
+        except Exception:
+            return 0
+
+    def _mbs_wait_upload(self, page, count: int, log) -> None:
+        log(f"[批量] 等待 {count} 个视频上传到 100%…")
+        start = time.time()
+        deadline = start + 1200
+        zero_since = None
+        last_pcts = ""
+        last_progress_at = start
+        last_log = 0.0
+        while time.time() < deadline:
+            try:
+                body = page.inner_text("body") or ""
+            except Exception:
+                body = ""
+            for marker in (
+                "处理申请时遇到问题", "處理申請時遇到問題", "无法处理你的 Reels",
+                "无法处理你的 Reel", "上传失败", "上傳失敗", "Something went wrong",
+                "Upload failed",
+            ):
+                if marker.lower() in body.lower():
+                    snippet = re.sub(r"\s+", " ", body)
+                    idx = snippet.lower().find(marker.lower())
+                    raise RuntimeError(
+                        f"批量上传页报错：{snippet[max(0, idx - 20): idx + 140]}"
+                    )
+            pcts = re.findall(r"\d+%", body)
+            ed_count = self._mbs_editor_count(page)
+            done_count = body.count("100%")
+            if done_count >= count and ed_count >= count:
+                log("[批量] 所有视频已上传到 100%")
+                return
+            if not pcts and ed_count >= count and time.time() - start > 10:
+                log("[批量] 上传进度已消失且视频行已就绪")
+                return
+            if pcts and all(p == "0%" for p in pcts):
+                if zero_since is None:
+                    zero_since = time.time()
+                elif time.time() - zero_since > 90:
+                    raise RuntimeError("视频上传一直停在 0%，疑似网络或页面异常")
+            else:
+                zero_since = None
+            sig = ",".join(pcts)
+            if sig and sig != last_pcts:
+                last_pcts = sig
+                last_progress_at = time.time()
+            elif sig and time.time() - last_progress_at > 300:
+                raise RuntimeError(f"上传进度 5 分钟无变化（{sig[:80]}）")
+            nowt = time.time()
+            if nowt - last_log >= 30:
+                last_log = nowt
+                log(f"[批量] 上传进度：{sig[:80] or '等待进度显示'}，编辑器 {ed_count}/{count} 行")
+            page.wait_for_timeout(2500)
+        raise RuntimeError("批量上传超时（20 分钟内未完成）")
+
+    def _mbs_wait_editors_settled(self, page, count: int, log) -> int:
+        deadline = time.time() + 90
+        last_sig = None
+        stable = 0
+        last_cnt = 0
+        no_grow_since = time.time()
+        cnt = 0
+        while time.time() < deadline:
+            try:
+                cur = page.evaluate(
+                    """() => {
+                        const bs = [...document.querySelectorAll('div[contenteditable="true"]')]
+                            .filter(e => e.getBoundingClientRect().width > 0);
+                        let acc = 0;
+                        for (const b of bs) {
+                            const r = b.getBoundingClientRect();
+                            acc += Math.round(r.top) + Math.round(r.left);
+                        }
+                        return [bs.length, acc];
+                    }"""
+                ) or [0, 0]
+                cnt, sig = int(cur[0]), int(cur[1])
+            except Exception:
+                page.wait_for_timeout(600)
+                continue
+            if cnt >= count:
+                if sig == last_sig:
+                    stable += 1
+                else:
+                    stable = 0
+                    last_sig = sig
+                if stable >= 2:
+                    log(f"[批量] 视频行编辑器已稳定（{cnt} 行）")
+                    return cnt
+            if cnt > last_cnt:
+                last_cnt = cnt
+                no_grow_since = time.time()
+            if time.time() - no_grow_since > 25 and cnt < count:
+                log(f"[批量] 视频行编辑器数量停在 {cnt}/{count}，按现有行继续")
+                return cnt
+            page.wait_for_timeout(600)
+        return cnt
+
+    def _mbs_focus_editor(self, page, idx: int) -> bool:
+        try:
+            return bool(page.evaluate(
+                """(i) => {
+                    const bs = [...document.querySelectorAll('div[contenteditable="true"]')]
+                        .filter(e => e.getBoundingClientRect().width > 0);
+                    const el = bs[i];
+                    if (!el) return false;
+                    try { el.scrollIntoView({block: 'center', inline: 'nearest'}); } catch (e) {}
+                    el.focus();
+                    try {
+                        const r = document.createRange();
+                        r.selectNodeContents(el);
+                        r.collapse(false);
+                        const s = window.getSelection();
+                        s.removeAllRanges();
+                        s.addRange(r);
+                    } catch (e) {}
+                    return document.activeElement === el || el.contains(document.activeElement);
+                }""",
+                idx,
+            ))
+        except Exception:
+            return False
+
+    def _mbs_editor_texts(self, page) -> list:
+        try:
+            out = page.evaluate(
+                """() => [...document.querySelectorAll('div[contenteditable="true"]')]
+                    .filter(e => e.getBoundingClientRect().width > 0)
+                    .map(e => (e.innerText || e.textContent || '').replace(/\\s+/g, ' ').trim())"""
+            )
+            return [str(x or "") for x in (out or [])]
+        except Exception:
+            return []
+
+    def _mbs_fill_descriptions(self, page, posts: list, log) -> None:
+        count = len(posts)
+        ed_count = self._mbs_wait_editors_settled(page, count, log)
+        if ed_count < count:
+            raise RuntimeError(f"批量上传页只出现 {ed_count}/{count} 个描述框，无法填写文案")
+        wanted = [
+            re.sub(r"\s+", " ", str(p.get("caption") or "")).strip() for p in posts
+        ]
+        cdp = None
+        try:
+            cdp = page.context.new_cdp_session(page)
+        except Exception:
+            cdp = None
+        try:
+            for idx, caption in enumerate(wanted):
+                if not caption:
+                    continue
+                ok = False
+                for attempt in range(2):
+                    if not self._mbs_focus_editor(page, idx):
+                        page.wait_for_timeout(500)
+                        continue
+                    page.keyboard.press("Control+a")
+                    page.keyboard.press("Backspace")
+                    page.wait_for_timeout(120)
+                    if attempt == 0 or cdp is None:
+                        try:
+                            page.keyboard.insert_text(caption)
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            cdp.send("Input.insertText", {"text": caption})
+                        except Exception:
+                            try:
+                                page.keyboard.insert_text(caption)
+                            except Exception:
+                                pass
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(450)
+                    texts = self._mbs_editor_texts(page)
+                    probe = wanted[idx][:24]
+                    if idx < len(texts) and probe and probe in texts[idx]:
+                        ok = True
+                        break
+                if not ok:
+                    raise RuntimeError(f"第 {idx + 1} 行描述文案未填入")
+                log(f"[批量] 已填描述 {idx + 1}/{count}")
+        finally:
+            if cdp is not None:
+                try:
+                    cdp.detach()
+                except Exception:
+                    pass
+        texts = self._mbs_editor_texts(page)
+        for idx, caption in enumerate(wanted):
+            if not caption:
+                continue
+            probe = caption[:24]
+            if idx >= len(texts) or probe not in texts[idx]:
+                raise RuntimeError(f"发布前检查：第 {idx + 1} 行描述文案缺失")
+
+    def _mbs_browser_wall_times(self, page, beijing_values: list) -> list:
+        ms_list = []
+        for raw in beijing_values:
+            try:
+                dt = datetime.strptime(str(raw)[:19], "%Y-%m-%d %H:%M:%S").replace(
+                    tzinfo=timezone(timedelta(hours=8))
+                )
+                ms_list.append(int(dt.timestamp() * 1000))
+            except Exception:
+                ms_list.append(0)
+        try:
+            parts = page.evaluate(
+                """(list) => list.map((ms) => {
+                    const d = new Date(ms);
+                    return {y: d.getFullYear(), mo: d.getMonth() + 1, day: d.getDate(),
+                            h: d.getHours(), mi: d.getMinutes(), s: d.getSeconds()};
+                })""",
+                ms_list,
+            )
+            return parts if isinstance(parts, list) else []
+        except Exception:
+            return []
+
+    def _mbs_build_schedule_plan(self, page, posts: list, log) -> list:
+        now_ms = int(time.time() * 1000)
+        raw_sched = [str(p.get("scheduled_at") or "") for p in posts]
+        wall = self._mbs_browser_wall_times(page, raw_sched)
+        plan = []
+        prev_local: datetime | None = None
+        for idx, p in enumerate(posts):
+            try:
+                bj_dt = datetime.strptime(raw_sched[idx][:19], "%Y-%m-%d %H:%M:%S")
+            except Exception:
+                bj_dt = datetime.now() + timedelta(days=1)
+            planned_ms = int(
+                bj_dt.replace(tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000
+            )
+            mode = "immediate"
+            local_dt = None
+            publish_at = ""
+            if planned_ms > now_ms + 25 * 60 * 1000 and idx < len(wall):
+                w = wall[idx]
+                local_planned = datetime(
+                    int(w.get("y") or bj_dt.year), int(w.get("mo") or bj_dt.month),
+                    int(w.get("day") or bj_dt.day), int(w.get("h") or 0),
+                    int(w.get("mi") or 0), int(w.get("s") or 0),
+                )
+                base = local_planned.replace(minute=0, second=0, microsecond=0)
+                if local_planned.minute > 0 or local_planned.second > 0:
+                    base += timedelta(hours=1)
+                if prev_local is not None and base <= prev_local:
+                    base = prev_local + timedelta(hours=1)
+                local_dt = base
+                prev_local = base
+                mode = "schedule"
+                # 把四舍五入后的本地墙钟时间换算回北京时间（用原始计划差换算，跨日/时区偏移一致）
+                offset = local_planned - bj_dt
+                eff_bj = base - offset
+                publish_at = eff_bj.strftime("%Y-%m-%d %H:%M:00")
+            plan.append({
+                "mode": mode,
+                "dt": local_dt,
+                "publish_at": publish_at,
+                "scheduled_at": raw_sched[idx],
+            })
+        try:
+            tzname = page.evaluate(
+                "() => Intl.DateTimeFormat().resolvedOptions().timeZone || ''"
+            )
+        except Exception:
+            tzname = ""
+        imm = sum(1 for x in plan if x["mode"] == "immediate")
+        sch = len(plan) - imm
+        log(f"[批量] 排期计划（浏览器时区 {tzname or '未知'}）：即时发布 {imm} 条，定时发布 {sch} 条")
+        return plan
+
+    def _mbs_mouse_click_locator(self, page, loc) -> bool:
+        try:
+            box = loc.bounding_box()
+            if box and box.get("width", 0) > 0 and box.get("height", 0) > 0:
+                page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                return True
+        except Exception:
+            pass
+        try:
+            loc.click(force=True, timeout=2500)
+            return True
+        except Exception:
+            return False
+
+    def _mbs_esc_panel(self, page) -> None:
+        try:
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(200)
+        except Exception:
+            pass
+
+    def _mbs_set_row_schedule(self, page, row_idx: int, dt: datetime, log) -> bool:
+        date_txt = f"{dt.year}/{dt.month:02d}/{dt.day:02d}"
+        hour_txt = f"{dt.hour:02d}"
+        minute_txt = f"{dt.minute:02d}"
+        date_in = None
+        hour_in = None
+        for sel in (
+            'input[placeholder*="年"]', 'input[placeholder*="year" i]',
+            'input[type="date"]',
+        ):
+            try:
+                loc = page.locator(sel).first
+                if loc.count() > 0:
+                    date_in = loc
+                    break
+            except Exception:
+                continue
+        for sel in (
+            'input[aria-label="小时"]', 'input[aria-label*="Hour" i]',
+            'input[aria-label*="时间" i]', 'input[aria-label*="Time" i]',
+        ):
+            try:
+                loc = page.locator(sel).first
+                if loc.count() > 0:
+                    hour_in = loc
+                    break
+            except Exception:
+                continue
+        if date_in is None or hour_in is None:
+            log(f"[批量] 未找到定时日期/小时输入框（第 {row_idx + 1} 行）")
+            return False
+        for attempt in range(2):
+            if attempt:
+                log(f"[批量] 第 {row_idx + 1} 行定时未生效，重试一次…")
+                self._mbs_esc_panel(page)
+            rows = self._mbs_rows(page, row_idx)
+            if row_idx >= len(rows) or not self._mbs_is_immediate_text(rows[row_idx].get("text", "")):
+                return False
+            head = rows[row_idx]
+            try:
+                page.mouse.click(float(head["x"]), float(head["y"]))
+            except Exception:
+                continue
+            tab = None
+            deadline = time.time() + 6
+            while time.time() < deadline:
+                try:
+                    tab = page.evaluate(MBS_JS_POPUP_TAB)
+                except Exception:
+                    tab = None
+                if tab:
+                    break
+                page.wait_for_timeout(400)
+            if not tab:
+                self._mbs_esc_panel(page)
+                continue
+            try:
+                page.mouse.click(float(tab["x"]), float(tab["y"]))
+            except Exception:
+                continue
+            ready = False
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                try:
+                    if date_in.count() > 0 and date_in.is_visible():
+                        ready = True
+                        break
+                except Exception:
+                    pass
+                page.wait_for_timeout(400)
+            if not ready:
+                self._mbs_esc_panel(page)
+                continue
+            try:
+                self._mbs_mouse_click_locator(page, date_in)
+                page.keyboard.press("Control+a")
+                page.keyboard.type(date_txt)
+                page.keyboard.press("Tab")
+                self._mbs_mouse_click_locator(page, hour_in)
+                page.keyboard.press("Control+a")
+                page.keyboard.type(hour_txt)
+                page.keyboard.press("Tab")
+                # 若界面存在分钟输入框也同步写入（通常已向上取整为 00）
+                for msel in (
+                    'input[aria-label*="分钟"]', 'input[aria-label*="Minute" i]',
+                ):
+                    try:
+                        m_in = page.locator(msel).first
+                        if m_in.count() > 0 and m_in.is_visible():
+                            self._mbs_mouse_click_locator(page, m_in)
+                            page.keyboard.press("Control+a")
+                            page.keyboard.type(minute_txt)
+                            page.keyboard.press("Tab")
+                            break
+                    except Exception:
+                        continue
+                upd = None
+                deadline = time.time() + 4
+                while time.time() < deadline:
+                    try:
+                        upd = page.evaluate(MBS_JS_UPDATE)
+                    except Exception:
+                        upd = None
+                    if upd:
+                        break
+                    page.wait_for_timeout(300)
+                if upd:
+                    page.mouse.click(float(upd["x"]), float(upd["y"]))
+            except Exception as exc:
+                log(f"[批量] 第 {row_idx + 1} 行填写定时异常：{exc}")
+            # 回读校验行头和日期/小时
+            ok = False
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                cur = self._mbs_rows(page, row_idx)
+                if row_idx < len(cur):
+                    txt = str(cur[row_idx].get("text") or "")
+                    rt = str(cur[row_idx].get("rowText") or "")
+                    if (self._mbs_scheduled_text(txt) or not self._mbs_is_immediate_text(txt)) and \
+                            self._mbs_row_matches_dt(rt, dt):
+                        ok = True
+                        break
+                page.wait_for_timeout(600)
+            if ok:
+                self._mbs_esc_panel(page)
+                log(f"[批量] 第 {row_idx + 1} 行定时已设置：{dt.strftime('%m-%d %H:00')}")
+                return True
+            try:
+                diag = page.evaluate(MBS_JS_DIAG, row_idx)
+            except Exception:
+                diag = {}
+            log(f"[批量] 第 {row_idx + 1} 行定时回读不符：{diag}")
+            self._mbs_esc_panel(page)
+        return False
+
+    def _mbs_verify_schedule(self, page, plan: list, log) -> None:
+        rows = self._mbs_rows(page, -1)
+        if len(rows) < len(plan):
+            raise RuntimeError(f"发布前定时检查：视频行 {len(rows)}/{len(plan)}，无法核对")
+        bad = []
+        for idx, item in enumerate(plan):
+            txt = str(rows[idx].get("text") or "")
+            rt = str(rows[idx].get("rowText") or "")
+            if item["mode"] == "immediate":
+                if not self._mbs_is_immediate_text(txt):
+                    bad.append(idx + 1)
+            else:
+                if self._mbs_is_immediate_text(txt) or not self._mbs_row_matches_dt(rt, item["dt"]):
+                    bad.append(idx + 1)
+        if bad:
+            raise RuntimeError(f"发布前定时检查未通过：第 {bad} 行仍未按计划设置定时，已阻止发布")
+        log(f"[批量] 发布前定时检查通过（{len(plan)} 行）")
+
+    def _mbs_click_publish_coords(self, page, pub: dict, log) -> None:
+        if pub.get("onTop") is False:
+            log(f"[批量] 发布按钮被遮挡（{pub.get('covered') or '未知元素'}），改用元素级点击")
+            try:
+                page.evaluate("() => { const el = window.__mbsPubEl; if (el) el.click(); }")
+                return
+            except Exception:
+                pass
+        try:
+            page.mouse.click(float(pub["x"]), float(pub["y"]))
+        except Exception:
+            try:
+                page.evaluate("() => { const el = window.__mbsPubEl; if (el) el.click(); }")
+            except Exception as exc:
+                raise RuntimeError(f"点击批量发布按钮失败：{exc}")
+
+    def _mbs_publish(self, page, log) -> None:
+        labels = ["发布", "发布帖子", "发布 Reels", "发布Reels", "Publish", "Publish Reels", "排期"]
+        pub = None
+        deadline = time.time() + 45
+        while time.time() < deadline:
+            try:
+                pub = page.evaluate(MBS_JS_FIND_PUBLISH, labels)
+            except Exception:
+                pub = None
+            if pub:
+                break
+            page.wait_for_timeout(1000)
+        if not pub:
+            raise RuntimeError("未找到批量发布的「发布」按钮")
+        # 等待按钮变为可用
+        deadline = time.time() + 60
+        while pub and pub.get("disabled") and time.time() < deadline:
+            log("[批量] 发布按钮暂不可用，等待校验完成…")
+            page.wait_for_timeout(2500)
+            try:
+                pub = page.evaluate(MBS_JS_FIND_PUBLISH, labels) or pub
+            except Exception:
+                pass
+        if pub.get("disabled"):
+            raise RuntimeError("发布按钮持续禁用，本次未提交")
+        log(f"[批量] 点击发布按钮：{pub.get('text') or ''}")
+        self._mbs_click_publish_coords(page, pub, log)
+        click_at = time.time()
+        deadline = click_at + 180
+        retried = False
+        while time.time() < deadline:
+            try:
+                state = page.evaluate(MBS_JS_PUBLISH_STATE) or {}
+            except Exception:
+                state = {}
+            fail_text = str(state.get("fail") or "")
+            if fail_text:
+                close = state.get("close")
+                if close:
+                    try:
+                        page.mouse.click(float(close["x"]), float(close["y"]))
+                        page.wait_for_timeout(600)
+                    except Exception:
+                        pass
+                raise RuntimeError(f"Facebook 未能处理全部 Reels：{fail_text[:240]}")
+            done = state.get("done")
+            if done:
+                try:
+                    page.mouse.click(float(done["x"]), float(done["y"]))
+                    log("[批量] 已出现批量发布成功提示并点击完成")
+                except Exception as exc:
+                    log(f"[批量] 点击完成失败：{exc}")
+                page.wait_for_timeout(1200)
+                return
+            dialogs = state.get("dialogs") or []
+            try:
+                cur_pub = page.evaluate(MBS_JS_FIND_PUBLISH, labels)
+            except Exception:
+                cur_pub = None
+            if not cur_pub and not dialogs:
+                page.wait_for_timeout(1500)
+                try:
+                    state2 = page.evaluate(MBS_JS_PUBLISH_STATE) or {}
+                except Exception:
+                    state2 = {}
+                if state2.get("done"):
+                    d = state2["done"]
+                    try:
+                        page.mouse.click(float(d["x"]), float(d["y"]))
+                    except Exception:
+                        pass
+                    return
+                if not state2.get("fail"):
+                    log("[批量] 发布按钮已消失，按已提交处理")
+                    return
+            if not retried and time.time() - click_at > 30 and cur_pub and not cur_pub.get("disabled") and not dialogs:
+                retried = True
+                click_at = time.time()
+                log("[批量] 发布 30 秒无响应，补点一次…")
+                self._mbs_click_publish_coords(page, cur_pub, log)
+            if dialogs and not done and not fail_text:
+                txt = " | ".join(dialogs)[:160]
+                log(f"[批量] 等待发布确认提示框：{txt}")
+            page.wait_for_timeout(2000)
+        raise RuntimeError("批量发布点击后 180 秒未出现成功/失败提示，已按未提交处理")
+
+    def _mbs_publish_batch(self, ctx, page, batch: dict, posts: list, videos: list) -> dict:
+        log = self.log
+        page_url = str(batch.get("account_page_url") or "")
+        account_id = int(batch.get("account_id") or 0)
+        cache = load_mbs_asset_cache()
+        key = str(account_id)
+        entry = cache.get(key) if isinstance(cache.get(key), dict) else None
+        asset_id = ""
+        mbs_page = page
+        if entry and entry.get("asset_id") and entry.get("page_url") == page_url:
+            asset_id = str(entry.get("asset_id"))
+        opened = False
+        if asset_id:
+            try:
+                opened = self._mbs_open_composer(ctx, mbs_page, asset_id, log)
+            except Exception as exc:
+                log(f"[批量] 已缓存的 MBS 资产 ID 不可用，重新解析：{exc}")
+                opened = False
+        if not opened:
+            mbs_page, asset_id = self._mbs_resolve_asset(ctx, page, page_url, log)
+            cache = load_mbs_asset_cache()
+            cache[key] = {
+                "asset_id": asset_id,
+                "page_url": page_url,
+                "updated_at": now_text(),
+            }
+            save_mbs_asset_cache(cache)
+            self._mbs_open_composer(ctx, mbs_page, asset_id, log)
+        if not self._mbs_attach_videos(mbs_page, [str(v) for v in videos], log):
+            raise RuntimeError("批量上传页没有接收视频文件（页面可能未加载完成或界面语言不匹配）")
+        self._mbs_wait_upload(mbs_page, len(videos), log)
+        self._mbs_wait_editors_settled(mbs_page, len(posts), log)
+        self._mbs_fill_descriptions(mbs_page, posts, log)
+        plan = self._mbs_build_schedule_plan(mbs_page, posts, log)
+        for idx, item in enumerate(plan):
+            if item["mode"] != "schedule":
+                continue
+            ok = self._mbs_set_row_schedule(mbs_page, idx, item["dt"], log)
+            if not ok:
+                rows = self._mbs_rows(mbs_page, idx)
+                rt = rows[idx].get("rowText") if idx < len(rows) else ""
+                if not (idx < len(rows) and self._mbs_scheduled_text(rows[idx].get("text", ""))
+                        and self._mbs_row_matches_dt(str(rt or ""), item["dt"])):
+                    raise RuntimeError(f"第 {idx + 1} 行定时设置失败")
+        self._mbs_verify_schedule(mbs_page, plan, log)
+        self._mbs_publish(mbs_page, log)
+        result = {}
+        for p, item in zip(posts, plan):
+            result[int(p.get("id") or 0)] = str(item.get("publish_at") or "")
+        return result
+
+    def _agent_execute_batch(self, batch: dict, token: str, headless: bool = False) -> bool:
+        from playwright.sync_api import sync_playwright
+
+        posts = [p for p in (batch.get("posts") or []) if isinstance(p, dict)]
+        account_id = int(batch.get("account_id") or 0)
+        page_url = str(batch.get("account_page_url") or "")
+        if not posts:
+            return False
+
+        def fail_all(message: str) -> None:
+            for idx, p in enumerate(posts):
+                self._agent_report(
+                    p, token, False, error=message, batch=True, count_fail=(idx == 0)
+                )
+            self.log(
+                f"[批量] 主页 {batch.get('account_name') or account_id} 批量发集失败：{message}"
+            )
+
+        if not self._ensure_chromium_ui():
+            fail_all("Chromium 未就绪")
+            return False
+        account = self._agent_find_account(page_url)
+        if not account:
+            fail_all(f"本机无此主页环境：{page_url or '（空）'}")
+            return False
+        env_dir = ensure_account_profile(account, create=False)
+        if not Path(env_dir).exists():
+            fail_all(f"本机主页环境未登录：{Path(env_dir).name}")
+            return False
+        videos: list = []
+        video_map: dict = {}
+        for p in posts:
+            try:
+                video = self._agent_download_video(p)
+                if not video:
+                    raise RuntimeError("未返回视频文件")
+                videos.append(video)
+                video_map[int(p.get("id") or 0)] = video
+            except Exception as exc:
+                fail_all(f"视频下载失败：{exc}")
+                return False
+
+        with sync_playwright() as pw:
+            try:
+                ctx = launch_fb_context(pw, env_dir, account, headless=headless)
+            except Exception as exc:
+                fail_all(f"浏览器启动失败：{exc}")
+                return False
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            try:
+                result_sched = self._mbs_publish_batch(ctx, page, batch, posts, videos)
+            except Exception as exc:
+                try:
+                    shot_dir = BASE_DIR / ".state" / "screenshots"
+                    shot_dir.mkdir(parents=True, exist_ok=True)
+                    shot = shot_dir / (
+                        f"batch_{account_id}_{int(time.time())}.png"
+                    )
+                    try:
+                        active = None
+                        for pg in ctx.pages:
+                            try:
+                                if "business.facebook.com" in (pg.url or ""):
+                                    active = pg
+                                    break
+                            except Exception:
+                                continue
+                        (active or page).screenshot(path=str(shot))
+                        self.log(f"[批量] 已保存现场截图：{shot}")
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+                self.log(
+                    f"[批量] 主页 {batch.get('account_name') or account_id} "
+                    f"{batch.get('episode_title') or ''} 失败：{exc}"
+                )
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+                fail_all(str(exc))
+                return False
+            try:
+                ctx.close()
+            except Exception:
+                pass
+
+        for p in posts:
+            pid = int(p.get("id") or 0)
+            publish_at = str((result_sched or {}).get(pid, "") or "")
+            self._agent_report(p, token, True, publish_at=publish_at, batch=True)
+            try:
+                self._record_agent_post(p, account, video_map.get(pid), "")
+            except Exception:
+                pass
+        self.log(
+            f"[批量] 已提交 {batch.get('episode_title') or ''} "
+            f"共 {len(posts)} 集（主页 {batch.get('account_name') or account_id}）"
+        )
+        self.ui(self.refresh_all)
+        return True
 
     def _agent_execute(self, job: dict, token: str, headless: bool = False) -> bool:
         from playwright.sync_api import sync_playwright

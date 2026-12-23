@@ -9,7 +9,12 @@ import {
   Plan,
   PUBLISH_TIMEZONES,
   accountDailyLimit,
+  accountDailyLimitOn,
   assetFolder,
+  beijingToMarketDate,
+  beijingToMarketText,
+  planDayNo,
+  stageDaily,
   computeAutoSelectPlan,
   computeStats,
   detectLanguage,
@@ -2130,6 +2135,7 @@ app.get("/api/agent/jobs", async (c) => {
   }
   await maybeSyncPolicySchedule(c.env.DB, c.env.ASSETS, originOf(c), user.id);
   const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 1) || 1, 5));
+  const batchMode = c.req.query("batch") === "1";
   const requestedDaily = Math.max(0, Math.min(Number(c.req.query("daily") ?? 0) || 0, 50));
   const policy = await getPublishPolicy(c.env.DB, user.id);
   const daily = requestedDaily ? Math.min(requestedDaily, policy.daily_limit) : policy.daily_limit;
@@ -2186,6 +2192,155 @@ app.get("/api/agent/jobs", async (c) => {
   for (const row of publishedTodayRows.results) {
     publishedTodayMap.set(Number(row.account_id), Number(row.c ?? 0));
   }
+  const origin = originOf(c);
+  // 批量发集：账号当日可发上限 >=3 时，按「同一主页 + 同一部剧的 3 集」整批下发，
+  // 客户端用 Meta Business Suite 批量上传页一次上传多条并按原计划时间逐行排期。
+  // 旧客户端不传 batch=1，保持原来的单条领取逻辑完全不变。
+  const batches: Array<Record<string, unknown>> = [];
+  const batchClaimedAccounts = new Set<number>();
+  if (batchMode) {
+    const batchRows = await db
+      .prepare(
+        "SELECT p.id, p.plan_id, p.episode_id, p.platform, p.part, p.caption, p.first_comment, p.link_url," +
+          " p.video_file, p.status, pl.scheduled_at, e.external_id AS ep_folder, e.title AS ep_title," +
+          " a.id AS account_id, a.name AS account_name, a.page_url AS account_page_url," +
+          " a.created_at AS account_created_at, a.fail_streak, a.paused_until," +
+          " COALESCE(t.timezone,ap.timezone,'Asia/Shanghai') AS plan_tz," +
+          " COALESCE(ap.start_date,'') AS plan_start_date, COALESCE(t.stages,ap.stages,'') AS plan_stages" +
+          " FROM posts p JOIN plans pl ON p.plan_id=pl.id JOIN episodes e ON p.episode_id=e.id" +
+          " JOIN accounts a ON p.account_id=a.id" +
+          " LEFT JOIN account_plans ap ON ap.account_id=a.id AND ap.user_id=p.user_id" +
+          " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
+          " WHERE p.user_id=? AND a.machine=? AND a.status='active' AND e.status='active'" +
+          " AND a.platform='facebook' AND p.status='draft'" +
+          " AND (a.paused_until='' OR a.paused_until<=?)" +
+          " AND NOT EXISTS (SELECT 1 FROM posts lk WHERE lk.user_id=p.user_id AND lk.account_id=p.account_id" +
+          "   AND lk.status='processing' AND lk.lease_until>?)" +
+          skipClause +
+          " ORDER BY pl.scheduled_at, p.part LIMIT 200",
+      )
+      .bind(user.id, machine, now, now, ...skipIds)
+      .all<{
+        id: number;
+        plan_id: number;
+        episode_id: number;
+        platform: string;
+        part: number;
+        caption: string;
+        first_comment: string | null;
+        link_url: string;
+        video_file: string | null;
+        status: string;
+        scheduled_at: string;
+        ep_folder: string | null;
+        ep_title: string;
+        account_id: number;
+        account_name: string;
+        account_page_url: string | null;
+        account_created_at: string;
+        fail_streak: number;
+        paused_until: string;
+        plan_tz: string;
+        plan_start_date: string;
+        plan_stages: string;
+      }>();
+    const groups = new Map<string, typeof batchRows.results>();
+    for (const r of batchRows.results) {
+      const key = `${r.account_id}:${r.episode_id}`;
+      const list = groups.get(key);
+      if (list) list.push(r);
+      else groups.set(key, [r]);
+    }
+    for (const trigger of batchRows.results) {
+      if (batches.length >= limit) break;
+      if (trigger.scheduled_at > now) continue;
+      const accountId = Number(trigger.account_id);
+      if (batchClaimedAccounts.has(accountId)) continue;
+      const target = beijingToMarketDate(trigger.scheduled_at, trigger.plan_tz);
+      const startDate = String(trigger.plan_start_date || trigger.account_created_at || "").slice(0, 10);
+      const stages = String(trigger.plan_stages || "");
+      if (!stages) continue;
+      const planCap = Math.max(
+        0,
+        Math.min(
+          stageDaily(stages, planDayNo(startDate, target)),
+          accountDailyLimitOn(policy, trigger.account_created_at, target),
+          daily,
+        ),
+      );
+      // 规则：账号当天可发数量 >=3 才走批量发集，1~2 条保持单条 Reel 流程
+      if (planCap < 3) continue;
+      if (!inPolicyWindowAt(policy.windows, trigger.plan_tz)) continue;
+      const key = `${accountId}:${trigger.episode_id}`;
+      const group = groups.get(key) || [];
+      if (!group.length || Number(group[0].id) !== Number(trigger.id)) continue;
+      const publishedToday = publishedTodayMap.get(accountId) || 0;
+      const remaining = Math.max(0, Math.min(planCap, daily) - publishedToday);
+      if (remaining < 2) continue;
+      const chosen = group.slice(0, Math.min(3, remaining));
+      if (chosen.length < 2) continue;
+      const stmts = chosen.map((r) =>
+        db
+          .prepare(
+            "UPDATE posts SET status='processing', lease_until=? WHERE user_id=? AND id=? AND status='draft'",
+          )
+          .bind(lease, user.id, r.id),
+      );
+      const claimed = await db.batch(stmts);
+      const okAll = claimed.every((res) => Number(res.meta?.changes ?? 0) === 1);
+      if (!okAll) {
+        for (let i = 0; i < chosen.length; i++) {
+          if (Number(claimed[i]?.meta?.changes ?? 0) === 1) {
+            await db
+              .prepare(
+                "UPDATE posts SET status='draft', lease_until='' WHERE user_id=? AND id=? AND status='processing'",
+              )
+              .bind(user.id, chosen[i].id)
+              .run();
+          }
+        }
+        continue;
+      }
+      batchClaimedAccounts.add(accountId);
+      batches.push({
+        batch_id: `b${accountId}-${trigger.episode_id}`,
+        account_id: accountId,
+        account_name: trigger.account_name,
+        account_page_url: trigger.account_page_url,
+        plan_tz: trigger.plan_tz,
+        daily_limit: planCap,
+        episode_id: trigger.episode_id,
+        episode_title: trigger.ep_title,
+        episode_folder: trigger.ep_folder,
+        lease_until: lease,
+        posts: chosen.map((r) => ({
+          id: r.id,
+          plan_id: r.plan_id,
+          episode_id: r.episode_id,
+          part: r.part,
+          caption: r.caption,
+          first_comment: r.first_comment,
+          link_url: r.link_url,
+          video_file: r.video_file,
+          status: r.status,
+          scheduled_at: r.scheduled_at,
+          ep_folder: r.ep_folder,
+          ep_title: r.ep_title,
+          account_id: r.account_id,
+          account_name: r.account_name,
+          account_page_url: r.account_page_url,
+          plan_tz: r.plan_tz,
+          video_url:
+            r.video_file && r.ep_folder
+              ? `${origin}/assets/u${user.id}/${encodeURIComponent(r.ep_folder)}/${encodeURIComponent(r.video_file)}`
+              : "",
+          market_schedule: `${beijingToMarketDate(r.scheduled_at, r.plan_tz)} ${(
+            beijingToMarketText(r.scheduled_at, r.plan_tz).split(" ")[1] || "00:00"
+          )}`,
+        })),
+      });
+    }
+  }
   const rows = await db
     .prepare(
       "SELECT p.id, p.plan_id, p.platform, p.part, p.caption, p.first_comment, p.link_url, p.video_file," +
@@ -2231,11 +2386,11 @@ app.get("/api/agent/jobs", async (c) => {
       plan_tz: string;
     }>();
 
-  const origin = originOf(c);
   const jobs = [];
   let windowSkipped = 0;
   for (const row of rows.results) {
-    if (jobs.length >= limit) break;
+    if (jobs.length + batches.length >= limit) break;
+    if (batchClaimedAccounts.has(Number(row.account_id))) continue;
     if (!inPolicyWindowAt(policy.windows, row.plan_tz)) {
       windowSkipped++;
       continue;
@@ -2262,7 +2417,7 @@ app.get("/api/agent/jobs", async (c) => {
       daily_limit: cap,
     });
   }
-  if (!jobs.length) {
+  if (!jobs.length && !batches.length) {
     // 没有到期任务时把「下一条计划时间」告诉客户端，避免固定等 5 分钟才发现新任务
     const nextRow = await db
       .prepare(
@@ -2279,6 +2434,7 @@ app.get("/api/agent/jobs", async (c) => {
         ok: true,
         count: 0,
         jobs: [],
+        batches: [],
         reason: "outside_window",
         next_due_at: nextAt,
         env_refreshes: envRefreshes,
@@ -2288,12 +2444,19 @@ app.get("/api/agent/jobs", async (c) => {
       ok: true,
       count: 0,
       jobs: [],
+      batches: [],
       reason: "no_due_jobs",
       next_due_at: nextAt,
       env_refreshes: envRefreshes,
     });
   }
-  return c.json({ ok: true, count: jobs.length, jobs, env_refreshes: envRefreshes });
+  return c.json({
+    ok: true,
+    count: jobs.length + batches.length,
+    jobs,
+    batches,
+    env_refreshes: envRefreshes,
+  });
 });
 
 /** 客户端回传任务结果：成功标记已发布并保存帖子链接；失败记录原因并延后重试。 */
@@ -2305,6 +2468,9 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
     ok?: boolean;
     post_url?: string;
     error?: string;
+    publish_at?: string;
+    count_fail?: boolean;
+    batch?: boolean;
   };
   const db = c.env.DB;
 
@@ -2318,7 +2484,16 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
       .prepare("SELECT pl.scheduled_at FROM posts p JOIN plans pl ON pl.id=p.plan_id WHERE p.user_id=? AND p.id=?")
       .bind(user.id, id)
       .first<{ scheduled_at: string }>();
-    const published = await markPostPublished(db, id, user.id, "playwright-agent");
+    const publishAt = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(String(body.publish_at || "").trim())
+      ? String(body.publish_at).trim()
+      : "";
+    const published = await markPostPublished(
+      db,
+      id,
+      user.id,
+      body.batch ? "playwright-agent-batch" : "playwright-agent",
+      publishAt,
+    );
     const url = normalizePostUrl(clipText(body.post_url, 500));
     await db
       .prepare("UPDATE posts SET post_url=?, lease_until='' WHERE user_id=? AND id=?")
@@ -2337,7 +2512,7 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
     const actual = nowTs();
     const actualMs = Date.parse(`${actual.replace(" ", "T").slice(0, 19)}+08:00`);
     const earlyMin = Math.round((scheduledMs - actualMs) / 60000);
-    if (Number.isFinite(earlyMin) && earlyMin > 60) {
+    if (!publishAt && Number.isFinite(earlyMin) && earlyMin > 60) {
       await audit(
         c,
         "early_publish",
@@ -2376,7 +2551,7 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
     );
     return c.json({ ok: true, manual: true });
   }
-  if (post) {
+  if (post && body.count_fail !== false) {
     const policy = await getPublishPolicy(db, user.id);
     await db
       .prepare("UPDATE accounts SET fail_streak=fail_streak+1 WHERE user_id=? AND id=?")
@@ -2486,9 +2661,10 @@ app.get("/api/agent/post-urls", async (c) => {
       " a.name AS account_name, a.page_url AS account_page_url" +
       " FROM posts p JOIN accounts a ON a.id=p.account_id JOIN episodes e ON e.id=p.episode_id" +
       " WHERE p.user_id=? AND p.status='published' AND COALESCE(p.post_url,'')=''" +
-      " AND COALESCE(p.caption,'')<>'' ORDER BY datetime(p.published_at) DESC LIMIT ?",
+      " AND COALESCE(p.caption,'')<>'' AND datetime(p.published_at)<=datetime(?)" +
+      " ORDER BY datetime(p.published_at) DESC LIMIT ?",
   )
-    .bind(user.id, limit)
+    .bind(user.id, tsPlusMinutes(0), limit)
     .all<{
       post_id: number;
       caption: string;

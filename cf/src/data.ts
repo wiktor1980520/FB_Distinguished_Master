@@ -847,19 +847,21 @@ export async function markPostPublished(
   postId: number,
   userId: number,
   adapter = "manual",
+  publishedAt = "",
 ): Promise<boolean> {
   const post = await db
     .prepare("SELECT * FROM posts WHERE user_id=? AND id=?")
     .bind(userId, postId)
     .first<Post>();
   if (!post || post.status === "published") return false;
+  const at = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(publishedAt) ? publishedAt : nowTs();
   await db.batch([
     db
       .prepare(
         "UPDATE posts SET status='published', adapter=?, external_post_id='', error='', published_at=?" +
           " WHERE user_id=? AND id=?",
       )
-      .bind(adapter, nowTs(), userId, postId),
+      .bind(adapter, at, userId, postId),
     db.prepare("UPDATE plans SET status='published' WHERE user_id=? AND id=?").bind(userId, post.plan_id),
   ]);
   return true;
