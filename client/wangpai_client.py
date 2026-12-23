@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.35"
+CLIENT_VERSION = "2026-12-22.36"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -12565,6 +12565,28 @@ class App:
               }
               if (p.getAttribute && p.getAttribute('role') === 'dialog') break;
             }
+          } else {
+            // 选中后输入框可能被隐藏/替换为类别标签：从 Category 标签所在容器里找已选标签
+            const labelEl = [...document.querySelectorAll('label,span,div,legend')].find(el => {
+              if (!vis(el)) return false;
+              if ([...el.children].some(c => S(c).length > 0)) return false;
+              const t = S(el).toLowerCase();
+              return t === 'category' || t === 'category (required)' ||
+                     t.startsWith('category') || t.includes('类别') || t.includes('類別');
+            });
+            if (labelEl) {
+              let p = labelEl.parentElement;
+              for (let d = 0; d < 5 && p; d++, p = p.parentElement) {
+                const items = [...p.querySelectorAll('span,div,button,a,strong')].filter(el =>
+                  vis(el) && ![...el.children].some(c => S(c).length > 0) &&
+                  !el.closest('[role="listbox"],[role="option"],[role="menu"]'));
+                for (const el of items) {
+                  if (match(S(el)) || match(el.getAttribute('aria-label') || ''))
+                    return {selected: true, reason: 'chip-near-label'};
+                }
+                if (p.getAttribute && p.getAttribute('role') === 'dialog') break;
+              }
+            }
           }
           const checked = [...document.querySelectorAll(
             '[aria-selected="true"],[aria-checked="true"]')].filter(vis);
@@ -13354,6 +13376,7 @@ class App:
         submit_clicks = 0
         finish_clicks = 0
         submitted = False
+        last_submit_at = 0.0
         last_action = started
         last_note = 0.0
         last_creator_log = 0.0
@@ -13456,6 +13479,8 @@ class App:
                                     category_done = True
                                     category_ok_logged = True
                                     progress = True
+                                    # 等 FB 表单校验状态刷新后再点提交，避免选中类别后同秒点击被吞
+                                    page.wait_for_timeout(900)
                                 elif category_attempts >= 3:
                                     self.log("[建页] 自动选类别未成功，先等待页面/人工处理，不再反复尝试")
                             except Exception as exc:
@@ -13549,11 +13574,12 @@ class App:
             # 7) 按钮推进：提交前不点跳过；提交后按 下一页 > 跳过 > 完成
             if not submitted:
                 btn = self._find_button(page, self.PAGE_CREATE_BUTTONS, enabled_only=True)
-                if btn is not None and submit_clicks < 2:
+                if btn is not None and submit_clicks < 3:
                     submit_clicks += 1
                     clicked_step += 1
                     submitted = True
-                    last_action = time.time()
+                    last_submit_at = time.time()
+                    last_action = last_submit_at
                     self._cr_click_btn(page, btn, "[建页] 点击「{text}」创建公共主页")
                     try:
                         page.wait_for_timeout(3000)
@@ -13583,6 +13609,25 @@ class App:
                         break
                     continue
             else:
+                # 已点过创建但页面仍停留在同一表单（常见于类别刚选中时点击被 React 校验吞掉）：
+                # 只要「创建公共主页」按钮重新可用，隔几秒补点，最多 3 次，避免卡死
+                retry_create = self._find_button(page, self.PAGE_CREATE_BUTTONS, enabled_only=True)
+                if (retry_create is not None and submit_clicks < 3
+                        and now - last_submit_at > 8):
+                    submit_clicks += 1
+                    clicked_step += 1
+                    last_submit_at = time.time()
+                    last_action = last_submit_at
+                    self.log(
+                        f"[建页] 仍停留在创建表单且按钮已可用，重新点击"
+                        f"「{self._button_text(retry_create)}」（第 {submit_clicks} 次）"
+                    )
+                    self._cr_click_btn(page, retry_create, "[建页] 补点「{text}」创建公共主页")
+                    try:
+                        page.wait_for_timeout(3000)
+                    except Exception:
+                        break
+                    continue
                 nav = self._find_button(page, self.PAGE_NEXT_BUTTONS, enabled_only=True)
                 if nav is not None and clicked_step < 24:
                     clicked_step += 1
@@ -13633,10 +13678,12 @@ class App:
                     "请检查类别/名称是否已正确填写"
                 )
             if now - last_note > 15:
-                waiting = (self._find_button(page, self.PAGE_SUBMIT_BUTTONS + self.PAGE_NEXT_BUTTONS)
-                           or self._find_button(page, self.PAGE_SKIP_BUTTONS)
-                           or self._find_button(page, self.PAGE_FINISH_BUTTONS))
-                if waiting is not None:
+                waiting_any = (self._find_button(page, self.PAGE_SUBMIT_BUTTONS + self.PAGE_NEXT_BUTTONS)
+                               or self._find_button(page, self.PAGE_SKIP_BUTTONS)
+                               or self._find_button(page, self.PAGE_FINISH_BUTTONS))
+                if submitted and waiting_any is not None:
+                    self.log("[建页] 已点击建页按钮，等待 FB 处理/跳转；若仍停留且按钮可用会自动补点…")
+                elif waiting_any is not None:
                     self.log("[建页] 建页按钮暂不可用，等待必填项/表单校验就绪（也可在浏览器手动补选）…")
                     try:
                         self.set_status("请在浏览器补选必填项")
