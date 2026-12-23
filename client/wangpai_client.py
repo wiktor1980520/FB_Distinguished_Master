@@ -49,7 +49,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.20"
+CLIENT_VERSION = "2026-12-22.21"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -10844,8 +10844,11 @@ class App:
             'div[role="button"]:has-text("建立貼文")',
             'div[role="button"]:has-text("寫些什麼")',
             'div[role="button"]:has-text("Share something")',
+            'div[role="button"]:has-text("Share a thought")',
+            'div[role="button"]:has-text("Share your thoughts")',
             'div[role="button"]:has-text("Write something")',
             'div[role="button"]:has-text("Create post")',
+            'div[role="button"]:has-text("Create a post")',
             'div[role="button"]:has-text("有什麼新鮮事")',
             'div[role="button"]:has-text("有什么新鲜事")',
             'div[role="button"]:has-text("What\'s on your mind")',
@@ -10853,13 +10856,16 @@ class App:
             'div[aria-label*="What\'s on your mind" i]',
             'div[aria-label*="在想"]',
             'div[aria-label*="Create post" i]',
+            'div[aria-label*="Create a post" i]',
+            'div[aria-label*="Share a thought" i]',
         ]
         loc = self._first_visible(page, patterns)
         if loc is not None:
             return loc
         for text in ("在想些什麼", "在想什麼", "在想什么", "分享你的想法", "分享想法",
                      "分享貼文", "撰寫貼文", "發佈貼文", "建立貼文", "寫些什麼",
-                     "What's on your mind", "Create post", "Share something"):
+                     "What's on your mind", "Create post", "Create a post",
+                     "Share something", "Share a thought", "Share your thoughts"):
             try:
                 cand = page.get_by_text(text, exact=False)
                 for i in range(min(cand.count(), 6)):
@@ -10868,7 +10874,41 @@ class App:
                         return item
             except Exception:
                 continue
-        return None
+        return self._find_composer_shell(page)
+
+    def _find_composer_shell(self, page):
+        """结构化兜底：新版主页把发布框做成「头像 + 灰色占位文字」的宽按钮。
+
+        文案随语言/AB 实验变化（如 Share a thought），这里按结构定位主区域里
+        最宽的、带头像图的按钮壳；点击后仍需弹窗真正渲染出输入框才算成功。
+        """
+        try:
+            found = page.evaluate(
+                """() => {
+                  const main = document.querySelector('[role="main"]') || document.body;
+                  const nodes = Array.from(main.querySelectorAll('div[role="button"],[role="link"]'));
+                  let best = null;
+                  for (const el of nodes) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 300 || r.height < 28 || r.height > 160) continue;
+                    const st = getComputedStyle(el);
+                    if (st.visibility === 'hidden' || st.display === 'none') continue;
+                    const txt = (el.innerText || '').trim();
+                    if (txt.length > 60) continue;
+                    if (!el.querySelector('img')) continue;
+                    if (!best || r.width > best.w) best = { el, w: r.width };
+                  }
+                  if (!best) return '';
+                  best.el.setAttribute('data-wp-composer', '1');
+                  return (best.el.innerText || '').trim().slice(0, 40);
+                }"""
+            )
+        except Exception:
+            return None
+        if not found:
+            return None
+        loc = page.locator('[data-wp-composer="1"]').first
+        return loc if loc.count() else None
 
     def _wait_composer(self, page, timeout_ms: int = 20000):
         deadline = time.time() + timeout_ms / 1000
