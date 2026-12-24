@@ -46,11 +46,31 @@ BASE_DIR = (
 # 固定 Playwright 浏览器目录。部分机器设置了 PLAYWRIGHT_BROWSERS_PATH=0，
 # Playwright 会去 exe 的临时解压目录（_MEI...）找浏览器，导致
 # 「Executable doesn't exist at ...\_MEI...\chrome.exe」。
-PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) / "ms-playwright"
+# 新机器默认把浏览器放在程序目录（安装到 D 盘即可不占系统盘）；
+# 老机器若用户目录下已有 Chromium，继续沿用，避免升级后重新下载。
+def _pick_pw_browsers_dir() -> Path:
+    local_dir = BASE_DIR / ".state" / "ms-playwright"
+    try:
+        if local_dir.is_dir() and any(local_dir.iterdir()):
+            return local_dir
+    except Exception:
+        pass
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        legacy = Path(local_appdata) / "ms-playwright"
+        try:
+            if legacy.is_dir() and any(legacy.iterdir()):
+                return legacy
+        except Exception:
+            pass
+    return local_dir
+
+
+PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.43"
+CLIENT_VERSION = "2026-12-22.44"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -744,11 +764,12 @@ def ensure_chromium(log=print, force: bool = False) -> bool:
 
     _CHROMIUM_READY = False
     log(f"[环境] Chromium 仍不可用，期望位置：{expected or '未知'}")
-    local = os.environ.get("LOCALAPPDATA")
-    root = Path(local) / "ms-playwright" if local else None
-    if root and root.is_dir():
-        names = sorted(p.name for p in root.iterdir() if p.name.startswith("chromium"))
-        log(f"[环境] 已存在的 Chromium 目录：{'、'.join(names) or '无'}")
+    try:
+        if PW_BROWSERS_DIR.is_dir():
+            names = sorted(p.name for p in PW_BROWSERS_DIR.iterdir() if p.name.startswith("chromium"))
+            log(f"[环境] 已存在的 Chromium 目录：{'、'.join(names) or '无'}")
+    except Exception:
+        pass
     log("[环境] 请检查网络/代理能否访问 Playwright 下载源，或关闭杀毒软件后点「修复浏览器」重试。")
     return False
 
@@ -5333,6 +5354,8 @@ class App:
         init_local_db()
         self._build_ui()
         self.log(f"{ROLE_LABELS[self.role]}版本：{CLIENT_VERSION}")
+        self.log(f"[环境] 运营目录：{BASE_DIR}")
+        self.log(f"[环境] 浏览器目录：{PW_BROWSERS_DIR}")
         self._drain_log()
         self.refresh_local_info()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -11083,8 +11106,7 @@ class App:
     # ---------- 浏览器环境修复
     @staticmethod
     def _playwright_dir_text() -> str:
-        local = os.environ.get("LOCALAPPDATA")
-        return str(Path(local) / "ms-playwright") if local else "ms-playwright"
+        return str(PW_BROWSERS_DIR)
 
     def _ensure_chromium_ui(self) -> bool:
         if ensure_chromium(self.log):
