@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.42"
+CLIENT_VERSION = "2026-12-22.43"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -58,6 +58,10 @@ BROWSER_ENVS_DIR = BASE_DIR / ".state" / "browser_envs"  # 全局环境编号目
 ENV_LOCKS_DIR = BASE_DIR / ".state" / "env_locks"
 ENV_META_FILE = "env_meta.json"
 PAGE_CREATE_STATE = BASE_DIR / ".state" / "page_creation.json"
+LOCAL_DRAMA_DIR = BASE_DIR / "local_dramas"  # 自制剧监控根目录
+LOCAL_IMPORT_STATE = BASE_DIR / ".state" / "local_import.json"
+# 服务端只识别 ep<数字>.<视频扩展名> 作为分集，本地目录必须遵循同样命名
+LOCAL_DRAMA_VIDEO_RE = re.compile(r"^ep0*(\d+)\.(mp4|mov|webm|m4v)$", re.I)
 FIRST_COMMENT_QUEUE = BASE_DIR / ".state" / "first_comments.json"
 _FIRST_COMMENT_QUEUE_LOCK = threading.Lock()
 PROFILE_CACHE = BASE_DIR / ".state" / "profile.json"
@@ -5348,6 +5352,7 @@ class App:
         if self.role == "pull":
             threading.Thread(target=self._auto_select_loop, daemon=True).start()
             threading.Thread(target=self._hitlist_loop, daemon=True).start()
+            threading.Thread(target=self._local_import_loop, daemon=True).start()
             # 选剧程序也定期上报状态，后台「运行日志」按需拉取日志时才能收到请求
             threading.Thread(target=self._report_loop, daemon=True).start()
 
@@ -5841,6 +5846,12 @@ class App:
         ttk.Button(bar, text="打开素材目录", command=self._open_download_dir).pack(
             side="left", padx=4
         )
+        ttk.Button(bar, text="扫描本地自制剧", command=self._scan_local_dramas_clicked).pack(
+            side="left", padx=4
+        )
+        ttk.Button(bar, text="打开自制剧目录", command=self._open_local_drama_dir).pack(
+            side="left", padx=4
+        )
         cols = ("drama", "file", "size", "status", "error")
         self.upload_tree = ttk.Treeview(tab, columns=cols, show="headings", height=14)
         for col, title, width in (
@@ -5932,6 +5943,14 @@ class App:
             os.startfile(str(DOWNLOAD_DIR))  # type: ignore[attr-defined]
         except Exception as exc:
             messagebox.showerror("打开素材目录", str(exc))
+
+    def _open_local_drama_dir(self) -> None:
+        try:
+            root = self._local_drama_root()
+            root.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(root))  # type: ignore[attr-defined]
+        except Exception as exc:
+            messagebox.showerror("打开自制剧目录", str(exc))
 
     def _asset_exists(self, drama: str, name: str, size: int) -> bool:
         """服务端已有同名且大小一致的对象时返回 True（老服务端无接口则返回 False）。"""
@@ -6132,6 +6151,249 @@ class App:
             self.ui(self.refresh_upload_tab)
 
         self._run("重试上传", task)
+
+    # ---------- 本地自制剧目录导入（监控 local_dramas，有内容就入库并上传）
+    def _local_drama_root(self) -> Path:
+        raw = str(load_config().get("local_drama_dir") or "").strip()
+        return Path(raw) if raw else LOCAL_DRAMA_DIR
+
+    @staticmethod
+    def _load_local_import_state() -> dict:
+        try:
+            data = json.loads(LOCAL_IMPORT_STATE.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _save_local_import_state(state: dict) -> None:
+        try:
+            LOCAL_IMPORT_STATE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = LOCAL_IMPORT_STATE.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(LOCAL_IMPORT_STATE)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _local_drama_fingerprint(folder: Path, videos: list) -> str:
+        parts = []
+        for path in videos:
+            try:
+                st = path.stat()
+                parts.append(f"{path.name}:{st.st_size}:{int(st.st_mtime)}")
+            except Exception:
+                parts.append(f"{path.name}:0:0")
+        for extra in ("cover.jpg", "cover.png", "cover.webp", "info.json"):
+            path = folder / extra
+            if path.is_file():
+                try:
+                    st = path.stat()
+                    parts.append(f"{extra}:{st.st_size}:{int(st.st_mtime)}")
+                except Exception:
+                    pass
+        return "|".join(parts)
+
+    @staticmethod
+    def _link_or_copy(src: Path, dst: Path) -> None:
+        """同盘优先硬链接避免复制大文件；跨盘或失败时回退为复制。"""
+        try:
+            if dst.exists() and dst.stat().st_size == src.stat().st_size:
+                return
+        except Exception:
+            pass
+        try:
+            dst.unlink(missing_ok=True)
+        except Exception:
+            pass
+        try:
+            os.link(src, dst)
+            return
+        except Exception:
+            pass
+        shutil.copy2(src, dst)
+
+    def _scan_local_dramas(self, manual: bool = False) -> int:
+        """扫描本地自制剧目录：校验命名 → 同步到下载库并生成 manifest → 上传入库。"""
+        root = self._local_drama_root()
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            return 0
+        if not root.is_dir():
+            return 0
+        state = self._load_local_import_state()
+        imported = 0
+        try:
+            folders = sorted([p for p in root.iterdir() if p.is_dir()])
+        except Exception:
+            return 0
+        for folder in folders:
+            drama = folder.name.strip()
+            if not drama or drama.startswith("."):
+                continue
+            if "/" in drama or "\\" in drama or ".." in drama:
+                self.log(f"[本地剧] 目录名非法，已跳过：{folder.name}")
+                continue
+            try:
+                entries = [p for p in folder.iterdir() if p.is_file()]
+            except Exception:
+                continue
+            videos = [p for p in entries if p.suffix.lower() in VIDEO_EXT]
+            if not videos:
+                continue
+            bad = [p.name for p in videos if not LOCAL_DRAMA_VIDEO_RE.match(p.name)]
+            if bad:
+                self.log(
+                    f"[本地剧] {drama} 有视频命名不合规，已跳过：{', '.join(sorted(bad)[:4])}"
+                    f"（必须命名为 ep01.mp4 / ep02.mp4 …）"
+                )
+                continue
+            numbered = []
+            for path in videos:
+                m = LOCAL_DRAMA_VIDEO_RE.match(path.name)
+                if m:
+                    numbered.append((int(m.group(1)), path))
+            numbered.sort(key=lambda x: x[0])
+            if not numbered:
+                continue
+            oversize = [p.name for _, p in numbered if p.stat().st_size > 95 * 1024 * 1024]
+            if oversize:
+                self.log(f"[本地剧] {drama} 有文件超过 95MB，已跳过：{', '.join(oversize[:3])}")
+                continue
+            sig = self._local_drama_fingerprint(folder, [p for _, p in numbered])
+            rec = state.get(drama) if isinstance(state.get(drama), dict) else {}
+            if rec.get("sig") == sig and rec.get("status") == "done" and not manual:
+                continue
+
+            info = {}
+            info_path = folder / "info.json"
+            if info_path.is_file():
+                try:
+                    loaded = json.loads(info_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        info = loaded
+                except Exception as exc:
+                    self.log(f"[本地剧] {drama} info.json 解析失败：{exc}")
+            title = str(info.get("title") or "").strip() or drama
+            upstream = str(info.get("upstream") or "").strip() or "自制"
+            language = str(info.get("language") or "").strip()
+            series = str(info.get("series") or "").strip()
+            copy = str(info.get("copy") or "").strip()
+            promo = str(info.get("promo") or "").strip()
+            app = str(info.get("app") or "").strip()
+            try:
+                share = float(info.get("share")) if info.get("share") not in (None, "") else None
+            except Exception:
+                share = None
+
+            target = DOWNLOAD_DIR / drama
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+            except Exception as exc:
+                self.log(f"[本地剧] 无法创建下载库目录 {target}：{exc}")
+                continue
+            cover = None
+            for name in ("cover.jpg", "cover.jpeg", "cover.png", "cover.webp"):
+                cand = folder / name
+                if cand.is_file():
+                    cover = cand
+                    break
+            files = []
+            try:
+                if cover is not None:
+                    dst = target / cover.name
+                    self._link_or_copy(cover, dst)
+                    files.append({
+                        "name": cover.name, "kind": "image", "sort": 1,
+                        "size": dst.stat().st_size,
+                    })
+                for idx, (_, path) in enumerate(numbered, start=1):
+                    dst = target / path.name
+                    self._link_or_copy(path, dst)
+                    files.append({
+                        "name": path.name, "kind": "episode", "sort": idx,
+                        "size": dst.stat().st_size,
+                    })
+            except Exception as exc:
+                self.log(f"[本地剧] {drama} 同步到下载库失败：{exc}")
+                continue
+
+            manifest = {
+                "drama_id": drama,
+                "title": title,
+                "upstream": upstream,
+                "language": language,
+                "series": series,
+                "rate": share,
+                "promo_links": [x for x in (promo, app) if x],
+                "promo_copy": copy,
+                "exported_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "source": "local_dir",
+                "episodes": [f for f in files if f["kind"] == "episode"],
+                "files": files,
+                "failed": [],
+            }
+            try:
+                (target / "manifest.json").write_text(
+                    json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            except Exception as exc:
+                self.log(f"[本地剧] {drama} 写入 manifest 失败：{exc}")
+                continue
+
+            self.log(
+                f"[本地剧] 发现《{title}》{len(numbered)} 集"
+                f"{'（含封面）' if cover is not None else ''}，开始上传入库…"
+            )
+            self._scan_upload_files()
+            ok = False
+            try:
+                ok = self._upload_one_episode(drama, force=True)
+            except Exception as exc:
+                self.log(f"[本地剧] {drama} 上传异常：{exc}")
+            state[drama] = {
+                "sig": sig,
+                "status": "done" if ok else "failed",
+                "title": title,
+                "episodes": len(numbered),
+                "updated_at": now_text(),
+            }
+            self._save_local_import_state(state)
+            if ok:
+                imported += 1
+                self.log(f"[本地剧] 《{title}》已上传入库，等待服务端排期")
+            else:
+                self.log(f"[本地剧] 《{title}》上传失败，下轮自动重试")
+        if imported or manual:
+            self.ui(self.refresh_upload_tab)
+        return imported
+
+    def _scan_local_dramas_clicked(self) -> None:
+        if self.busy:
+            return
+
+        def task():
+            self.set_status("扫描本地自制剧…")
+            count = self._scan_local_dramas(manual=True)
+            self.log(f"[本地剧] 扫描完成：本次入库 {count} 部")
+
+        self._run("扫描本地自制剧", task)
+
+    def _local_import_loop(self) -> None:
+        """选剧程序每 5 分钟扫描一次自制剧目录，有新内容自动上传入库。"""
+        time.sleep(20)
+        while True:
+            try:
+                if bool(self.cfg.get("local_drama_enabled", True)) and not self.busy:
+                    self._scan_local_dramas()
+            except Exception as exc:
+                self.log(f"[本地剧] 扫描异常：{exc}")
+            try:
+                interval = int(float(self.cfg.get("local_drama_interval_min") or 5))
+            except Exception:
+                interval = 5
+            time.sleep(max(1, interval) * 60)
 
     def log(self, msg: str) -> None:
         """写界面队列 + 本地日志文件 + 本地数据库（全量详细；平时不上传服务端）。"""
