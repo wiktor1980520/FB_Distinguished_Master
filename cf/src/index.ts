@@ -2166,14 +2166,15 @@ app.get("/api/agent/jobs", async (c) => {
     source_account_id: Number(row.source_account_id || 0),
   }));
 
-  // 客户端异常退出会遗留「发布中」占位，租约过期 2 小时仍无人回传则自动标记失败
+  // 客户端异常退出会遗留「发布中」占位，租约过期 20 分钟仍无人回传则自动标记失败，
+  // 避免任务长期卡在 processing 导致同账号后续帖子无法领取。
   // 直接比较时间字符串（统一 YYYY-MM-DD HH:MM:SS），避免 datetime() 包装导致索引失效
   await db
     .prepare(
-      "UPDATE posts SET status='failed', error='客户端异常中断，已自动恢复' " +
+      "UPDATE posts SET status='failed', error='客户端异常中断，已自动恢复', lease_until='' " +
         "WHERE user_id=? AND status='processing' AND lease_until<>'' AND lease_until<?",
     )
-    .bind(user.id, tsPlusMinutes(-120))
+    .bind(user.id, tsPlusMinutes(-20))
     .run();
 
   const skipIds = (c.req.query("skip_accounts") ?? "")
@@ -2225,6 +2226,7 @@ app.get("/api/agent/jobs", async (c) => {
       .prepare(
         "SELECT p.id, p.plan_id, p.episode_id, p.platform, p.part, p.caption, p.first_comment, p.link_url," +
           " p.video_file, p.status, pl.scheduled_at, e.external_id AS ep_folder, e.title AS ep_title," +
+          " COALESCE(e.cover_file,'') AS ep_cover_file," +
           " a.id AS account_id, a.name AS account_name, a.page_url AS account_page_url," +
           " a.created_at AS account_created_at, a.fail_streak, a.paused_until," +
           " COALESCE(t.timezone,ap.timezone,'Asia/Shanghai') AS plan_tz," +
@@ -2256,6 +2258,7 @@ app.get("/api/agent/jobs", async (c) => {
         scheduled_at: string;
         ep_folder: string | null;
         ep_title: string;
+        ep_cover_file: string;
         account_id: number;
         account_name: string;
         account_page_url: string | null;
@@ -2360,6 +2363,10 @@ app.get("/api/agent/jobs", async (c) => {
             r.video_file && r.ep_folder
               ? `${origin}/assets/u${user.id}/${encodeURIComponent(r.ep_folder)}/${encodeURIComponent(r.video_file)}`
               : "",
+          cover_url:
+            r.ep_cover_file && r.ep_folder
+              ? `${origin}/assets/u${user.id}/${encodeURIComponent(r.ep_folder)}/${encodeURIComponent(r.ep_cover_file)}`
+              : "",
           market_schedule: `${beijingToMarketDate(r.scheduled_at, r.plan_tz)} ${(
             beijingToMarketText(r.scheduled_at, r.plan_tz).split(" ")[1] || "00:00"
           )}`,
@@ -2371,6 +2378,7 @@ app.get("/api/agent/jobs", async (c) => {
     .prepare(
       "SELECT p.id, p.plan_id, p.platform, p.part, p.caption, p.first_comment, p.link_url, p.video_file," +
         " p.status, pl.scheduled_at, e.external_id AS ep_folder, e.title AS ep_title," +
+        " COALESCE(e.cover_file,'') AS ep_cover_file," +
         " a.id AS account_id, a.name AS account_name, a.page_url AS account_page_url," +
         " a.created_at AS account_created_at, a.fail_streak, a.paused_until," +
         " COALESCE(t.timezone,ap.timezone,'Asia/Shanghai') AS plan_tz" +
@@ -2403,6 +2411,7 @@ app.get("/api/agent/jobs", async (c) => {
       scheduled_at: string;
       ep_folder: string | null;
       ep_title: string;
+      ep_cover_file: string;
       account_id: number;
       account_name: string;
       account_page_url: string | null;
@@ -2438,6 +2447,10 @@ app.get("/api/agent/jobs", async (c) => {
       video_url:
         row.video_file && row.ep_folder
           ? `${origin}/assets/u${user.id}/${encodeURIComponent(row.ep_folder)}/${encodeURIComponent(row.video_file)}`
+          : "",
+      cover_url:
+        row.ep_cover_file && row.ep_folder
+          ? `${origin}/assets/u${user.id}/${encodeURIComponent(row.ep_folder)}/${encodeURIComponent(row.ep_cover_file)}`
           : "",
       lease_until: lease,
       daily_limit: cap,

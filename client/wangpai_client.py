@@ -70,7 +70,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.46"
+CLIENT_VERSION = "2026-12-22.47"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -255,6 +255,112 @@ def human_size(n: int) -> str:
     if n >= 1024:
         return f"{n / 1024:.0f} KB"
     return f"{n} B"
+
+
+def _reel_cover_font(size: int):
+    """优先使用系统粗体字体绘制 EP 标签；不可用时退回 PIL 默认字体。"""
+    try:
+        from PIL import ImageFont
+    except Exception:
+        return None
+    windir = Path(os.environ.get("WINDIR") or r"C:\Windows")
+    candidates = [
+        windir / "Fonts" / "ariblk.ttf",
+        windir / "Fonts" / "arialbd.ttf",
+        windir / "Fonts" / "segoeuib.ttf",
+        windir / "Fonts" / "msyhbd.ttc",
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+        Path("/Library/Fonts/Arial Bold.ttf"),
+    ]
+    for path in candidates:
+        try:
+            if path.is_file():
+                return ImageFont.truetype(str(path), size=size)
+        except Exception:
+            continue
+    try:
+        return ImageFont.load_default(size=size)
+    except Exception:
+        try:
+            return ImageFont.load_default()
+        except Exception:
+            return None
+
+
+def make_reel_cover_with_ep_label(cover_path: Path, part: int,
+                                  out_path: Path | None = None) -> Path | None:
+    """在剧集封面上绘制 EPxx 标识，输出适合上传的 JPEG 文件；失败返回 None。"""
+    try:
+        from PIL import Image, ImageDraw
+    except Exception:
+        return None
+    src = Path(cover_path)
+    if not src.is_file():
+        return None
+    label = f"EP{max(1, int(part)):02d}"
+    target = Path(out_path) if out_path else src.parent / f"reel_cover_ep{max(1, int(part)):02d}.jpg"
+    try:
+        with Image.open(src) as im:
+            base = im.convert("RGBA")
+    except Exception:
+        return None
+    try:
+        w, h = base.size
+        if w < 8 or h < 8:
+            return None
+        min_side = min(w, h)
+        font_size = max(20, int(min_side * 0.12))
+        font = _reel_cover_font(font_size)
+        if font is None:
+            return None
+        probe = ImageDraw.Draw(base)
+        bbox = probe.textbbox((0, 0), label, font=font)
+        tw, th = max(1, bbox[2] - bbox[0]), max(1, bbox[3] - bbox[1])
+        pad_x = max(10, int(font_size * 0.38))
+        pad_y = max(8, int(font_size * 0.22))
+        badge_w = tw + pad_x * 2
+        badge_h = th + pad_y * 2
+        # 竖版封面在 Reels 主页宫格会被裁成中间正方形；把标签放在安全区内右上角，
+        # 保证个人主页宫格和 Reel 播放页都能看到 EP 号。
+        safe_top = max(0, (h - w) // 2) if h > w else 0
+        margin_x = max(10, int(w * 0.06))
+        x = max(4, w - margin_x - badge_w)
+        y = safe_top + max(10, int(h * 0.045))
+        if y + badge_h > h - 4:
+            y = max(4, h - badge_h - max(10, int(h * 0.05)))
+        radius = max(8, int(font_size * 0.34))
+        layer = Image.new("RGBA", base.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(layer)
+        border = max(2, int(font_size * 0.045))
+        draw.rounded_rectangle(
+            [x, y, x + badge_w, y + badge_h],
+            radius=radius,
+            fill=(8, 10, 16, 214),
+            outline=(255, 255, 255, 235),
+            width=border,
+        )
+        # 左侧强调色条，提升封面识别度
+        accent_w = max(4, int(font_size * 0.11))
+        draw.rounded_rectangle(
+            [x + border, y + border, x + border + accent_w, y + badge_h - border],
+            radius=max(2, accent_w // 2),
+            fill=(255, 196, 46, 235),
+        )
+        draw.text(
+            (x + pad_x - bbox[0] + accent_w // 2, y + pad_y - bbox[1]),
+            label,
+            font=font,
+            fill=(255, 255, 255, 255),
+        )
+        out = Image.alpha_composite(base, layer).convert("RGB")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.suffix.lower() in (".jpg", ".jpeg"):
+            out.save(target, "JPEG", quality=93, optimize=True)
+        else:
+            out.save(target)
+        return target
+    except Exception:
+        return None
 
 
 def now_text() -> str:
@@ -1739,6 +1845,151 @@ MBS_JS_ROWS = r"""(scr) => {
         out.push({x: r.x + r.width / 2, y: r.y + r.height / 2, text: S(head), rowText: rt});
     }
     return out;
+}"""
+
+MBS_JS_TAG_ROWS = r"""() => {
+    const S = e => (e.textContent || '').replace(/\s+/g, ' ').trim();
+    const vis = e => {
+        if (!e || !e.getBoundingClientRect) return false;
+        const r = e.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        const st = getComputedStyle(e);
+        return st.visibility !== 'hidden' && st.display !== 'none' &&
+               parseFloat(st.opacity || '1') > 0.05;
+    };
+    const NOW = ['立即发布', 'Publish now', 'Publish Now', '马上发布'];
+    const SCHED = ['发定时帖', '定时发布', '排期发布', 'Schedule', 'Schedule post', 'Schedule Post'];
+    const DRAFT = ['存为草稿', '保存草稿', 'Save as draft', 'Save draft'];
+    const isNow = t => NOW.indexOf(t) >= 0;
+    const isSched = t => SCHED.some(x => t === x || t.indexOf(x) === 0);
+    const isClock = t =>
+        /(?:\d{1,2}:\d{2}\s*(?:AM|PM)?)|(?:\d{1,2}\s*月\s*\d{1,2}\s*日)|(?:\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)|(?:已排期|已排定|已定时|Scheduled|Rescheduled)|(?:\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s*\d{1,2})|(?:Today|Tomorrow|今天|明天|今日|明日)/i.test(t);
+    const popups = [];
+    for (const e of document.querySelectorAll('div')) {
+        const r = e.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0 || r.width > 700 || r.height > 700) continue;
+        const ins = [...e.querySelectorAll('div,span,button')]
+            .filter(x => x.childElementCount === 0 && vis(x));
+        const has = f => ins.some(x => f(S(x)));
+        if (has(isNow) && has(isSched) && has(isDraft)) popups.push(e);
+    }
+    const inPopup = el => popups.some(p => p.contains(el));
+    const boxes = [...document.querySelectorAll('div[contenteditable="true"]')]
+        .filter(e => vis(e) && !inPopup(e));
+    document.querySelectorAll('[data-wp-mbs-row]').forEach(
+        e => e.removeAttribute('data-wp-mbs-row'));
+    const rows = [];
+    for (const box of boxes) {
+        let p = box, row = null, head = null;
+        for (let k = 0; k < 14 && p; k++) {
+            p = p.parentElement;
+            if (!p || p.tagName === 'BODY' || p.tagName === 'HTML') break;
+            const inner = [...p.querySelectorAll('div[contenteditable="true"]')].filter(vis);
+            if (inner.length > 1) break;
+            const leaves = [...p.querySelectorAll('div,span,button')].filter(
+                x => vis(x) && x.childElementCount === 0);
+            const hit = leaves.find(x => {
+                const t = S(x);
+                if (!t || t.length > 40) return false;
+                return isNow(t) || isSched(t) || isClock(t);
+            });
+            if (hit) { row = p; head = hit; break; }
+        }
+        if (!row || !head) continue;
+        if (rows.indexOf(row) >= 0) continue;
+        rows.push(row);
+    }
+    rows.forEach((row, i) => row.setAttribute('data-wp-mbs-row', String(i)));
+    return rows.length;
+}"""
+
+COVER_JS_FIND = r"""(args) => {
+    args = args || {};
+    const clean = s => String(s || '')
+        .replace(/[\u200b-\u200d\ufeff\u00a0]/g, ' ')
+        .replace(/\s+/g, ' ').trim();
+    const vis = e => {
+        if (!e || !e.getBoundingClientRect) return false;
+        const r = e.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        if (r.bottom < 0 || r.top > window.innerHeight ||
+            r.right < 0 || r.left > window.innerWidth) return false;
+        const st = getComputedStyle(e);
+        return st.visibility !== 'hidden' && st.display !== 'none' &&
+               parseFloat(st.opacity || '1') > 0.05;
+    };
+    const pat = new RegExp(args.pattern || '', 'i');
+    const excl = args.exclude ? new RegExp(args.exclude, 'i') : null;
+    const roots = [];
+    if (args.scope) {
+        const sc = document.querySelector(args.scope);
+        if (sc) roots.push(sc);
+    }
+    if (!roots.length) {
+        const dlgs = [...document.querySelectorAll(
+            '[role="menu"],[role="dialog"],[role="alertdialog"],[aria-modal="true"]')]
+            .filter(d => {
+                const r = d.getBoundingClientRect();
+                return r.width > 60 && r.height > 30 && vis(d) &&
+                       !d.hasAttribute('data-wp-mbs-row');
+            });
+        if (dlgs.length) roots.push(dlgs[dlgs.length - 1]);
+        if (!args.popupOnly) roots.push(document);
+    }
+    window.__wpCoverCtl = null;
+    for (const root of roots) {
+        let best = null;
+        for (const el of root.querySelectorAll(
+            'button,[role="button"],[role="menuitem"],[role="link"],a,label,div,span')) {
+            if (!vis(el)) continue;
+            if (el.closest('[aria-hidden="true"]')) continue;
+            if (el.isContentEditable || el.closest('[contenteditable="true"]')) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width > 900 || r.height > 500) continue;
+            const text = clean(el.innerText || el.textContent);
+            const aria = clean(el.getAttribute('aria-label') || '');
+            const title = clean(el.getAttribute('title') || '');
+            const label = [aria, title, text].filter(Boolean).join(' ');
+            if (!label || label.length > 80) continue;
+            if (!pat.test(label)) continue;
+            if (excl && excl.test(label)) continue;
+            let childMatch = false;
+            for (const c of el.children) {
+                if (!vis(c)) continue;
+                const cl = [
+                    clean(c.innerText || c.textContent),
+                    clean(c.getAttribute('aria-label') || ''),
+                    clean(c.getAttribute('title') || ''),
+                ].filter(Boolean).join(' ');
+                if (cl && cl.length <= 60 && pat.test(cl) &&
+                    !(excl && excl.test(cl))) {
+                    childMatch = true;
+                    break;
+                }
+            }
+            if (childMatch) continue;
+            let score = 0;
+            const tag = el.tagName;
+            const role = (el.getAttribute('role') || '').toLowerCase();
+            if (tag === 'BUTTON' || role === 'button' || role === 'menuitem' || role === 'link') score += 5;
+            if (el.childElementCount === 0) score += 2;
+            if (text && text.length <= 24) score += 2;
+            if (aria || title) score += 1;
+            if (r.width * r.height <= 70000) score += 1;
+            if (el.getAttribute('aria-disabled') === 'true' || el.disabled) score -= 8;
+            if (!best || score > best.score) best = {el: el, score: score, r: r, label: label};
+        }
+        if (best) {
+            window.__wpCoverCtl = best.el;
+            return {
+                x: best.r.x + best.r.width / 2,
+                y: best.r.y + best.r.height / 2,
+                label: best.label.slice(0, 60),
+                score: best.score,
+            };
+        }
+    }
+    return null;
 }"""
 
 MBS_JS_POPUP_TAB = r"""() => {
@@ -11024,6 +11275,10 @@ class App:
             raise RuntimeError("批量上传页没有接收视频文件（页面可能未加载完成或界面语言不匹配）")
         self._mbs_wait_upload(mbs_page, len(videos), log)
         self._mbs_wait_editors_settled(mbs_page, len(posts), log)
+        try:
+            self._mbs_set_row_covers(mbs_page, posts, log)
+        except Exception as exc:
+            log(f"[批量] 设置封面异常（继续发布）：{exc}")
         self._mbs_fill_descriptions(mbs_page, posts, log)
         plan = self._mbs_build_schedule_plan(mbs_page, posts, log)
         for idx, item in enumerate(plan):
@@ -11148,6 +11403,14 @@ class App:
             except Exception as exc:
                 fail_all(f"视频下载失败：{exc}")
                 return False
+        for p in posts:
+            part = max(1, int(p.get("part") or 1))
+            try:
+                cp = self._agent_prepare_reel_cover(p, part)
+                if cp:
+                    p["cover_path"] = str(cp)
+            except Exception as exc:
+                self.log(f"[批量] EP{part:02d} 封面准备失败（沿用默认帧）：{exc}")
 
         with sync_playwright() as pw:
             try:
@@ -11258,6 +11521,12 @@ class App:
             "account_name": job.get("account_name") or "",
         }
         ep_no = int(post["part"])
+        try:
+            cover_path = self._agent_prepare_reel_cover(job, ep_no)
+            if cover_path:
+                post["cover_path"] = str(cover_path)
+        except Exception as exc:
+            self.log(f"[封面] 准备 Reel 封面失败（不影响发布）：{exc}")
         post_url = ""
         with sync_playwright() as p:
             try:
@@ -15045,6 +15314,16 @@ class App:
                         account_url = post.get("account_page_url") or ""
                         marker = self._caption_marker(post.get("caption") or "")
                         if video is not None:
+                            if not post.get("cover_path"):
+                                try:
+                                    cp = self._agent_prepare_reel_cover(
+                                        {"ep_folder": post.get("ep_folder") or post.get("ep_external_id")},
+                                        ep_no,
+                                    )
+                                    if cp:
+                                        post["cover_path"] = str(cp)
+                                except Exception as exc:
+                                    self.log(f"[封面] 准备 Reel 封面失败（不影响发布）：{exc}")
                             self._last_reel_url = ""
                             self._fb_post_reel(page, post, video)
                             if self._last_reel_url:
@@ -15612,6 +15891,371 @@ class App:
             return f"页面停留在 Facebook 登录/扫码验证页（文案：{text[:100]}）"
         return ""
 
+    # ---------- Reels 封面设置（封面图叠加 EPxx 标识）
+    def _agent_download_cover(self, job: dict) -> Path | None:
+        drama = re.sub(r"[^\w.\-]+", "_", str(job.get("ep_folder") or "unknown")).strip("._") or "unknown"
+        folder = DOWNLOAD_DIR / drama
+        folder.mkdir(parents=True, exist_ok=True)
+        url = str(job.get("cover_url") or "").strip()
+        if url:
+            raw_name = urllib.parse.unquote(
+                os.path.basename(urllib.parse.urlparse(url).path)
+            ) or "cover.jpg"
+            ext = os.path.splitext(raw_name)[1].lower()
+            if ext not in IMAGE_EXT:
+                ext = ".jpg"
+            raw_stem = re.sub(r"[^\w\-]+", "_", os.path.splitext(raw_name)[0]).strip("._") or "cover"
+            target = folder / f"server_cover_{raw_stem}{ext}"
+            if target.exists() and target.stat().st_size >= 512:
+                return target
+            tmp = target.with_suffix(target.suffix + ".part")
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": UA})
+                with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as fh:
+                    shutil.copyfileobj(resp, fh)
+                if tmp.stat().st_size < 512:
+                    raise RuntimeError("封面文件过小")
+                tmp.replace(target)
+                self.log(
+                    f"[封面] 已下载剧集封面：{target.name}（{human_size(target.stat().st_size)}）"
+                )
+                return target
+            except Exception as exc:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                self.log(f"[封面] 下载剧集封面失败：{exc}")
+        for name in ("cover.jpg", "cover.jpeg", "cover.png", "cover.webp"):
+            cand = folder / name
+            if cand.is_file() and cand.stat().st_size >= 512:
+                return cand
+        return None
+
+    def _agent_prepare_reel_cover(self, job: dict, part: int) -> Path | None:
+        """下载剧集封面并叠加 EPxx 标识，返回可上传的封面路径；失败不阻断发布。"""
+        cover = self._agent_download_cover(job)
+        if not cover:
+            self.log(f"[封面] 第 {part} 集未找到封面素材，沿用 Facebook 默认帧")
+            return None
+        out = make_reel_cover_with_ep_label(cover, part)
+        if out is not None and out.is_file():
+            self.log(
+                f"[封面] 已生成 EP{max(1, int(part)):02d} 标识封面：{out.name}"
+                f"（{human_size(out.stat().st_size)}）"
+            )
+            return out
+        self.log("[封面] 生成 EP 标识封面失败，改用原始封面（无标识）")
+        return cover
+
+    def _cover_find_control(self, page, pattern: str, exclude: str = "",
+                            scope: str = "", popup_only: bool = False) -> dict | None:
+        try:
+            res = page.evaluate(COVER_JS_FIND, {
+                "pattern": pattern,
+                "exclude": exclude,
+                "scope": scope,
+                "popupOnly": bool(popup_only),
+            })
+            return res if isinstance(res, dict) else None
+        except Exception:
+            return None
+
+    def _cover_click_ctl(self, page, ctl: dict) -> bool:
+        try:
+            page.mouse.click(float(ctl["x"]), float(ctl["y"]))
+            return True
+        except Exception:
+            try:
+                page.evaluate("() => { const el = window.__wpCoverCtl; if (el) el.click(); }")
+                return True
+            except Exception:
+                return False
+
+    def _cover_set_input_files(self, scope, cover: Path, image_only: bool = False) -> bool:
+        try:
+            inputs = scope.locator('input[type="file"]')
+            cnt = min(inputs.count(), 10)
+        except Exception:
+            return False
+        for i in range(cnt - 1, -1, -1):
+            it = inputs.nth(i)
+            try:
+                accept = str(it.get_attribute("accept") or "").lower()
+                if "video" in accept and "image" not in accept:
+                    continue
+                if image_only and "image" not in accept:
+                    continue
+                it.set_input_files(str(cover), timeout=8000)
+                return True
+            except Exception:
+                continue
+        return False
+
+    def _cover_upload_file_via_inputs(self, page, cover: Path) -> bool:
+        dialogs = page.locator('[role="dialog"],[role="alertdialog"],[aria-modal="true"]')
+        try:
+            cnt = min(dialogs.count(), 8)
+        except Exception:
+            cnt = 0
+        for i in range(cnt - 1, -1, -1):
+            dlg = dialogs.nth(i)
+            try:
+                if not dlg.is_visible():
+                    continue
+            except Exception:
+                continue
+            if self._cover_set_input_files(dlg, cover, image_only=False):
+                return True
+        return self._cover_set_input_files(page, cover, image_only=True)
+
+    def _cover_click_upload_button(self, page, cover: Path) -> bool:
+        ctl = self._cover_find_control(
+            page,
+            r'upload\s*(?:photo|cover|image|picture)|上传照片|上传封面|上传图片|上传相片|上傳|'
+            r'添加照片|添加封面|add\s*(?:photo|cover|image)|choose\s*(?:photo|cover|image)|'
+            r'选择照片|选择封面|更换封面|更换照片|change\s*(?:photo|cover)|choose\s*file',
+            exclude=r'video|视频|影片|发布|發佈|发佈|post|publish|取消|cancel|删除|delete|remove',
+        )
+        if not ctl:
+            return False
+        chooser = None
+        try:
+            with page.expect_file_chooser(timeout=5000) as fc:
+                self._cover_click_ctl(page, ctl)
+            chooser = fc.value
+        except Exception:
+            chooser = None
+        if chooser is not None:
+            try:
+                chooser.set_files(str(cover))
+                return True
+            except Exception:
+                return False
+        return self._cover_upload_file_via_inputs(page, cover)
+
+    def _cover_confirm_dialog(self, page) -> bool:
+        try:
+            has_dialog = bool(page.evaluate(
+                """() => {
+                  for (const d of document.querySelectorAll(
+                      '[role="dialog"],[role="alertdialog"],[aria-modal="true"]')) {
+                    const r = d.getBoundingClientRect();
+                    const st = getComputedStyle(d);
+                    if (r.width > 100 && r.height > 50 && st.display !== 'none' &&
+                        st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0.05) return true;
+                  }
+                  return false;
+                }"""
+            ))
+        except Exception:
+            has_dialog = False
+        if not has_dialog:
+            return False
+        ctl = self._cover_find_control(
+            page,
+            r'\b(?:done|save|save\s*changes|apply|confirm|ok|use|finish|set\s*cover)\b|'
+            r'完成|保存|应用|確認|确认|确定|使用|设置封面|完成编辑',
+            exclude=r'publish|post|发布|發佈|发佈|取消|cancel|draft|草稿|删除|delete|remove|移除|放弃|discard',
+        )
+        if not ctl:
+            return False
+        self._cover_click_ctl(page, ctl)
+        page.wait_for_timeout(900)
+        return True
+
+    def _cover_click_and_upload(self, page, ctl: dict, cover: Path, log) -> bool:
+        uploaded = False
+        chooser = None
+        try:
+            with page.expect_file_chooser(timeout=1800) as fc:
+                self._cover_click_ctl(page, ctl)
+            chooser = fc.value
+        except Exception:
+            chooser = None
+        if chooser is not None:
+            try:
+                chooser.set_files(str(cover))
+                uploaded = True
+            except Exception as exc:
+                log(f"[封面] 选择封面文件失败：{exc}")
+        if not uploaded:
+            page.wait_for_timeout(1200)
+            uploaded = self._cover_upload_file_via_inputs(page, cover)
+        if not uploaded:
+            page.wait_for_timeout(500)
+            uploaded = self._cover_click_upload_button(page, cover)
+        if not uploaded:
+            log(f"[封面] 点击「{str(ctl.get('label') or '')[:40]}」后未找到封面上传入口")
+            return False
+        page.wait_for_timeout(2000)
+        self._cover_confirm_dialog(page)
+        page.wait_for_timeout(600)
+        log("[封面] 封面图片已上传")
+        return True
+
+    def _fb_set_reel_cover(self, page, cover: Path, log) -> bool:
+        """在 Reel 编辑页尝试设置封面；找不到入口或失败时保持 FB 默认帧，不阻断发布。"""
+        if not cover or not Path(cover).is_file():
+            return False
+        self.log("[封面] 尝试在 Reel 编辑页设置 EP 标识封面…")
+        ctl = None
+        for _ in range(6):
+            ctl = self._cover_find_control(
+                page,
+                r'\b(?:edit\s*cover|change\s*cover|choose\s*cover|select\s*cover|'
+                r'upload\s*cover|cover\s*(?:photo|image|picture))\b|'
+                r'编辑封面|更改封面|选择封面|选封面|上传封面|添加封面|封面照片|封面图|封面相片|封面',
+                exclude=r'删除|移除|remove|delete|cover\s*photo\s*for|主页封面|page\s*cover',
+                popup_only=True,
+            )
+            if ctl:
+                break
+            page.wait_for_timeout(1000)
+        if not ctl:
+            self.log("[封面] Reel 编辑页未找到封面设置入口，沿用 Facebook 默认帧")
+            return False
+        log(f"[封面] 发现封面入口：{str(ctl.get('label') or '')[:40]}")
+        if not self._cover_click_and_upload(page, ctl, cover, log):
+            self.log("[封面] Reel 封面未设置成功，沿用 Facebook 默认帧（不影响发布）")
+            return False
+        return True
+
+    def _mbs_set_one_cover(self, page, idx: int, cover: Path, expected_rows: int, log) -> bool:
+        """在 MBS 批量上传页为第 idx 行设置封面；找不到入口返回 False，不抛异常。"""
+        try:
+            self._mbs_rows(page, idx)
+        except Exception:
+            pass
+        try:
+            page.evaluate(MBS_JS_TAG_ROWS)
+        except Exception:
+            return False
+        scope = f'[data-wp-mbs-row="{idx}"]'
+        cover_pat = r'cover|thumbnail|封面|縮圖|缩略图'
+        cover_excl = r'删除|移除|remove|delete|主页|page\s*cover|cover\s*photo\s*for'
+        changed = False
+
+        def finish() -> bool:
+            nonlocal changed
+            try:
+                self._mbs_wait_editors_settled(page, expected_rows, log)
+            except Exception:
+                page.wait_for_timeout(1200)
+            try:
+                self._cover_confirm_dialog(page)
+            except Exception:
+                pass
+            changed = True
+            return True
+
+        # 1) 行内直接有封面/缩略图入口
+        ctl = self._cover_find_control(page, cover_pat, exclude=cover_excl, scope=scope)
+        if ctl:
+            log(f"[批量] 第 {idx + 1} 行发现封面入口：{str(ctl.get('label') or '')[:40]}")
+            if self._cover_click_and_upload(page, ctl, cover, log):
+                return finish()
+
+        # 2) 行内更多/编辑菜单
+        menu_ctl = self._cover_find_control(
+            page,
+            r'\bmore\b|\boptions?\b|\bedit\b|更多|选项|選項|操作|⋯|…|\.\.\.|编辑|編輯',
+            exclude=r'caption|描述|文案|查看|view|评论|comment|分享|share|删除|delete|移除|remove|隐藏|hide|举报|report',
+            scope=scope,
+        )
+        if menu_ctl:
+            log(f"[批量] 第 {idx + 1} 行尝试入口：{str(menu_ctl.get('label') or '')[:40]}")
+            self._cover_click_ctl(page, menu_ctl)
+            page.wait_for_timeout(900)
+            item = self._cover_find_control(
+                page, cover_pat, exclude=cover_excl, popup_only=True,
+            )
+            if item:
+                log(f"[批量] 第 {idx + 1} 行菜单发现封面入口：{str(item.get('label') or '')[:40]}")
+                if self._cover_click_and_upload(page, item, cover, log):
+                    return finish()
+            edit_item = self._cover_find_control(
+                page,
+                r'\bedit\b|编辑|編輯',
+                exclude=r'caption|描述|文案|cover|封面|thumbnail|链接|link|删除|delete|移除|remove|详情|details',
+                popup_only=True,
+            )
+            if edit_item:
+                log(f"[批量] 第 {idx + 1} 行菜单发现编辑入口：{str(edit_item.get('label') or '')[:40]}")
+                self._cover_click_ctl(page, edit_item)
+                page.wait_for_timeout(1400)
+                ctl2 = self._cover_find_control(page, cover_pat, exclude=cover_excl)
+                if ctl2:
+                    log(f"[批量] 第 {idx + 1} 行编辑页发现封面入口：{str(ctl2.get('label') or '')[:40]}")
+                    if self._cover_click_and_upload(page, ctl2, cover, log):
+                        return finish()
+                try:
+                    page.keyboard.press("Escape")
+                except Exception:
+                    pass
+                page.wait_for_timeout(600)
+            else:
+                try:
+                    page.keyboard.press("Escape")
+                except Exception:
+                    pass
+                page.wait_for_timeout(300)
+
+        # 3) 点击行内视频缩略图，看是否弹出含封面选项的编辑面板
+        try:
+            thumb = page.evaluate(
+                """(scope) => {
+                  const root = document.querySelector(scope);
+                  if (!root) return null;
+                  const el = root.querySelector('video, img');
+                  if (!el) return null;
+                  const r = el.getBoundingClientRect();
+                  if (!(r.width > 20 && r.height > 20)) return null;
+                  return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+                }""",
+                scope,
+            )
+        except Exception:
+            thumb = None
+        if thumb:
+            try:
+                page.mouse.click(float(thumb["x"]), float(thumb["y"]))
+                page.wait_for_timeout(1200)
+                ctl3 = self._cover_find_control(page, cover_pat, exclude=cover_excl)
+                if ctl3 and int(ctl3.get("score") or 0) >= 5:
+                    if self._cover_click_and_upload(page, ctl3, cover, log):
+                        return finish()
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(400)
+            except Exception:
+                pass
+        return changed
+
+    def _mbs_set_row_covers(self, page, posts: list, log) -> int:
+        """批量上传页逐行设置 EP 标识封面；找不到入口时沿用默认帧，绝不影响主发布流程。"""
+        done = 0
+        for idx, p in enumerate(posts):
+            cp = str(p.get("cover_path") or "").strip()
+            if not cp or not Path(cp).is_file():
+                log(f"[批量] 第 {idx + 1} 行无可用封面，沿用默认帧")
+                continue
+            try:
+                ok = self._mbs_set_one_cover(page, idx, Path(cp), len(posts), log)
+            except Exception as exc:
+                ok = False
+                log(f"[批量] 第 {idx + 1} 行设置封面异常（不影响发布）：{exc}")
+                try:
+                    page.keyboard.press("Escape")
+                except Exception:
+                    pass
+                page.wait_for_timeout(500)
+            if ok:
+                done += 1
+                log(f"[批量] 第 {idx + 1} 行 EP{max(1, int(p.get('part') or 1)):02d} 封面已设置")
+            else:
+                log(f"[批量] 第 {idx + 1} 行未找到封面上传入口，沿用默认帧（不影响发布）")
+        return done
+
     def _fb_post_reel(self, page, post: dict, video: Path) -> None:
         """通过主页的「Reel」入口发布竖版短视频。"""
         account_url = post.get("account_page_url") or ""
@@ -15861,6 +16505,13 @@ class App:
             self.log(f"[FB] 已填写文案（{len([x for x in lines if x.strip()])} 行）")
         else:
             self.log("[FB] 未找到文案编辑框，本条将没有文案")
+
+        cover_path = str(post.get("cover_path") or "").strip()
+        if cover_path and Path(cover_path).is_file():
+            try:
+                self._fb_set_reel_cover(page, Path(cover_path), self.log)
+            except Exception as exc:
+                self.log(f"[封面] 设置 Reel 封面异常（不影响发布）：{exc}")
 
         # 等版权检查结束，否则「發佈」点了也不会生效
         for _ in range(60):
