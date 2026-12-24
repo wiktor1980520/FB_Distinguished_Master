@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.38"
+CLIENT_VERSION = "2026-12-22.39"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -58,6 +58,8 @@ BROWSER_ENVS_DIR = BASE_DIR / ".state" / "browser_envs"  # 全局环境编号目
 ENV_LOCKS_DIR = BASE_DIR / ".state" / "env_locks"
 ENV_META_FILE = "env_meta.json"
 PAGE_CREATE_STATE = BASE_DIR / ".state" / "page_creation.json"
+FIRST_COMMENT_QUEUE = BASE_DIR / ".state" / "first_comments.json"
+_FIRST_COMMENT_QUEUE_LOCK = threading.Lock()
 PROFILE_CACHE = BASE_DIR / ".state" / "profile.json"
 DOWNLOAD_DIR = BASE_DIR / "downloads"
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -4263,6 +4265,66 @@ def _fb_page_rate_limit_message(page) -> str:
     return ""
 
 
+def _load_first_comment_queue() -> list:
+    try:
+        data = json.loads(FIRST_COMMENT_QUEUE.read_text(encoding="utf-8"))
+        return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_first_comment_queue(tasks: list) -> None:
+    try:
+        FIRST_COMMENT_QUEUE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = FIRST_COMMENT_QUEUE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(tasks[-200:], ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(FIRST_COMMENT_QUEUE)
+    except Exception:
+        pass
+
+
+def _first_comment_queue_enqueue(task: dict) -> None:
+    if not isinstance(task, dict) or not task.get("key") or not task.get("first_comment"):
+        return
+    with _FIRST_COMMENT_QUEUE_LOCK:
+        tasks = _load_first_comment_queue()
+        task["attempts"] = int(task.get("attempts") or 0)
+        tasks = [t for t in tasks if str(t.get("key") or "") != str(task["key"])]
+        tasks.append(task)
+        _save_first_comment_queue(tasks)
+
+
+def _first_comment_queue_due(now: float) -> list:
+    with _FIRST_COMMENT_QUEUE_LOCK:
+        tasks = _load_first_comment_queue()
+    due = [t for t in tasks if float(t.get("due_ts") or 0) <= now]
+    due.sort(key=lambda t: float(t.get("due_ts") or 0))
+    return due
+
+
+def _first_comment_queue_due_count(now: float) -> int:
+    with _FIRST_COMMENT_QUEUE_LOCK:
+        tasks = _load_first_comment_queue()
+    return sum(1 for t in tasks if float(t.get("due_ts") or 0) <= now)
+
+
+def _first_comment_queue_update(key: str, changes: dict | None = None,
+                                remove: bool = False) -> None:
+    with _FIRST_COMMENT_QUEUE_LOCK:
+        tasks = _load_first_comment_queue()
+        out = []
+        for t in tasks:
+            if str(t.get("key") or "") != str(key):
+                out.append(t)
+                continue
+            if remove:
+                continue
+            if changes:
+                t.update(changes)
+            out.append(t)
+        _save_first_comment_queue(out)
+
+
 def _fb_rate_limit_cooldown_minutes(message: str) -> int:
     """按 FB 提示估算冷却时间：提示明确分钟数则加缓冲，否则默认 20 分钟。"""
     text = message or ""
@@ -5202,6 +5264,8 @@ class App:
         self._agent_state_lock = threading.Lock()
         self._metrics_next_at = 0.0
         self._metrics_running = False
+        self._comments_next_at = 0.0
+        self._comments_running = False
         self._page_jobs_next_at = 0.0
         self._page_jobs_running = False
         self._profile_next_at = 0.0
@@ -7411,6 +7475,13 @@ class App:
             self._page_jobs_running = True
             self._spawn_agent_slot("pages", self._agent_page_job_slot_worker, "创建主页")
             active += 1
+        # 自动首评：到期的首评任务（含定时批量帖到点后的首评）统一由独立槽位处理
+        if now >= getattr(self, "_comments_next_at", 0.0) and not getattr(self, "_comments_running", False):
+            self._comments_next_at = now + 30
+            if active < slots and _first_comment_queue_due_count(time.time()) > 0:
+                self._comments_running = True
+                self._spawn_agent_slot("comments", self._agent_comments_slot_worker, "自动首评")
+                active += 1
         # 主页资料巡检已取消：头像在创建主页时处理，不再后台巡检/周期复检
         if active >= slots:
             self.ui(self._update_agent_status)
@@ -8098,6 +8169,162 @@ class App:
             )
         except Exception as exc:
             self.log(f"[工作流] 回传任务结果失败：{exc}")
+
+    def _agent_enqueue_first_comment(self, key: str, post: dict, *,
+                                     account_page_url: str, account_name: str,
+                                     due_ts: float, post_url: str = "") -> None:
+        comment = str(post.get("first_comment") or "").strip()
+        if not comment:
+            return
+        task = {
+            "key": key,
+            "post_id": int(post.get("id") or 0),
+            "account_page_url": account_page_url,
+            "account_name": account_name,
+            "caption": str(post.get("caption") or ""),
+            "first_comment": comment,
+            "marker": self._caption_marker(str(post.get("caption") or "")),
+            "post_url": str(post_url or ""),
+            "due_ts": float(due_ts),
+            "attempts": 0,
+            "created_at": now_text(),
+            "last_error": "",
+        }
+        _first_comment_queue_enqueue(task)
+        if due_ts <= time.time() + 5:
+            self.log(f"[首评] 已加入稍后重试队列（{key}）")
+
+    def _agent_comments_slot_worker(self) -> None:
+        try:
+            self._process_first_comment_queue()
+        except Exception as exc:
+            self.log(f"[首评] 处理自动首评队列异常：{exc}")
+        finally:
+            self._comments_running = False
+            self._comments_next_at = time.time() + 45
+
+    def _process_first_comment_queue(self) -> None:
+        """到期的首评任务：定位帖子永久链接并自动发一条首评；定时帖到点后也会自动处理。"""
+        from playwright.sync_api import sync_playwright
+
+        due = _first_comment_queue_due(time.time())
+        if not due:
+            return
+        cfg = load_config()
+        headless = bool(cfg.get("agent_headless", True))
+        batch = due[:6]
+        self.log(f"[首评] 开始处理待发首评 {len(batch)} 条…")
+        groups: dict[str, list] = {}
+        for task in batch:
+            page_url = str(task.get("account_page_url") or "")
+            key = str(task.get("key") or "")
+            if not page_url or not key:
+                _first_comment_queue_update(key, remove=True)
+                continue
+            groups.setdefault(page_url, []).append(task)
+        if not groups:
+            return
+        with sync_playwright() as p:
+            for page_url, tasks in groups.items():
+                account = self._agent_find_account(page_url)
+                if not account:
+                    for task in tasks:
+                        self.log(f"[首评] 放弃：本机找不到主页环境 {page_url}")
+                        _first_comment_queue_update(str(task.get("key") or ""), remove=True)
+                    continue
+                env_dir = ensure_account_profile(account, create=False)
+                if not Path(env_dir).exists():
+                    for task in tasks:
+                        key = str(task.get("key") or "")
+                        attempts = int(task.get("attempts") or 0) + 1
+                        if attempts >= 6:
+                            _first_comment_queue_update(key, remove=True)
+                        else:
+                            _first_comment_queue_update(key, {
+                                "attempts": attempts,
+                                "due_ts": time.time() + 900,
+                                "last_error": "本机主页浏览器环境不存在",
+                            })
+                    continue
+                ctx = None
+                try:
+                    ctx = launch_fb_context(p, env_dir, account, headless=headless)
+                    for task in tasks:
+                        key = str(task.get("key") or "")
+                        comment = str(task.get("first_comment") or "").strip()
+                        if not comment:
+                            _first_comment_queue_update(key, remove=True)
+                            continue
+                        attempts = int(task.get("attempts") or 0)
+                        found_url = str(task.get("post_url") or "").strip()
+                        tab = None
+                        try:
+                            tab = ctx.new_page()
+                            marker = str(task.get("marker") or "") or self._caption_marker(
+                                str(task.get("caption") or "")
+                            )
+                            if not found_url:
+                                found_url = self._capture_post_url(tab, page_url, marker)
+                            if not found_url:
+                                raise RuntimeError("未能在主页定位到帖子永久链接")
+                            ok = self._fb_post_first_comment(
+                                tab, found_url, comment,
+                                page_url=page_url,
+                                page_name=str(task.get("account_name") or account.get("name") or ""),
+                            )
+                            if ok:
+                                _first_comment_queue_update(key, remove=True)
+                                self.log(
+                                    f"[首评] 已发布首评：{task.get('account_name') or ''} "
+                                    f"{found_url[:100]}"
+                                )
+                            else:
+                                raise RuntimeError("评论输入或提交未成功")
+                        except Exception as exc:
+                            attempts += 1
+                            err = str(exc).splitlines()[0][:180]
+                            if attempts >= 6:
+                                _first_comment_queue_update(key, remove=True)
+                                self.log(
+                                    f"[首评] 多次重试仍未成功，已放弃：{task.get('account_name') or ''}"
+                                    f"（{err}）"
+                                )
+                            else:
+                                delay = 180 * min(attempts, 6)
+                                _first_comment_queue_update(key, {
+                                    "attempts": attempts,
+                                    "due_ts": time.time() + delay,
+                                    "post_url": found_url,
+                                    "last_error": err,
+                                })
+                                self.log(
+                                    f"[首评] 第 {attempts} 次未成功，{delay // 60} 分钟后重试：{err}"
+                                )
+                        finally:
+                            if tab is not None:
+                                try:
+                                    tab.close()
+                                except Exception:
+                                    pass
+                except Exception as exc:
+                    self.log(f"[首评] 打开主页环境处理首评失败：{exc}")
+                    for task in tasks:
+                        key = str(task.get("key") or "")
+                        attempts = int(task.get("attempts") or 0) + 1
+                        if attempts >= 6:
+                            _first_comment_queue_update(key, remove=True)
+                        else:
+                            _first_comment_queue_update(key, {
+                                "attempts": attempts,
+                                "due_ts": time.time() + 600,
+                                "last_error": str(exc)[:180],
+                            })
+                finally:
+                    if ctx is not None:
+                        try:
+                            ctx.close()
+                        except Exception:
+                            pass
 
     def _agent_collect_metrics(self) -> None:
         """批量抓取已发布帖子互动数据：同一主页合并到同一个浏览器会话。"""
@@ -10156,6 +10383,65 @@ class App:
             result[int(p.get("id") or 0)] = str(item.get("publish_at") or "")
         return result
 
+    def _mbs_after_publish_first_comments(self, ctx, batch: dict, posts: list,
+                                          result_sched: dict) -> dict:
+        """批量提交后的首评：立即发布的帖现在定位链接并评论；定时帖入队到发布时刻后自动评论。"""
+        urls: dict = {}
+        page_url = str(batch.get("account_page_url") or "")
+        page_name = str(batch.get("account_name") or "")
+        for p in posts:
+            comment = str(p.get("first_comment") or "").strip()
+            if not comment:
+                continue
+            pid = int(p.get("id") or 0)
+            part = int(p.get("part") or 1)
+            publish_at = str((result_sched or {}).get(pid, "") or "")
+            if publish_at:
+                try:
+                    due = datetime.strptime(publish_at[:19], "%Y-%m-%d %H:%M:%S").replace(
+                        tzinfo=timezone(timedelta(hours=8))
+                    ).timestamp() + 120
+                except Exception:
+                    due = time.time() + 3600
+                self._agent_enqueue_first_comment(
+                    f"post:{pid}", p, account_page_url=page_url, account_name=page_name,
+                    due_ts=due, post_url="",
+                )
+                self.log(f"[批量] EP{part:02d} 为定时发布，首评将在 {publish_at} 后自动发送")
+                continue
+            marker = self._caption_marker(str(p.get("caption") or ""))
+            found_url = ""
+            ok = False
+            tab = None
+            try:
+                tab = ctx.new_page()
+                found_url = self._capture_post_url(tab, page_url, marker)
+                if found_url:
+                    urls[pid] = found_url
+                    self.log(f"[批量] EP{part:02d} 发布成功，开始自动发首评…")
+                    ok = self._fb_post_first_comment(
+                        tab, found_url, comment,
+                        page_url=page_url, page_name=page_name,
+                    )
+                else:
+                    self.log(f"[批量] EP{part:02d} 暂未定位到帖子链接，首评稍后自动重试")
+            except Exception as exc:
+                self.log(f"[批量] EP{part:02d} 自动首评异常（不影响主帖）：{exc}")
+            finally:
+                if tab is not None:
+                    try:
+                        tab.close()
+                    except Exception:
+                        pass
+            if ok:
+                self.log(f"[批量] EP{part:02d} 首评已发布")
+            else:
+                self._agent_enqueue_first_comment(
+                    f"post:{pid}", p, account_page_url=page_url, account_name=page_name,
+                    due_ts=time.time() + 180, post_url=found_url,
+                )
+        return urls
+
     def _agent_execute_batch(self, batch: dict, token: str, headless: bool = False) -> bool:
         from playwright.sync_api import sync_playwright
 
@@ -10205,8 +10491,15 @@ class App:
                 fail_all(f"浏览器启动失败：{exc}")
                 return False
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            immediate_urls: dict = {}
             try:
                 result_sched = self._mbs_publish_batch(ctx, page, batch, posts, videos)
+                try:
+                    immediate_urls = self._mbs_after_publish_first_comments(
+                        ctx, batch, posts, result_sched
+                    )
+                except Exception as exc:
+                    self.log(f"[批量] 自动首评处理异常（不影响主帖）：{exc}")
             except Exception as exc:
                 try:
                     shot_dir = BASE_DIR / ".state" / "screenshots"
@@ -10247,9 +10540,10 @@ class App:
         for p in posts:
             pid = int(p.get("id") or 0)
             publish_at = str((result_sched or {}).get(pid, "") or "")
-            self._agent_report(p, token, True, publish_at=publish_at, batch=True)
+            post_url = str((immediate_urls or {}).get(pid, "") or "")
+            self._agent_report(p, token, True, post_url=post_url, publish_at=publish_at, batch=True)
             try:
-                self._record_agent_post(p, account, video_map.get(pid), "")
+                self._record_agent_post(p, account, video_map.get(pid), post_url)
             except Exception:
                 pass
         self.log(
@@ -10332,6 +10626,29 @@ class App:
                     if marker and not self._verify_post_visible(page, page_url, marker):
                         raise RuntimeError("已点发布，但主页上找不到这条帖子")
                     post_url = self._capture_post_url(page, page_url, marker)
+                # 发布成功后自动发一条首评（带推广短链/APP 下载链接）；首评失败不影响主帖结果
+                if str(post.get("first_comment") or "").strip():
+                    self.log("[工作流] 发布完成，自动发送首评…")
+                    comment_ok = False
+                    try:
+                        comment_ok = self._fb_post_first_comment(
+                            page, post_url, str(post.get("first_comment") or ""),
+                            page_url=page_url,
+                            page_name=str(post.get("account_name") or ""),
+                        )
+                    except Exception as exc:
+                        self.log(f"[工作流] 自动首评异常（不影响主帖）：{exc}")
+                    if comment_ok:
+                        self.log("[工作流] 首评已发布")
+                    else:
+                        self.log("[工作流] 首评未发送成功，稍后自动重试（不影响主帖结果）")
+                        self._agent_enqueue_first_comment(
+                            f"job:{int(job.get('id') or 0)}", post,
+                            account_page_url=page_url,
+                            account_name=str(post.get("account_name") or ""),
+                            due_ts=time.time() + 180,
+                            post_url=post_url,
+                        )
             except Exception as exc:
                 try:
                     shot_dir = BASE_DIR / ".state" / "screenshots"
@@ -14094,6 +14411,28 @@ class App:
                         self.log(f"[FB] 已发布：{post.get('ep_title', '')} EP{ep_no:02d}")
                         if post_url:
                             self.log(f"[FB] 帖子链接：{post_url}")
+                        if str(post.get("first_comment") or "").strip():
+                            self.log("[FB] 发布完成，自动发送首评…")
+                            comment_ok = False
+                            try:
+                                comment_ok = self._fb_post_first_comment(
+                                    page, post_url, str(post.get("first_comment") or ""),
+                                    page_url=account_url,
+                                    page_name=str(post.get("account_name") or ""),
+                                )
+                            except Exception as exc:
+                                self.log(f"[FB] 自动首评异常（不影响主帖）：{exc}")
+                            if comment_ok:
+                                self.log("[FB] 首评已发布")
+                            else:
+                                self.log("[FB] 首评未发送成功，稍后自动重试")
+                                self._agent_enqueue_first_comment(
+                                    f"local:{int(post['id'])}", post,
+                                    account_page_url=account_url,
+                                    account_name=str(post.get("account_name") or ""),
+                                    due_ts=time.time() + 180,
+                                    post_url=post_url,
+                                )
                     except Exception as exc:
                         mark_local_post(int(post["id"]), "failed", str(exc))
                         self.log(f"[FB] 第 {post['id']} 条失败：{exc}")
@@ -14889,6 +15228,358 @@ class App:
             page.wait_for_timeout(1000)
         if self._last_reel_url:
             self.log(f"[FB] 发布后已捕获 Reel 链接：{self._last_reel_url[:120]}")
+
+    def _fb_tag_comment_box(self, page) -> dict:
+        """在当前帖子页标记评论输入框（contenteditable/textarea），返回查找结果。"""
+        try:
+            return page.evaluate(
+                r"""() => {
+                  document.querySelectorAll('[data-wp-comment-box]').forEach(el => el.removeAttribute('data-wp-comment-box'));
+                  const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+                  const vis = (el) => {
+                    if (!el || !el.getBoundingClientRect) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 8 || r.height < 8) return false;
+                    const st = getComputedStyle(el);
+                    return st.visibility !== 'hidden' && st.display !== 'none' && parseFloat(st.opacity || '1') > 0.05;
+                  };
+                  const labelOf = (el) => [
+                    el.getAttribute('aria-label') || '',
+                    el.getAttribute('placeholder') || '',
+                    el.getAttribute('data-placeholder') || '',
+                    el.getAttribute('aria-placeholder') || '',
+                    el.getAttribute('title') || '',
+                  ].filter(Boolean).join(' ');
+                  const sendRe = /^(?:post|comment|reply|send|publish|發佈|发布|留言|送出|提交|評論|评论)$/i;
+                  const scored = [];
+                  const boxes = [...document.querySelectorAll('div[contenteditable="true"],textarea')].filter(vis);
+                  for (const el of boxes) {
+                    if (el.disabled || el.getAttribute('aria-disabled') === 'true' ||
+                        el.getAttribute('aria-readonly') === 'true' ||
+                        el.getAttribute('contenteditable') === 'false') continue;
+                    const label = labelOf(el);
+                    let sc = 0;
+                    if (/comment|留言|評論|评论|reply|回覆|回复/i.test(label)) sc += 10;
+                    let p = el.parentElement, near = false, send = false;
+                    for (let i = 0; i < 6 && p; i++, p = p.parentElement) {
+                      const t = clean(p.innerText || '');
+                      if (!near && t.length <= 600 && /comment|留言|評論|评论/i.test(t)) near = true;
+                      if (!send) {
+                        const btns = [...p.querySelectorAll('button,[role="button"],[role="link"]')].filter(vis);
+                        if (btns.some(b => {
+                          const bt = clean(b.innerText || '') || clean(b.getAttribute('aria-label') || '');
+                          const al = clean(b.getAttribute('aria-label') || '');
+                          return sendRe.test(bt) ||
+                            /post comment|send comment|send message|發表留言|发布评论|送出留言/i.test(bt + ' ' + al);
+                        })) send = true;
+                      }
+                    }
+                    if (near) sc += 5;
+                    if (send) sc += 3;
+                    if ((el.getAttribute('role') || '') === 'textbox') sc += 1;
+                    if (sc >= 5) scored.push({ el, sc });
+                  }
+                  scored.sort((a, b) => b.sc - a.sc);
+                  const box = scored.length ? scored[0].el : null;
+                  if (!box) return { found: false, count: boxes.length };
+                  box.setAttribute('data-wp-comment-box', '1');
+                  return {
+                    found: true,
+                    tag: box.tagName.toLowerCase(),
+                    label: clean(labelOf(box)).slice(0, 100),
+                  };
+                }"""
+            ) or {}
+        except Exception:
+            return {}
+
+    def _fb_open_comment_panel(self, page) -> bool:
+        """Reel 页可能默认收起评论面板：点击评论按钮展开后再找输入框。"""
+        if self._fb_tag_comment_box(page).get("found"):
+            return True
+        try:
+            clicked = bool(page.evaluate(
+                r"""() => {
+                  document.querySelectorAll('[data-wp-open-comment]').forEach(el => el.removeAttribute('data-wp-open-comment'));
+                  const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+                  const vis = (el) => {
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 8 || r.height < 8) return false;
+                    const st = getComputedStyle(el);
+                    return st.visibility !== 'hidden' && st.display !== 'none' && parseFloat(st.opacity || '1') > 0.05;
+                  };
+                  const root = document.querySelector('[role="main"]') || document;
+                  const want = /^(?:comment|comments|comment on this reel|comment on this post|write a comment|add a comment|leave a comment|留言|留言…|留言\.\.\.|留言⋯|寫留言|写留言|評論|评论)$/i;
+                  const nodes = [...root.querySelectorAll('[role="button"],button,[role="link"],a')].filter(vis);
+                  let best = null;
+                  for (const el of nodes) {
+                    const txt = clean(el.innerText || '');
+                    const al = clean(el.getAttribute('aria-label') || '');
+                    const label = txt || al;
+                    const ok = want.test(label) ||
+                      /^(?:comment|comment on this (?:reel|post|video)|write a comment|add a comment)/i.test(al) ||
+                      /^留言|^評論|^评论/.test(txt);
+                    if (!ok) continue;
+                    if (/comments?[,:·\s]+\d|\d+\s+comments?/i.test(label) &&
+                        !/write|add|comment on/i.test(label)) continue;
+                    const r = el.getBoundingClientRect();
+                    const score = (el.tagName === 'BUTTON' ? 3 : 0) +
+                      (r.width >= 24 ? 2 : 0) - (r.top < 0 ? 5 : 0);
+                    if (!best || score > best.score) best = { el, score };
+                  }
+                  if (!best) return false;
+                  best.el.setAttribute('data-wp-open-comment', '1');
+                  return true;
+                }"""
+            ))
+        except Exception:
+            clicked = False
+        if not clicked:
+            return False
+        try:
+            loc = page.locator('[data-wp-open-comment="1"]').first
+            if not self._robust_click(page, loc, timeout=5000):
+                try:
+                    loc.evaluate("el => el.click()")
+                except Exception:
+                    pass
+            page.wait_for_timeout(1800)
+        except Exception:
+            pass
+        try:
+            page.evaluate(
+                "() => document.querySelectorAll('[data-wp-open-comment]')"
+                ".forEach(el => el.removeAttribute('data-wp-open-comment'))"
+            )
+        except Exception:
+            pass
+        return bool(self._fb_tag_comment_box(page).get("found"))
+
+    def _fb_tag_comment_send(self, page) -> bool:
+        """在评论框最近的容器内找发送按钮，标记为 data-wp-comment-send。"""
+        try:
+            return bool(page.evaluate(
+                r"""() => {
+                  document.querySelectorAll('[data-wp-comment-send]').forEach(el => el.removeAttribute('data-wp-comment-send'));
+                  const box = document.querySelector('[data-wp-comment-box="1"]');
+                  if (!box) return false;
+                  const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+                  const vis = (el) => {
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 8 || r.height < 8) return false;
+                    const st = getComputedStyle(el);
+                    return st.visibility !== 'hidden' && st.display !== 'none' && parseFloat(st.opacity || '1') > 0.05;
+                  };
+                  const re = /^(?:post|comment|reply|send|publish|發佈|发布|留言|送出|提交|評論|评论)$/i;
+                  let p = box.parentElement;
+                  for (let i = 0; i < 5 && p; i++, p = p.parentElement) {
+                    const btns = [...p.querySelectorAll('button,[role="button"],[aria-label]')].filter(vis);
+                    for (const b of btns) {
+                      if (b === box || b.contains(box) || box.contains(b)) continue;
+                      if (b.getAttribute('aria-disabled') === 'true' || b.disabled) continue;
+                      const t = clean(b.innerText || '');
+                      const al = clean(b.getAttribute('aria-label') || '');
+                      if (re.test(t || al) ||
+                          /post comment|send comment|send message|發表留言|发布评论|送出留言/i.test(t + ' ' + al)) {
+                        b.setAttribute('data-wp-comment-send', '1');
+                        return true;
+                      }
+                    }
+                  }
+                  return false;
+                }"""
+            ))
+        except Exception:
+            return False
+
+    def _fb_comment_identity_mismatch(self, page, page_name: str) -> str:
+        """评论框若明确标注了留言身份且不是目标主页，返回该身份名；未标注返回空。"""
+        name = (page_name or "").strip()
+        if not name:
+            return ""
+        try:
+            text = page.evaluate(
+                r"""() => {
+                  const box = document.querySelector('[data-wp-comment-box="1"]');
+                  if (!box) return '';
+                  const parts = [];
+                  const push = (v) => { if (v) parts.push(String(v)); };
+                  push(box.getAttribute('aria-label'));
+                  push(box.getAttribute('placeholder'));
+                  push(box.getAttribute('data-placeholder'));
+                  let p = box.parentElement;
+                  for (let i = 0; i < 4 && p; i++, p = p.parentElement) {
+                    push(p.getAttribute && p.getAttribute('aria-label'));
+                    const t = (p.innerText || '').trim();
+                    if (t && t.length <= 260) push(t);
+                  }
+                  return parts.join(' | ');
+                }"""
+            )
+        except Exception:
+            return ""
+        compact = re.sub(r"\s+", " ", str(text or ""))
+        m = re.search(
+            r"(?:Comment as|Commenting as|留言身分|留言身份)\s*[:：]?\s*([^|·\n]{1,60})",
+            compact, re.I,
+        )
+        if not m:
+            return ""
+        actor = _clean_fb_name(m.group(1)).strip()
+        if not actor:
+            return ""
+        ak, nk = _fb_name_key(actor), _fb_name_key(name)
+        if not ak or not nk:
+            return ""
+        if nk in ak or ak in nk:
+            return ""
+        return actor
+
+    def _fb_post_first_comment(self, page, post_url: str, comment: str,
+                               page_url: str = "", page_name: str = "",
+                               allow_switch: bool = True) -> bool:
+        """在指定帖子下发首评：打开发布后的永久链接，定位评论框并提交。"""
+        text = str(comment or "").strip()
+        if not text:
+            return False
+        target = str(post_url or "").strip()
+        if not target:
+            try:
+                target = permalink_of(page.url or "")
+            except Exception:
+                target = ""
+        if not target:
+            self.log("[首评] 未取得帖子永久链接，无法定位首评位置")
+            return False
+        try:
+            page.goto(fb_english_url(target), wait_until="domcontentloaded", timeout=60000)
+        except Exception as exc:
+            self.log(f"[首评] 打开帖子页失败：{exc}")
+            return False
+        try:
+            page.wait_for_selector('video, [role="main"]', timeout=12000)
+        except Exception:
+            pass
+        page.wait_for_timeout(2200)
+        auth = self._fb_auth_problem(page)
+        if auth:
+            self.log(f"[首评] 帖子页登录态异常：{auth}")
+            return False
+
+        def find_box():
+            for _ in range(2):
+                info = self._fb_tag_comment_box(page)
+                if info.get("found"):
+                    loc = page.locator('[data-wp-comment-box="1"]').first
+                    try:
+                        if loc.count() and loc.is_visible():
+                            return loc
+                    except Exception:
+                        pass
+                if self._fb_open_comment_panel(page):
+                    info = self._fb_tag_comment_box(page)
+                    if info.get("found"):
+                        loc = page.locator('[data-wp-comment-box="1"]').first
+                        try:
+                            if loc.count() and loc.is_visible():
+                                return loc
+                        except Exception:
+                            pass
+                page.wait_for_timeout(1200)
+            return None
+
+        box = find_box()
+        if box is None:
+            self.log("[首评] 未找到评论输入框，稍后重试")
+            return False
+        mismatch = self._fb_comment_identity_mismatch(page, page_name)
+        if mismatch and allow_switch and page_url and page_name:
+            self.log(f"[首评] 当前留言身份是「{mismatch}」，切换为主页「{page_name}」后重试")
+            if self._try_switch_to_page(page, page_url, page_name):
+                try:
+                    page.goto(fb_english_url(target), wait_until="domcontentloaded", timeout=60000)
+                    page.wait_for_timeout(2500)
+                except Exception:
+                    pass
+                box = find_box()
+                mismatch = self._fb_comment_identity_mismatch(page, page_name) if box is not None else "未找到评论框"
+            else:
+                self.log("[首评] 无法切换主页身份，放弃本次首评避免用个人号留言")
+                return False
+        if box is None or mismatch:
+            self.log(f"[首评] 评论身份仍不正确：{mismatch or '未找到评论框'}")
+            return False
+        # 已存在同样评论时不重复发送（弱校验，仅用于避免重试造成重复）
+        try:
+            first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+            body_now = re.sub(r"\s+", " ", page.inner_text("body") or "")
+            probe = re.sub(r"\s+", " ", first_line)[:48]
+            if len(probe) >= 12 and probe in body_now:
+                self.log("[首评] 页面已存在相同首评，跳过重复发送")
+                return True
+        except Exception:
+            pass
+        try:
+            box.scroll_into_view_if_needed(timeout=5000)
+        except Exception:
+            pass
+        try:
+            box.click(timeout=10000)
+            page.wait_for_timeout(350)
+            page.keyboard.press("Control+A")
+            page.keyboard.press("Backspace")
+            lines = text.splitlines()
+            for idx, line in enumerate(lines):
+                if line:
+                    page.keyboard.insert_text(line)
+                if idx < len(lines) - 1:
+                    page.keyboard.press("Shift+Enter")
+            page.wait_for_timeout(700)
+        except Exception as exc:
+            self.log(f"[首评] 输入评论失败：{exc}")
+            return False
+        sent = False
+        if self._fb_tag_comment_send(page):
+            try:
+                send = page.locator('[data-wp-comment-send="1"]').first
+                if send.count() and send.is_visible() and self._is_enabled(send):
+                    send.click(timeout=6000)
+                    sent = True
+            except Exception:
+                try:
+                    page.locator('[data-wp-comment-send="1"]').first.evaluate("el => el.click()")
+                    sent = True
+                except Exception:
+                    pass
+        if not sent:
+            try:
+                page.keyboard.press("Enter")
+                sent = True
+            except Exception as exc:
+                self.log(f"[首评] 发送评论失败：{exc}")
+                return False
+        page.wait_for_timeout(1800)
+        try:
+            body_after = re.sub(r"\s+", " ", page.inner_text("body") or "")
+        except Exception:
+            body_after = ""
+        low_after = body_after.lower()
+        for err in (
+            "comment couldn't be posted", "comment could not be posted",
+            "unable to post comment", "something went wrong",
+            "留言失敗", "留言失败", "無法留言", "无法留言",
+        ):
+            if err in low_after:
+                self.log(f"[首评] Facebook 提示评论失败：{err}")
+                return False
+        try:
+            box_text = re.sub(r"\s+", " ", box.inner_text() or "").strip()
+        except Exception:
+            box_text = ""
+        if box_text and len(box_text) >= min(12, len(text)):
+            self.log("[首评] 评论仍停留在输入框，可能未提交成功")
+            return False
+        return True
 
     @staticmethod
     def _marker_in_text(marker: str, text: str) -> bool:
