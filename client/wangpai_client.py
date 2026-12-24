@@ -70,7 +70,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-24.48"
+CLIENT_VERSION = "2026-12-24.49"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -5829,12 +5829,15 @@ class App:
         ttk.Button(auto_row, text="保存自动设置", command=self.save_auto_select_settings).pack(
             side="left", padx=4
         )
-        self.btn_auto_run = ttk.Button(auto_row, text="立即选剧", command=self.start_auto_select_manual)
-        self.btn_auto_run.pack(side="left", padx=4)
+        # 操作按钮单独放一行，避免窗口宽度较窄时被右侧裁掉看不到
+        auto_actions = ttk.Frame(auto)
+        auto_actions.pack(fill="x", padx=8, pady=(4, 2))
+        self.btn_auto_run = ttk.Button(auto_actions, text="立即选剧", command=self.start_auto_select_manual)
+        self.btn_auto_run.pack(side="left", padx=(0, 8))
         self.btn_sync_links = ttk.Button(
-            auto_row, text="同步我的王牌链接", command=self.start_sync_my_links
+            auto_actions, text="同步我的王牌链接", command=self.start_sync_my_links
         )
-        self.btn_sync_links.pack(side="left", padx=4)
+        self.btn_sync_links.pack(side="left", padx=(0, 8))
         self.auto_progress_var = tk.StringVar(value="")
         ttk.Label(auto, textvariable=self.auto_progress_var, foreground="#2f6f4f").pack(
             anchor="w", padx=10, pady=(0, 6)
