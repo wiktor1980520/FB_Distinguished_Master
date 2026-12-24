@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.40"
+CLIENT_VERSION = "2026-12-22.41"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -1645,13 +1645,23 @@ MBS_LINK_SELECTORS = [
 
 MBS_JS_ROWS = r"""(scr) => {
     const S = e => (e.textContent || '').replace(/\s+/g, ' ').trim();
-    const vis = e => { const r = e.getBoundingClientRect();
-                       return r.width > 0 && r.height > 0; };
+    const vis = e => {
+        if (!e || !e.getBoundingClientRect) return false;
+        const r = e.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        const st = getComputedStyle(e);
+        return st.visibility !== 'hidden' && st.display !== 'none' &&
+               parseFloat(st.opacity || '1') > 0.05;
+    };
     const NOW = ['立即发布', 'Publish now', 'Publish Now', '马上发布'];
     const SCHED = ['发定时帖', '定时发布', '排期发布', 'Schedule', 'Schedule post', 'Schedule Post'];
     const DRAFT = ['存为草稿', '保存草稿', 'Save as draft', 'Save draft'];
     const isNow = t => NOW.indexOf(t) >= 0;
     const isSched = t => SCHED.some(x => t === x || t.indexOf(x) === 0);
+    // 已设置定时的行，行头会变成时间/日期文本；必须同样认作行头，
+    // 否则设置完一行后该行从结果里消失，后续行索引整体前移导致错行。
+    const isClock = t =>
+        /(?:\d{1,2}:\d{2}\s*(?:AM|PM)?)|(?:\d{1,2}\s*月\s*\d{1,2}\s*日)|(?:\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)|(?:已排期|已排定|已定时|Scheduled|Rescheduled)/i.test(t);
     const popups = [];
     for (const e of document.querySelectorAll('div')) {
         const r = e.getBoundingClientRect();
@@ -1662,23 +1672,32 @@ MBS_JS_ROWS = r"""(scr) => {
         if (has(isNow) && has(isSched) && has(isDraft)) popups.push(e);
     }
     const inPopup = el => popups.some(p => p.contains(el));
+    const boxes = [...document.querySelectorAll('div[contenteditable="true"]')]
+        .filter(e => vis(e) && !inPopup(e));
     const out = [];
-    for (const e of document.querySelectorAll('div,span,button')) {
-        if (!vis(e)) continue;
-        if ([...e.children].some(c => S(c).length > 0)) continue;
-        const t = S(e);
-        if (!isNow(t) && !isSched(t)) continue;
-        if (inPopup(e)) continue;
-        let row = null, p = e;
+    const used = [];
+    for (const box of boxes) {
+        let p = box, row = null, head = null;
         for (let k = 0; k < 14 && p; k++) {
             p = p.parentElement;
             if (!p || p.tagName === 'BODY' || p.tagName === 'HTML') break;
-            if (p.querySelector('div[contenteditable="true"]')) { row = p; break; }
+            const inner = [...p.querySelectorAll('div[contenteditable="true"]')].filter(vis);
+            if (inner.length > 1) break;  // 已跨到多行容器，停止向上
+            const leaves = [...p.querySelectorAll('div,span,button')].filter(
+                x => vis(x) && x.childElementCount === 0);
+            const hit = leaves.find(x => {
+                const t = S(x);
+                if (!t || t.length > 40) return false;
+                return isNow(t) || isSched(t) || isClock(t);
+            });
+            if (hit) { row = p; head = hit; break; }
         }
-        if (!row) continue;
-        const hasTime = s => /月\d{1,2}日|\d{1,2}:\d{2}|\d{4}\/\d{1,2}\/\d{1,2}/.test(s);
+        if (!row || !head) continue;
+        if (used.indexOf(row) >= 0) continue;
+        used.push(row);
+        const hasTime = s => /月\d{1,2}日|\d{1,2}:\d{2}|\d{4}\/\d{1,2}\/\d{1,2}|\d{1,2}\/\d{1,2}\/\d{4}/.test(s);
         let rt = S(row).slice(0, 1500);
-        let up = e;
+        let up = head;
         for (let k = 0; k < 6 && up; k++) {
             up = up.parentElement;
             if (!up) break;
@@ -1687,16 +1706,24 @@ MBS_JS_ROWS = r"""(scr) => {
             if (up === row) break;
         }
         if (out.length === scr) {
-            try { e.scrollIntoView({block: 'center'}); } catch (err) {}
+            try { head.scrollIntoView({block: 'center'}); } catch (err) {}
         }
-        const r = e.getBoundingClientRect();
-        out.push({x: r.x + r.width / 2, y: r.y + r.height / 2, text: t, rowText: rt});
+        const r = head.getBoundingClientRect();
+        out.push({x: r.x + r.width / 2, y: r.y + r.height / 2, text: S(head), rowText: rt});
     }
     return out;
 }"""
 
 MBS_JS_POPUP_TAB = r"""() => {
-    const vis = e => e.getBoundingClientRect().width > 0;
+    const vis = e => {
+        if (!e || !e.getBoundingClientRect) return false;
+        const r = e.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        if (r.bottom < -20 || r.top > window.innerHeight + 20) return false;
+        const st = getComputedStyle(e);
+        return st.visibility !== 'hidden' && st.display !== 'none' &&
+               parseFloat(st.opacity || '1') > 0.05;
+    };
     const txt = e => (e.innerText || '').trim();
     const nows = ['立即发布', 'Publish now', 'Publish Now'];
     const scheds = ['发定时帖', '定时发布', 'Schedule', 'Schedule post'];
@@ -9455,24 +9482,53 @@ class App:
             return []
 
     def _mbs_row_matches_dt(self, row_text: str, dt: datetime) -> bool:
-        t = (row_text or "").replace("\u00a0", " ")
-        y, mo, d, h = dt.year, dt.month, dt.day, dt.hour
-        day_pats = [
-            f"{mo}月{d}日",
-            f"{mo}月{d:02d}日",
-            f"{y}/{mo:02d}/{d:02d}",
-            f"{y}/{mo}/{d}",
-            f"{y}-{mo:02d}-{d:02d}",
-            f"{mo:02d}/{d:02d}",
-        ]
-        if not any(p in t for p in day_pats):
+        """回读校验：行内日期/小时是否等于目标时间；兼容 24 小时制、AM/PM、多种日期写法。"""
+        t = (row_text or "").replace("\u00a0", " ").replace("\u202f", " ")
+        if not t:
             return False
-        hour_pats = [
-            f"{h:02d}:00", f"{h}:00", f"{h:02d}点", f"{h}点",
-        ]
+        y, mo, d, h = dt.year, dt.month, dt.day, dt.hour
+        date_ok = False
+        for m in re.finditer(r"(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})", t):
+            if (int(m.group(1)), int(m.group(2)), int(m.group(3))) == (y, mo, d):
+                date_ok = True
+                break
+        if not date_ok:
+            for m in re.finditer(r"(?<!\d)(\d{1,2})/(\d{1,2})/(\d{4})", t):
+                if (int(m.group(1)), int(m.group(2)), int(m.group(3))) == (mo, d, y):
+                    date_ok = True
+                    break
+        if not date_ok:
+            for m in re.finditer(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日", t):
+                if (int(m.group(1)), int(m.group(2))) == (mo, d):
+                    date_ok = True
+                    break
+        if not date_ok:
+            for m in re.finditer(r"(?<![\d/:])(\d{1,2})/(\d{1,2})(?![\d/])", t):
+                if (int(m.group(1)), int(m.group(2))) == (mo, d):
+                    date_ok = True
+                    break
+        if not date_ok:
+            return False
         h12 = h % 12 or 12
-        hour_pats.extend([f"{h12}:00", f"{h12:02d}:00", f"{h12}点"])
-        return any(p in t for p in hour_pats)
+        mark = ""
+        if re.search(r"PM|pm|下午", t):
+            mark = "PM"
+        elif re.search(r"AM|am|上午", t):
+            mark = "AM"
+        for m in re.finditer(r"(?<!\d)(\d{1,2}):(\d{2})", t):
+            hh, mm = int(m.group(1)), int(m.group(2))
+            if mm != 0:
+                continue
+            if mark == "PM" and hh < 12:
+                hh += 12
+            elif mark == "AM" and hh == 12:
+                hh = 0
+            if mark:
+                if hh == h:
+                    return True
+            elif hh == h or (h >= 13 and hh == h12):
+                return True
+        return False
 
     @staticmethod
     def _mbs_accept_cookies(page) -> None:
@@ -10077,45 +10133,61 @@ class App:
         except Exception:
             pass
 
+    def _mbs_find_schedule_inputs(self, page):
+        """在当前打开的定时弹窗里找可见的日期/小时输入框。"""
+        def pick(selectors):
+            for sel in selectors:
+                try:
+                    loc = page.locator(sel)
+                    total = min(loc.count(), 4)
+                except Exception:
+                    continue
+                for i in range(total):
+                    try:
+                        it = loc.nth(i)
+                        if it.is_visible():
+                            return it
+                    except Exception:
+                        continue
+            return None
+
+        date_in = pick((
+            'input[placeholder*="年"]', 'input[placeholder*="year" i]',
+            'input[aria-label*="日期"]', 'input[aria-label*="date" i]',
+            'input[type="date"]',
+        ))
+        hour_in = pick((
+            'input[aria-label="小时"]', 'input[aria-label*="小时"]',
+            'input[aria-label*="Hour" i]', 'input[aria-label*="时间" i]',
+            'input[aria-label*="Time" i]', 'input[placeholder*="小时"]',
+            'input[placeholder*="hour" i]',
+        ))
+        return date_in, hour_in
+
     def _mbs_set_row_schedule(self, page, row_idx: int, dt: datetime, log) -> bool:
         date_txt = f"{dt.year}/{dt.month:02d}/{dt.day:02d}"
+        iso_txt = f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}"
         hour_txt = f"{dt.hour:02d}"
         minute_txt = f"{dt.minute:02d}"
-        date_in = None
-        hour_in = None
-        for sel in (
-            'input[placeholder*="年"]', 'input[placeholder*="year" i]',
-            'input[type="date"]',
-        ):
-            try:
-                loc = page.locator(sel).first
-                if loc.count() > 0:
-                    date_in = loc
-                    break
-            except Exception:
-                continue
-        for sel in (
-            'input[aria-label="小时"]', 'input[aria-label*="Hour" i]',
-            'input[aria-label*="时间" i]', 'input[aria-label*="Time" i]',
-        ):
-            try:
-                loc = page.locator(sel).first
-                if loc.count() > 0:
-                    hour_in = loc
-                    break
-            except Exception:
-                continue
-        if date_in is None or hour_in is None:
-            log(f"[批量] 未找到定时日期/小时输入框（第 {row_idx + 1} 行）")
-            return False
-        for attempt in range(2):
+        for attempt in range(3):
             if attempt:
-                log(f"[批量] 第 {row_idx + 1} 行定时未生效，重试一次…")
+                log(f"[批量] 第 {row_idx + 1} 行定时未生效，重试（{attempt + 1}/3）…")
                 self._mbs_esc_panel(page)
+                page.wait_for_timeout(600)
             rows = self._mbs_rows(page, row_idx)
-            if row_idx >= len(rows) or not self._mbs_is_immediate_text(rows[row_idx].get("text", "")):
+            if row_idx >= len(rows):
+                page.wait_for_timeout(700)
+                rows = self._mbs_rows(page, row_idx)
+            if row_idx >= len(rows):
+                log(f"[批量] 第 {row_idx + 1} 行未找到（当前识别 {len(rows)} 行）")
                 return False
             head = rows[row_idx]
+            head_txt = str(head.get("text") or "")
+            head_rt = str(head.get("rowText") or "")
+            # 上一轮可能已设置成功但回读时机过早，这里先认已生效，避免重复设置导致错行
+            if not self._mbs_is_immediate_text(head_txt) and self._mbs_row_matches_dt(head_rt, dt):
+                log(f"[批量] 第 {row_idx + 1} 行定时已是 {dt.strftime('%m-%d %H:00')}")
+                return True
             try:
                 page.mouse.click(float(head["x"]), float(head["y"]))
             except Exception:
@@ -10131,29 +10203,51 @@ class App:
                     break
                 page.wait_for_timeout(400)
             if not tab:
+                # 可能上一次弹窗未关，先关掉再点一次行头
                 self._mbs_esc_panel(page)
+                page.wait_for_timeout(300)
+                try:
+                    page.mouse.click(float(head["x"]), float(head["y"]))
+                except Exception:
+                    continue
+                deadline = time.time() + 4
+                while time.time() < deadline:
+                    try:
+                        tab = page.evaluate(MBS_JS_POPUP_TAB)
+                    except Exception:
+                        tab = None
+                    if tab:
+                        break
+                    page.wait_for_timeout(400)
+            if not tab:
+                log(f"[批量] 第 {row_idx + 1} 行未出现定时菜单")
                 continue
             try:
                 page.mouse.click(float(tab["x"]), float(tab["y"]))
             except Exception:
                 continue
-            ready = False
-            deadline = time.time() + 8
+            date_in = None
+            hour_in = None
+            deadline = time.time() + 10
             while time.time() < deadline:
-                try:
-                    if date_in.count() > 0 and date_in.is_visible():
-                        ready = True
-                        break
-                except Exception:
-                    pass
+                date_in, hour_in = self._mbs_find_schedule_inputs(page)
+                if date_in is not None and hour_in is not None:
+                    break
+                date_in = hour_in = None
                 page.wait_for_timeout(400)
-            if not ready:
+            if date_in is None or hour_in is None:
+                log(f"[批量] 第 {row_idx + 1} 行定时弹窗未出现日期/小时输入框")
                 self._mbs_esc_panel(page)
                 continue
             try:
+                date_type = ""
+                try:
+                    date_type = str(date_in.get_attribute("type") or "").lower()
+                except Exception:
+                    date_type = ""
                 self._mbs_mouse_click_locator(page, date_in)
                 page.keyboard.press("Control+a")
-                page.keyboard.type(date_txt)
+                page.keyboard.type(iso_txt if date_type == "date" else date_txt)
                 page.keyboard.press("Tab")
                 self._mbs_mouse_click_locator(page, hour_in)
                 page.keyboard.press("Control+a")
@@ -10372,9 +10466,10 @@ class App:
             ok = self._mbs_set_row_schedule(mbs_page, idx, item["dt"], log)
             if not ok:
                 rows = self._mbs_rows(mbs_page, idx)
-                rt = rows[idx].get("rowText") if idx < len(rows) else ""
-                if not (idx < len(rows) and self._mbs_scheduled_text(rows[idx].get("text", ""))
-                        and self._mbs_row_matches_dt(str(rt or ""), item["dt"])):
+                txt = str(rows[idx].get("text") or "") if idx < len(rows) else ""
+                rt = str(rows[idx].get("rowText") or "") if idx < len(rows) else ""
+                if not (idx < len(rows) and not self._mbs_is_immediate_text(txt)
+                        and self._mbs_row_matches_dt(rt, item["dt"])):
                     raise RuntimeError(f"第 {idx + 1} 行定时设置失败")
         self._mbs_verify_schedule(mbs_page, plan, log)
         self._mbs_publish(mbs_page, log)
