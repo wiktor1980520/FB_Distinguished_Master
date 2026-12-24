@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.41"
+CLIENT_VERSION = "2026-12-22.42"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -8291,7 +8291,9 @@ class App:
                                 str(task.get("caption") or "")
                             )
                             if not found_url:
-                                found_url = self._capture_post_url(tab, page_url, marker)
+                                found_url = self._capture_post_url(
+                                    tab, page_url, marker, attempts=2, wait_ms=15000
+                                )
                             if not found_url:
                                 raise RuntimeError("未能在主页定位到帖子永久链接")
                             ok = self._fb_post_first_comment(
@@ -10510,9 +10512,13 @@ class App:
             tab = None
             try:
                 tab = ctx.new_page()
-                found_url = self._capture_post_url(tab, page_url, marker)
+                # 批量提交后主页列表有刷新延迟，等待并多次重试，失败才兜底取最新一条
+                found_url = self._capture_post_url(
+                    tab, page_url, marker, attempts=3, wait_ms=12000, allow_latest=True
+                )
                 if found_url:
                     urls[pid] = found_url
+                    self.log(f"[批量] EP{part:02d} 已定位帖子链接：{found_url[:110]}")
                     self.log(f"[批量] EP{part:02d} 发布成功，开始自动发首评…")
                     ok = self._fb_post_first_comment(
                         tab, found_url, comment,
@@ -14578,8 +14584,14 @@ class App:
         return False
 
     @staticmethod
-    def _capture_post_url(page, account_url: str, marker: str = "") -> str:
-        """发布后抓取这条帖子自己的链接；抓不到就返回空。"""
+    def _capture_post_url(page, account_url: str, marker: str = "",
+                          attempts: int = 1, wait_ms: int = 0,
+                          allow_latest: bool = False) -> str:
+        """发布后抓取这条帖子自己的链接；抓不到返回空。
+
+        批量发布后主页列表存在刷新延迟，可用 attempts/wait_ms 递增等待重试；
+        allow_latest=True 时标记匹配全部失败后兜底取页面上最新的帖子链接。
+        """
         if not account_url:
             return ""
         # 发布完成后若已停在帖子详情页，直接取当前地址
@@ -14599,55 +14611,92 @@ class App:
         reels_path = account_url.rstrip("/") + "/reels/"
         if reels_path not in targets:
             targets.append(reels_path)
-        for target in targets:
-            try:
-                page.goto(fb_english_url(target), wait_until="domcontentloaded", timeout=60000)
-                page.wait_for_timeout(4500)
-                for _ in range(3):
-                    page.mouse.wheel(0, 1400)
-                    page.wait_for_timeout(1200)
-                href = page.evaluate(
-                    """([sels, marker]) => {
-                      const clean = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
-                      const ok = (a) => a && a.href && !a.href.includes('/comments/') &&
-                        !a.href.includes('/reels/create');
-                      const toks = String(marker || '').split('|').map(clean).filter(Boolean);
-                      const m = toks.join(' ');
-                      const hit = (txt) => {
-                        const t = clean(txt);
-                        if (!toks.length) return false;
-                        return toks.every((x) => t.includes(x));
-                      };
-                      const arts = [...document.querySelectorAll('div[role="article"]')];
-                      for (const art of arts) {
-                        if (toks.length && !hit((art.innerText || '') + ' ' + (art.getAttribute('aria-label') || ''))) continue;
-                        for (const a of art.querySelectorAll(sels)) {
-                          if (ok(a)) return a.href.split('&__cft__')[0];
-                        }
-                      }
-                      // 新版主页/Reels 宫格卡片不一定用 role=article，沿链接向上找卡片文本
-                      if (toks.length) {
-                        for (const a of document.querySelectorAll(sels)) {
-                          if (!ok(a)) continue;
-                          let p = a, txt = '';
-                          for (let i = 0; i < 4 && p; i++, p = p.parentElement) {
-                            txt += ' ' + (p.innerText || '') + ' ' + (p.getAttribute('aria-label') || '');
+        for attempt in range(max(1, int(attempts or 1))):
+            if attempt and wait_ms:
+                try:
+                    page.wait_for_timeout(int(wait_ms) * attempt)
+                except Exception:
+                    pass
+                try:
+                    current = permalink_of(page.url or "")
+                    if current and (not marker or App._marker_in_text(marker, page.inner_text("body"))):
+                        return current
+                except Exception:
+                    pass
+            for target in targets:
+                try:
+                    page.goto(fb_english_url(target), wait_until="domcontentloaded", timeout=60000)
+                    page.wait_for_timeout(4500)
+                    for _ in range(3):
+                        page.mouse.wheel(0, 1400)
+                        page.wait_for_timeout(1200)
+                    href = page.evaluate(
+                        """([sels, marker, allowLatest]) => {
+                          const clean = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+                          const norm = (s) => clean(s).toLowerCase();
+                          const ok = (a) => a && a.href && !a.href.includes('/comments/') &&
+                            !a.href.includes('/reels/create');
+                          const toks = String(marker || '').split('|').map(clean).filter(Boolean);
+                          const strictHit = (txt) => {
+                            if (!toks.length) return true;
+                            const t = norm(txt);
+                            return toks.every((x) => t.includes(norm(x)));
+                          };
+                          // 主页宫格卡片会截断文案，允许只命中集数标记
+                          const looseHit = (txt) => {
+                            if (!toks.length) return false;
+                            const t = norm(txt);
+                            const first = norm(toks[0]);
+                            if (!first) return false;
+                            if (t.includes(first)) return true;
+                            const m = /^ep0*(\\d+)$/.exec(first);
+                            if (m) {
+                              return new RegExp('ep\\\\s*0*' + parseInt(m[1], 10) + '(?!\\\\d)').test(t);
+                            }
+                            return false;
+                          };
+                          const pickFrom = (root, hit) => {
+                            for (const a of root.querySelectorAll(sels)) {
+                              if (!ok(a)) continue;
+                              let p = a, txt = '';
+                              for (let i = 0; i < 4 && p; i++, p = p.parentElement) {
+                                txt += ' ' + (p.innerText || '') + ' ' + (p.getAttribute('aria-label') || '');
+                              }
+                              if (hit(txt)) return a.href.split('&__cft__')[0];
+                            }
+                            return '';
+                          };
+                          const arts = [...document.querySelectorAll('div[role="article"]')];
+                          for (const art of arts) {
+                            const txt = (art.innerText || '') + ' ' + (art.getAttribute('aria-label') || '');
+                            if (!strictHit(txt)) continue;
+                            const got = pickFrom(art, () => true);
+                            if (got) return got;
                           }
-                          if (hit(txt)) return a.href.split('&__cft__')[0];
-                        }
-                        return '';
-                      }
-                      for (const a of document.querySelectorAll(sels)) {
-                        if (ok(a)) return a.href.split('&__cft__')[0];
-                      }
-                      return '';
-                    }""",
-                    [sels, marker],
-                )
-                if isinstance(href, str) and href.startswith("http"):
-                    return href
-            except Exception:
-                continue
+                          for (const art of arts) {
+                            const txt = (art.innerText || '') + ' ' + (art.getAttribute('aria-label') || '');
+                            if (!looseHit(txt)) continue;
+                            const got = pickFrom(art, () => true);
+                            if (got) return got;
+                          }
+                          if (toks.length) {
+                            const got = pickFrom(document, looseHit);
+                            if (got) return got;
+                          }
+                          if (allowLatest) {
+                            for (const a of document.querySelectorAll(sels)) {
+                              if (!ok(a)) continue;
+                              return a.href.split('&__cft__')[0];
+                            }
+                          }
+                          return '';
+                        }""",
+                        [sels, marker, bool(allow_latest)],
+                    )
+                    if isinstance(href, str) and href.startswith("http"):
+                        return href
+                except Exception:
+                    continue
         return ""
 
     def _find_composer(self, page):
