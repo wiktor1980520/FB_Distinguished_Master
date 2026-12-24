@@ -70,7 +70,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.44"
+CLIENT_VERSION = "2026-12-22.45"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -82,6 +82,8 @@ LOCAL_DRAMA_DIR = BASE_DIR / "local_dramas"  # 自制剧监控根目录
 LOCAL_IMPORT_STATE = BASE_DIR / ".state" / "local_import.json"
 # 服务端只识别 ep<数字>.<视频扩展名> 作为分集，本地目录必须遵循同样命名
 LOCAL_DRAMA_VIDEO_RE = re.compile(r"^ep0*(\d+)\.(mp4|mov|webm|m4v)$", re.I)
+# 本地剧 info.json 可选语言（与后台主页语言分类一致）
+LOCAL_DRAMA_LANGUAGES = ("英语", "繁体中文", "中文", "阿拉伯语", "日语", "西班牙语", "韩语", "泰语")
 FIRST_COMMENT_QUEUE = BASE_DIR / ".state" / "first_comments.json"
 _FIRST_COMMENT_QUEUE_LOCK = threading.Lock()
 PROFILE_CACHE = BASE_DIR / ".state" / "profile.json"
@@ -5872,6 +5874,9 @@ class App:
         ttk.Button(bar, text="扫描本地自制剧", command=self._scan_local_dramas_clicked).pack(
             side="left", padx=4
         )
+        ttk.Button(bar, text="编辑本地剧信息", command=self._edit_local_drama_info).pack(
+            side="left", padx=4
+        )
         ttk.Button(bar, text="打开自制剧目录", command=self._open_local_drama_dir).pack(
             side="left", padx=4
         )
@@ -6299,6 +6304,11 @@ class App:
                 except Exception as exc:
                     self.log(f"[本地剧] {drama} info.json 解析失败：{exc}")
             title = str(info.get("title") or "").strip() or drama
+            if not info and rec.get("status") != "done":
+                self.log(
+                    f"[本地剧] {drama} 没有 info.json，将用目录名作为标题；"
+                    "建议在上传页点「编辑本地剧信息」补全语言等信息"
+                )
             upstream = str(info.get("upstream") or "").strip() or "自制"
             language = str(info.get("language") or "").strip()
             series = str(info.get("series") or "").strip()
@@ -6402,6 +6412,217 @@ class App:
             self.log(f"[本地剧] 扫描完成：本次入库 {count} 部")
 
         self._run("扫描本地自制剧", task)
+
+    def _edit_local_drama_info(self) -> None:
+        """可视化编辑某部本地自制剧的 info.json，避免运营手写 JSON。"""
+        from tkinter import simpledialog
+
+        root_dir = self._local_drama_root()
+        try:
+            root_dir.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            messagebox.showerror("本地剧信息", f"无法创建目录：{exc}")
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("本地剧信息 · 生成 info.json")
+        win.transient(self.root)
+        win.geometry("640x600")
+        win.resizable(False, True)
+
+        dir_var = tk.StringVar()
+        title_var = tk.StringVar()
+        lang_var = tk.StringVar()
+        series_var = tk.StringVar()
+        share_var = tk.StringVar()
+        promo_var = tk.StringVar()
+        app_var = tk.StringVar()
+
+        def drama_dirs() -> list:
+            try:
+                names = [p.name for p in root_dir.iterdir() if p.is_dir()]
+            except Exception:
+                names = []
+            return sorted(n for n in names if not n.startswith("."))
+
+        def resolve_dir() -> Path | None:
+            raw = dir_var.get().strip().strip('"')
+            if not raw:
+                messagebox.showwarning("本地剧信息", "请先选择或填写剧目录。", parent=win)
+                return None
+            path = Path(raw)
+            if not path.is_absolute():
+                path = root_dir / raw
+            return path
+
+        def apply_data(data: dict) -> None:
+            title_var.set(str(data.get("title") or ""))
+            lang_var.set(_normalize_drama_language(str(data.get("language") or "")) or
+                         str(data.get("language") or ""))
+            series_var.set(str(data.get("series") or ""))
+            share_var.set("" if data.get("share") in (None, "") else str(data.get("share")))
+            promo_var.set(str(data.get("promo") or ""))
+            app_var.set(str(data.get("app") or ""))
+            copy_text.delete("1.0", "end")
+            if data.get("copy"):
+                copy_text.insert("1.0", str(data.get("copy")))
+
+        def load_info(quiet: bool = False) -> None:
+            path = resolve_dir()
+            if path is None:
+                return
+            if not path.is_dir():
+                if not quiet:
+                    messagebox.showwarning("本地剧信息", f"目录不存在：{path}", parent=win)
+                return
+            data = {}
+            info_path = path / "info.json"
+            if info_path.is_file():
+                try:
+                    loaded = json.loads(info_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except Exception as exc:
+                    messagebox.showerror("本地剧信息", f"info.json 解析失败：{exc}", parent=win)
+                    return
+            apply_data(data)
+            if not title_var.get().strip():
+                title_var.set(path.name)
+            if not quiet:
+                self.log(f"[本地剧] 已读取 {info_path}")
+
+        def new_drama_dir() -> None:
+            name = simpledialog.askstring(
+                "新建剧目录", "目录名（建议英文/数字，例如 velvet_hills）：", parent=win
+            )
+            if not name:
+                return
+            name = name.strip()
+            if not name or "/" in name or "\\" in name or ".." in name:
+                messagebox.showwarning("新建剧目录", "目录名不合法。", parent=win)
+                return
+            target = root_dir / name
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+            except Exception as exc:
+                messagebox.showerror("新建剧目录", f"创建失败：{exc}", parent=win)
+                return
+            dir_box["values"] = drama_dirs()
+            dir_var.set(name)
+            title_var.set(name)
+            lang_var.set("")
+            self.log(f"[本地剧] 已创建目录 {target}，请放入 ep01.mp4 / ep02.mp4 …")
+
+        def browse_dir() -> None:
+            path = filedialog.askdirectory(initialdir=str(root_dir), title="选择剧目录")
+            if not path:
+                return
+            dir_box["values"] = drama_dirs()
+            dir_var.set(path)
+
+        def save_info() -> None:
+            path = resolve_dir()
+            if path is None:
+                return
+            try:
+                path.mkdir(parents=True, exist_ok=True)
+            except Exception as exc:
+                messagebox.showerror("本地剧信息", f"目录不可用：{exc}", parent=win)
+                return
+            info_path = path / "info.json"
+            data: dict = {}
+            if info_path.is_file():
+                try:
+                    loaded = json.loads(info_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except Exception:
+                    data = {}
+            fields = {
+                "title": title_var.get().strip(),
+                "language": _normalize_drama_language(lang_var.get().strip()) or lang_var.get().strip(),
+                "series": series_var.get().strip(),
+                "promo": promo_var.get().strip(),
+                "app": app_var.get().strip(),
+                "copy": copy_text.get("1.0", "end").strip(),
+            }
+            for key, value in fields.items():
+                if value:
+                    data[key] = value
+                else:
+                    data.pop(key, None)
+            raw_share = share_var.get().strip()
+            if raw_share:
+                try:
+                    data["share"] = float(raw_share)
+                except Exception:
+                    data["share"] = raw_share
+            else:
+                data.pop("share", None)
+            try:
+                info_path.write_text(
+                    json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            except Exception as exc:
+                messagebox.showerror("本地剧信息", f"写入失败：{exc}", parent=win)
+                return
+            self.log(f"[本地剧] 已保存剧信息：{info_path}")
+            messagebox.showinfo(
+                "本地剧信息",
+                f"已保存到：\n{info_path}\n\n程序会在 5 分钟内自动扫描入库，"
+                "也可以回上传页点「扫描本地自制剧」立即执行。",
+                parent=win,
+            )
+
+        box = ttk.Frame(win, padding=10)
+        box.pack(fill="both", expand=True)
+
+        row1 = ttk.Frame(box)
+        row1.pack(fill="x", pady=4)
+        ttk.Label(row1, text="剧目录", width=8).pack(side="left")
+        dir_box = ttk.Combobox(row1, textvariable=dir_var, values=drama_dirs(), width=34)
+        dir_box.pack(side="left", padx=4)
+        dir_box.bind("<<ComboboxSelected>>", lambda _e: load_info(quiet=True))
+        ttk.Button(row1, text="浏览…", command=browse_dir).pack(side="left", padx=2)
+        ttk.Button(row1, text="新建…", command=new_drama_dir).pack(side="left", padx=2)
+
+        form = ttk.Frame(box)
+        form.pack(fill="x", pady=4)
+        form.columnconfigure(1, weight=1)
+        ttk.Label(form, text="标题", width=8).grid(row=0, column=0, sticky="w", pady=3)
+        ttk.Entry(form, textvariable=title_var).grid(row=0, column=1, sticky="we", pady=3)
+        ttk.Label(form, text="语言", width=8).grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Combobox(
+            form, textvariable=lang_var, values=("",) + LOCAL_DRAMA_LANGUAGES, width=18
+        ).grid(row=1, column=1, sticky="w", pady=3)
+        ttk.Label(form, text="系列", width=8).grid(row=2, column=0, sticky="w", pady=3)
+        ttk.Entry(form, textvariable=series_var).grid(row=2, column=1, sticky="we", pady=3)
+        ttk.Label(form, text="分成%", width=8).grid(row=3, column=0, sticky="w", pady=3)
+        ttk.Entry(form, textvariable=share_var, width=12).grid(row=3, column=1, sticky="w", pady=3)
+        ttk.Label(form, text="推广链接", width=8).grid(row=4, column=0, sticky="w", pady=3)
+        ttk.Entry(form, textvariable=promo_var).grid(row=4, column=1, sticky="we", pady=3)
+        ttk.Label(form, text="APP 链接", width=8).grid(row=5, column=0, sticky="w", pady=3)
+        ttk.Entry(form, textvariable=app_var).grid(row=5, column=1, sticky="we", pady=3)
+
+        ttk.Label(box, text="简介 / 文案").pack(anchor="w", pady=(8, 2))
+        copy_text = tk.Text(box, height=8, wrap="word")
+        copy_text.pack(fill="both", expand=True)
+
+        ttk.Label(
+            box,
+            text="提示：语言留空则由标题自动判断；视频必须命名为 ep01.mp4、ep02.mp4…，单文件 ≤95MB。",
+            foreground="#666666",
+        ).pack(anchor="w", pady=(6, 2))
+
+        btns = ttk.Frame(box)
+        btns.pack(fill="x", pady=(8, 0))
+        ttk.Button(btns, text="读取已有 info.json", command=load_info).pack(side="left", padx=4)
+        ttk.Button(btns, text="保存并生成 info.json", command=save_info).pack(side="left", padx=4)
+        ttk.Button(btns, text="关闭", command=win.destroy).pack(side="right", padx=4)
+
+        if drama_dirs():
+            dir_var.set(drama_dirs()[0])
+            load_info(quiet=True)
 
     def _local_import_loop(self) -> None:
         """选剧程序每 5 分钟扫描一次自制剧目录，有新内容自动上传入库。"""
