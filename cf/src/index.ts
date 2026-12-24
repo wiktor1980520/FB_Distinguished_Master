@@ -449,6 +449,8 @@ const FB_BOGUS_NAMES = new Set([
 ]);
 const FB_TITLE_BADGE = /^\s*\(\d+\+?\)\s*/;
 const FB_GENERIC_NAME = /^facebook(\s*[-–—|｜].*)?$/i;
+// 顶部导航/无障碍通知文案（如 Unread notifications on other profiles）不能当主页名称
+const FB_UI_NOISE_NAME = /^(?:unread\s+|new\s+|other\s+)?notifications?\b|notifications?\s+on\s+other\s+profiles|未讀通知|未读通知|新通知|通知設定|通知设置/i;
 const FB_AVATAR_SUFFIX = /\s*(?:(?:的)|['’]s)?\s*(?:大頭貼照|大頭貼|頭像|头像|相片|個人大頭貼|profile picture|profile photo)\s*$/i;
 /** 头像/相册类链接不是公共主页，登记时直接跳过。 */
 const FB_AVATAR_URL = /\/photos?\/|photo\.php|[?&]sk=photos?\b|\/media\/|\/picture\//i;
@@ -478,6 +480,7 @@ function cleanFbAccountName(raw: string): string {
     !text ||
     FB_BOGUS_NAMES.has(low) ||
     FB_GENERIC_NAME.test(text) ||
+    FB_UI_NOISE_NAME.test(text) ||
     isPlaceholderPageName(text) ||
     text.startsWith("管理") ||
     text.endsWith("專頁")

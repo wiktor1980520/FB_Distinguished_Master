@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.37"
+CLIENT_VERSION = "2026-12-22.38"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -3858,11 +3858,12 @@ def _detect_managed_pages(page, personal_url: str = "") -> dict:
 
 
 _MANAGED_PAGES_JS = r"""() => {
-  const main = document.querySelector('[role="main"]') || document.body;
+  const main = document.querySelector('[role="main"]');
+  if (!main) return [];
   const out = new Map();
   const clean = (s) => String(s || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
   const avatarText = /^(?:.*(?:的|['’]s))?\s*(?:大頭貼照|大頭貼|頭像|头像|相片|profile picture|profile photo)$/i;
-  const badName = /^(?:facebook|home|pages?|about|profile|profile picture|cover photo|more|see more|manage pages?|你管理的專頁|你管理的主页|新增|create|通知|⋯|…)$/i;
+  const badName = /^(?:facebook|home|pages?|about|profile|profile picture|cover photo|more|see more|manage pages?|你管理的專頁|你管理的主页|新增|create|通知|notifications?|unread notifications.*|⋯|…)$/i;
   const stripAvatar = (s) => clean(s).replace(/\s*(?:(?:的)|['’]s)?\s*(?:大頭貼照|大頭貼|頭像|头像|相片|個人大頭貼|profile picture|profile photo)\s*$/i, '').trim();
   const metricText = /(?:\d[\d,.]*\s*(?:[KkMm萬万]|\+)?\s*(?:followers?|likes?|friends?|follow|位朋友|位追蹤者|人追蹤|追蹤者|粉丝|粉絲)|(?:followers?|likes?|friends?)\s*[:：]?\s*\d[\d,.]*)/i;
   const pickName = (a, img) => {
@@ -3886,6 +3887,7 @@ _MANAGED_PAGES_JS = r"""() => {
       if (!t || t.length < 2 || t.length > 80) continue;
       if (avatarText.test(t)) continue;
       if (badName.test(t)) continue;
+      if (/^(?:unread\s+|new\s+)?notifications?\b/i.test(t)) continue;
       if (metricText.test(t)) continue;
       if (/^[\d,.\s]+$/.test(t)) continue;
       return t;
@@ -3963,6 +3965,10 @@ def _detect_managed_pages_inner(page, personal_url: str = "") -> dict:
         wait_until="domcontentloaded",
         timeout=60000,
     )
+    try:
+        page.wait_for_selector('[role="main"]', timeout=12000)
+    except Exception:
+        pass
     page.wait_for_timeout(3500)
     try:
         page.evaluate("window.scrollTo(0, 600)")
@@ -4086,6 +4092,15 @@ _FB_UI_HEADING_RE = re.compile(
     re.I,
 )
 
+# Facebook 顶部导航/无障碍朗读/通知角标文案，绝不能被当成账号或主页名称
+_FB_UI_NOISE_NAME_RE = re.compile(
+    r"^(?:unread\s+|new\s+|other\s+)?notifications?\b|"
+    r"notifications?\s+on\s+other\s+profiles|"
+    r"^(?:有)?(?:未讀|未读|新)通知|^(?:查看|顯示|显示)?(?:全部|所有)?通知|"
+    r"通知設定|通知设置|searched notifications|notification settings",
+    re.I,
+)
+
 
 def _is_bogus_fb_name(name: str) -> bool:
     text = (name or "").strip().lower()
@@ -4098,6 +4113,8 @@ def _is_bogus_fb_name(name: str) -> bool:
     if re.match(r"^facebook(\s*[-–—|｜].*)?$", text):
         return True
     if _FB_UI_HEADING_RE.match(text):
+        return True
+    if _FB_UI_NOISE_NAME_RE.search(text):
         return True
     return text in BOGUS_FB_NAMES or text.startswith("管理") or text.endswith("專頁")
 
@@ -4127,11 +4144,21 @@ def _is_usable_account_name(name: str) -> bool:
 
 def _read_fb_actual_page_name(page, attempts: int = 1) -> str:
     """从已打开的主页页面读取真实名称：以 og:title/主区域标题一致性校验结果为准，可重试等待渲染。"""
-    for idx in range(max(1, int(attempts or 1))):
+    total = max(1, int(attempts or 1))
+    for idx in range(total):
         try:
             ident = read_fb_page_identity(page) or {}
         except Exception:
             ident = {}
+        # 主内容区还没渲染（只有顶部导航/通知栏）时不能拿元数据或 chrome 文案凑数，继续等
+        if ident.get("main_missing"):
+            if idx + 1 < total:
+                try:
+                    page.wait_for_timeout(2500)
+                except Exception:
+                    break
+                continue
+            return ""
         candidates = []
         if ident.get("consistent", True):
             candidates.append(str(ident.get("name") or ""))
@@ -4140,9 +4167,11 @@ def _read_fb_actual_page_name(page, attempts: int = 1) -> str:
         candidates.append(str(ident.get("name") or ""))
         for raw in candidates:
             cleaned = _clean_fb_name(raw.strip())
+            if _is_bogus_fb_name(cleaned):
+                continue
             if _is_usable_account_name(cleaned):
                 return cleaned
-        if idx + 1 < max(1, int(attempts or 1)):
+        if idx + 1 < total:
             try:
                 page.wait_for_timeout(2500)
             except Exception:
@@ -4160,11 +4189,15 @@ def _fetch_fb_page_actual_name(context, url: str, log=None) -> str:
     try:
         tab = context.new_page()
         tab.goto(fb_english_url(target), wait_until="domcontentloaded", timeout=60000)
-        tab.wait_for_timeout(3000)
+        try:
+            tab.wait_for_selector('[role="main"]', timeout=12000)
+        except Exception:
+            pass
+        tab.wait_for_timeout(2800)
         cur = (tab.url or "").lower()
         if any(k in cur for k in ("/login", "checkpoint", "login.php", "/recover")):
             return ""
-        name = _read_fb_actual_page_name(tab, attempts=2)
+        name = _read_fb_actual_page_name(tab, attempts=3)
         if name and log:
             log(f"[FB] 读取到真实主页名称：{name}（{target}）")
         return name
@@ -4255,6 +4288,10 @@ def _managed_page_links(page, verify_all: bool = False) -> list:
         wait_until="domcontentloaded",
         timeout=60000,
     )
+    try:
+        page.wait_for_selector('[role="main"]', timeout=12000)
+    except Exception:
+        pass
     page.wait_for_timeout(3000)
     try:
         page.evaluate("window.scrollTo(0, 800)")
@@ -4272,7 +4309,7 @@ def _managed_page_links(page, verify_all: bool = False) -> list:
         for row in out:
             if verify_all or row.get("weak") or not _is_usable_account_name(row.get("name") or ""):
                 actual = _fetch_fb_page_actual_name(ctx, row.get("url") or "")
-                if actual:
+                if actual and _is_usable_account_name(actual):
                     row["name"] = actual
                     row["weak"] = False
     except Exception:
@@ -4412,9 +4449,12 @@ _FB_PAGE_STRUCTURE_JS = r"""() => {
     const el = document.querySelector(sel);
     return el ? clean(el.getAttribute("content") || "") : "";
   };
-  const main = document.querySelector('[role="main"]') || document.body;
+  // 只从主内容区域提取，绝不回退 document.body：页面未渲染完成时 body 里只有顶部导航/通知栏，
+  // 之前会把无障碍提示「Unread notifications on other profiles」当成主页名称。
+  const main = document.querySelector('[role="main"]');
   const out = {
     href: location.href,
+    main_missing: !main,
     og_title: meta('meta[property="og:title"]'),
     og_url: meta('meta[property="og:url"]'),
     og_image: meta('meta[property="og:image"]'),
@@ -4425,21 +4465,27 @@ _FB_PAGE_STRUCTURE_JS = r"""() => {
     controls: [],
   };
   if (!main) return out;
+  const noiseName = /^(?:unread\s+|new\s+)?notifications?\b|notifications?\s+on\s+other\s+profiles|未讀通知|未读通知|新通知|通知設定|通知设置/i;
   document.querySelectorAll("[data-wp-photo-entry]").forEach((el) => {
     try { el.removeAttribute("data-wp-photo-entry"); } catch (e) {}
   });
   const inNoise = (el) => {
     try {
-      return !!(el && el.closest && el.closest('[role="dialog"],[role="navigation"]'));
+      return !!(el && el.closest && el.closest(
+        '[role="dialog"],[role="navigation"],[role="banner"],[role="contentinfo"],' +
+        'header,nav,[aria-hidden="true"]'));
     } catch (e) { return false; }
   };
   const rectOf = (el) => {
     try {
       const r = el.getBoundingClientRect();
-      if (!r || r.width <= 0 || r.height <= 0) return null;
+      if (!r || r.width < 8 || r.height < 8) return null;
       const st = window.getComputedStyle(el);
       if (!st || st.visibility === "hidden" || st.display === "none") return null;
       if (parseFloat(st.opacity || "1") === 0) return null;
+      // 过滤 sr-only / 视觉隐藏但仍有 1px 占位的无障碍文本
+      if (st.clip && /rect\(\s*0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?\s*\)/.test(st.clip)) return null;
+      if (st.clipPath && /inset\(\s*(?:50%|100%)/.test(st.clipPath)) return null;
       return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
     } catch (e) { return null; }
   };
@@ -4454,11 +4500,12 @@ _FB_PAGE_STRUCTURE_JS = r"""() => {
     if (inNoise(el)) return;
     const rect = rectOf(el);
     if (!rect) return;
-    // 原始 innerText 保留块级换行：含多行内容的是容器（如名称+粉丝数），不作为单一名称候选
-    const raw = String(el.innerText || el.textContent || "").replace(/\u00a0/g, " ").trim();
+    // 原始 innerText 保留块级换行：含多行内容的是容器（如名称+粉丝数），不作为单一名称候选；
+    // 不使用 textContent，避免把节点内隐藏的 aria 文案/通知提示当成可见标题
+    const raw = String(el.innerText || "").replace(/\u00a0/g, " ").trim();
     if (!raw || raw.length > 80 || raw.indexOf("\n") >= 0) return;
     const text = clean(raw);
-    if (!text) return;
+    if (!text || noiseName.test(text)) return;
     let size = 0, weight = 0;
     try {
       const st = window.getComputedStyle(el);
@@ -4759,6 +4806,7 @@ def _resolve_fb_page_identity(snap: dict, current_url: str = "") -> dict:
         "consistent": consistent,
         "warnings": warnings,
         "ignored": ignored,
+        "main_missing": bool(snap.get("main_missing")),
         "current_url": cur_url,
         "og_url": og_url,
         "og_image": str(snap.get("og_image") or "").strip(),
@@ -7028,10 +7076,14 @@ class App:
                     try:
                         page = ctx.pages[0] if ctx.pages else ctx.new_page()
                         page.goto(fb_english_url(url), wait_until="domcontentloaded", timeout=60000)
-                        page.wait_for_timeout(3600)
+                        try:
+                            page.wait_for_selector('[role="main"]', timeout=12000)
+                        except Exception:
+                            pass
+                        page.wait_for_timeout(3200)
                         cur = (page.url or "").lower()
                         if not any(k in cur for k in ("/login", "checkpoint", "login.php", "/recover")):
-                            actual = _read_fb_actual_page_name(page, attempts=2)
+                            actual = _read_fb_actual_page_name(page, attempts=3)
                     finally:
                         try:
                             ctx.close()

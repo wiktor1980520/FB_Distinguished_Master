@@ -49,10 +49,14 @@ export function pageLocaleFor(language: string | null | undefined): PageLocalePr
 const PLACEHOLDER_PAGE_NAME_RE =
   /^(?:个人主页|我的个人主页|FB\s*个人号|FB账号|FB账号\s*\d+|我的\s*Facebook\s*(?:个人)?主页|未识别主页(?:名)?|待识别主页名)\s*\d*$/i;
 
+// Facebook 顶部导航/无障碍提示文案，不是主页名称
+const UI_NOISE_PAGE_NAME_RE =
+  /^(?:unread\s+|new\s+|other\s+)?notifications?\b|notifications?\s+on\s+other\s+profiles|未讀通知|未读通知|新通知|通知設定|通知设置/i;
+
 export function isPlaceholderPageName(raw: string | null | undefined): boolean {
   const text = (raw ?? "").trim();
   if (!text) return true;
-  return PLACEHOLDER_PAGE_NAME_RE.test(text);
+  return PLACEHOLDER_PAGE_NAME_RE.test(text) || UI_NOISE_PAGE_NAME_RE.test(text);
 }
 
 /** 清洗客户端回报的真实主页名；占位名/界面文案返回空串，由调用方回退到任务名。 */
