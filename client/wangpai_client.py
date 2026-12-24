@@ -38,10 +38,17 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
+# 精简运行环境模式由启动器通过环境变量传入程序所在目录（.state/downloads/local_dramas 仍放程序目录）；
+# 直接运行源码或旧版独立 exe 时沿用原逻辑。
+_ENV_APP_DIR = os.environ.get("WANGPAI_APP_DIR", "").strip()
 BASE_DIR = (
-    Path(sys.executable).resolve().parent
-    if getattr(sys, "frozen", False)
-    else Path(__file__).resolve().parent
+    Path(_ENV_APP_DIR).expanduser().resolve()
+    if _ENV_APP_DIR
+    else (
+        Path(sys.executable).resolve().parent
+        if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parent
+    )
 )
 # 固定 Playwright 浏览器目录。部分机器设置了 PLAYWRIGHT_BROWSERS_PATH=0，
 # Playwright 会去 exe 的临时解压目录（_MEI...）找浏览器，导致
@@ -70,7 +77,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-24.49"
+CLIENT_VERSION = "2026-12-24.50"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -117,12 +124,27 @@ POST_STATUS_LABELS = {
 }
 
 DEFAULT_BASE = "https://wp.1024byte.net"
-UPDATE_URL = f"{DEFAULT_BASE}/download/version.json"
+# 精简模式：由小型启动器加载共享运行环境执行程序目录下 .state/app/<role>/wangpai_client.py；
+# 程序更新只需下载几百 KB 的 app zip，不再重复下载 Python/Playwright 运行环境。
+THIN_MODE = bool(
+    os.environ.get("WANGPAI_LAUNCHER", "").strip()
+    or os.environ.get("WANGPAI_RUNTIME_DIR", "").strip()
+)
+UPDATE_URL = (
+    f"{DEFAULT_BASE}/download/thin/version.json"
+    if THIN_MODE
+    else f"{DEFAULT_BASE}/download/version.json"
+)
 
 
 def update_exe_url(role: str | None = None) -> str:
-    """两个 exe 各自的更新地址。"""
+    """旧版独立 exe 的更新地址（保留兼容）。"""
     return f"{DEFAULT_BASE}/download/wangpai-{role or APP_ROLE}.exe"
+
+
+def update_app_url(role: str | None = None) -> str:
+    """精简模式的程序包更新地址（zip，仅包含 wangpai_client.py）。"""
+    return f"{DEFAULT_BASE}/download/thin/wangpai-{role or APP_ROLE}-app.zip"
 MACHINE_NAME = (os.environ.get("COMPUTERNAME") or socket.gethostname()).strip() or "unknown"
 LOGIN_URL = "https://haiwai.yd126.com/"
 HOME_URL = "https://haiwai.yd126.com/h5/next/abroad/home"
@@ -7172,6 +7194,9 @@ class App:
 
     def _download_update(self, remote: str, quiet: bool = False) -> None:
         try:
+            if THIN_MODE:
+                self._download_app_update(remote)
+                return
             if not getattr(sys, "frozen", False):
                 self.log("[更新] 源码模式不支持自动更新，请使用 exe 版本")
                 if not quiet:
@@ -7183,6 +7208,53 @@ class App:
             self.log(f"[更新] 下载失败：{exc}")
             if not quiet:
                 self.ui(lambda: messagebox.showerror("更新失败", str(exc)))
+
+    def _download_app_update(self, remote: str) -> None:
+        """精简运行环境模式：只下载 app zip 并替换当前角色的程序脚本，再通过启动器重启。"""
+        import io
+        import zipfile
+
+        req = urllib.request.Request(
+            update_app_url(self.role) + f"?t={int(time.time())}", headers={"User-Agent": UA}
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = resp.read()
+        if len(data) < 50 * 1024:
+            raise RuntimeError("更新包不完整，请稍后重试")
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            names = [n for n in zf.namelist() if n.replace("\\", "/").endswith("wangpai_client.py")]
+            if not names:
+                raise RuntimeError("更新包缺少程序文件")
+            code = zf.read(names[0])
+        try:
+            compile(code, "wangpai_client.py", "exec")
+        except SyntaxError as exc:
+            raise RuntimeError(f"更新包语法校验失败：{exc}")
+        app_dir = BASE_DIR / ".state" / "app" / self.role
+        app_dir.mkdir(parents=True, exist_ok=True)
+        target = app_dir / "wangpai_client.py"
+        tmp = app_dir / f"wangpai_client.{int(time.time())}.tmp"
+        tmp.write_bytes(code)
+        old = target.read_bytes() if target.is_file() else b""
+        try:
+            os.replace(tmp, target)
+        except Exception:
+            if old:
+                try:
+                    target.write_bytes(old)
+                except Exception:
+                    pass
+            raise
+        self.log(f"[更新] 程序包已更新到 {remote}（仅下载 {len(data) // 1024} KB），正在重启…")
+        launcher = os.environ.get("WANGPAI_LAUNCHER", "").strip()
+        cmd = [launcher] if launcher and Path(launcher).is_file() else [sys.executable]
+        env = os.environ.copy()
+        env["WANGPAI_APP_DIR"] = str(BASE_DIR)
+        env["WANGPAI_ROLE"] = self.role
+        if launcher:
+            env["WANGPAI_LAUNCHER"] = launcher
+        subprocess.Popen(cmd, cwd=str(BASE_DIR), close_fds=True, env=env)
+        self.ui(self.root.destroy)
 
     def _download_exe_update(self, remote: str) -> None:
         """下载新版 exe，由新版 exe 以 --apply-update 模式完成替换并重启，无需 cmd 窗口。"""
