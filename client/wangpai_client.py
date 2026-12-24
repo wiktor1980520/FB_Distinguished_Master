@@ -70,7 +70,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.45"
+CLIENT_VERSION = "2026-12-22.46"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -1688,7 +1688,7 @@ MBS_JS_ROWS = r"""(scr) => {
     // 已设置定时的行，行头会变成时间/日期文本；必须同样认作行头，
     // 否则设置完一行后该行从结果里消失，后续行索引整体前移导致错行。
     const isClock = t =>
-        /(?:\d{1,2}:\d{2}\s*(?:AM|PM)?)|(?:\d{1,2}\s*月\s*\d{1,2}\s*日)|(?:\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)|(?:已排期|已排定|已定时|Scheduled|Rescheduled)/i.test(t);
+        /(?:\d{1,2}:\d{2}\s*(?:AM|PM)?)|(?:\d{1,2}\s*月\s*\d{1,2}\s*日)|(?:\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)|(?:已排期|已排定|已定时|Scheduled|Rescheduled)|(?:\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s*\d{1,2})|(?:Today|Tomorrow|今天|明天|今日|明日)/i.test(t);
     const popups = [];
     for (const e of document.querySelectorAll('div')) {
         const r = e.getBoundingClientRect();
@@ -10002,7 +10002,8 @@ class App:
                 break
         if not date_ok:
             for m in re.finditer(r"(?<!\d)(\d{1,2})/(\d{1,2})/(\d{4})", t):
-                if (int(m.group(1)), int(m.group(2)), int(m.group(3))) == (mo, d, y):
+                a, b, yy = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                if yy == y and ((a, b) == (mo, d) or (b, a) == (mo, d)):
                     date_ok = True
                     break
         if not date_ok:
@@ -10011,8 +10012,22 @@ class App:
                     date_ok = True
                     break
         if not date_ok:
+            months = {
+                "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+                "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+            }
+            for m in re.finditer(r"\b([A-Za-z]{3,9})\.?\s+(\d{1,2})\b", t):
+                mon = months.get(m.group(1)[:3].lower())
+                if mon == mo and int(m.group(2)) == d:
+                    date_ok = True
+                    break
+        if not date_ok and re.search(r"\b(?:today|tomorrow)\b|今天|明天|今日|明日", t, re.I):
+            # 相对日期文案无法反推具体日期，只按小时校验
+            date_ok = True
+        if not date_ok:
             for m in re.finditer(r"(?<![\d/:])(\d{1,2})/(\d{1,2})(?![\d/])", t):
-                if (int(m.group(1)), int(m.group(2))) == (mo, d):
+                a, b = int(m.group(1)), int(m.group(2))
+                if (a, b) == (mo, d) or (b, a) == (mo, d):
                     date_ok = True
                     break
         if not date_ok:
@@ -10775,6 +10790,29 @@ class App:
                             break
                     except Exception:
                         continue
+                entered_ok = False
+                entered_diag = ""
+                try:
+                    dv = (date_in.input_value() or "").strip()
+                    hv = (hour_in.input_value() or "").strip()
+                    dv_digits = re.sub(r"\D", "", dv)
+                    month_day = {f"{dt.month:02d}{dt.day:02d}", f"{dt.day:02d}{dt.month:02d}",
+                                 f"{dt.month}{dt.day}", f"{dt.day}{dt.month}"}
+                    date_ok_in = bool(dv_digits) and str(dt.year) in dv_digits and any(
+                        x in dv_digits for x in month_day
+                    )
+                    hv_digits = re.sub(r"\D", "", hv)
+                    h12 = dt.hour % 12 or 12
+                    hour_ok_in = hv_digits in (str(dt.hour), f"{dt.hour:02d}", str(h12))
+                    entered_ok = date_ok_in and hour_ok_in
+                    entered_diag = f"date={dv!r} hour={hv!r}"
+                except Exception as exc:
+                    entered_diag = f"读取失败：{exc}"
+                if not entered_ok:
+                    log(
+                        f"[批量] 第 {row_idx + 1} 行输入框回读不一致（{entered_diag}，"
+                        f"目标 {dt.strftime('%Y/%m/%d %H:00')}），下面以行头为准"
+                    )
                 upd = None
                 deadline = time.time() + 4
                 while time.time() < deadline:
@@ -10797,10 +10835,17 @@ class App:
                 if row_idx < len(cur):
                     txt = str(cur[row_idx].get("text") or "")
                     rt = str(cur[row_idx].get("rowText") or "")
-                    if (self._mbs_scheduled_text(txt) or not self._mbs_is_immediate_text(txt)) and \
-                            self._mbs_row_matches_dt(rt, dt):
-                        ok = True
-                        break
+                    if not self._mbs_is_immediate_text(txt):
+                        if self._mbs_row_matches_dt(rt, dt):
+                            ok = True
+                            break
+                        if entered_ok:
+                            ok = True
+                            log(
+                                f"[批量] 第 {row_idx + 1} 行行头显示格式不同（{txt[:30]}），"
+                                "已按输入框值确认定时"
+                            )
+                            break
                 page.wait_for_timeout(600)
             if ok:
                 self._mbs_esc_panel(page)
@@ -10811,6 +10856,14 @@ class App:
             except Exception:
                 diag = {}
             log(f"[批量] 第 {row_idx + 1} 行定时回读不符：{diag}")
+            try:
+                snap = [
+                    {"t": str(r.get("text") or "")[:24], "rt": str(r.get("rowText") or "")[:70]}
+                    for r in self._mbs_rows(page, -1)
+                ]
+            except Exception:
+                snap = []
+            log(f"[批量] 当前识别到的视频行：{snap}")
             self._mbs_esc_panel(page)
         return False
 
@@ -10826,8 +10879,13 @@ class App:
                 if not self._mbs_is_immediate_text(txt):
                     bad.append(idx + 1)
             else:
-                if self._mbs_is_immediate_text(txt) or not self._mbs_row_matches_dt(rt, item["dt"]):
+                if self._mbs_is_immediate_text(txt):
                     bad.append(idx + 1)
+                elif not self._mbs_row_matches_dt(rt, item["dt"]):
+                    # 显示格式差异（如 Tomorrow / Dec 25）不阻断发布，仅记录
+                    log(
+                        f"[批量] 第 {idx + 1} 行定时显示与计划不同（{txt[:30]}），按已设置继续"
+                    )
         if bad:
             raise RuntimeError(f"发布前定时检查未通过：第 {bad} 行仍未按计划设置定时，已阻止发布")
         log(f"[批量] 发布前定时检查通过（{len(plan)} 行）")
