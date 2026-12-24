@@ -50,7 +50,7 @@ PW_BROWSERS_DIR = Path(os.environ.get("LOCALAPPDATA") or (BASE_DIR / ".state")) 
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.39"
+CLIENT_VERSION = "2026-12-22.40"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -15843,11 +15843,31 @@ class App:
                     "未找到主页发布框（分享想法 / 在想些什麼 / Create post 都没匹配到）。"
                     f"当前页面：{cur_url} · 文案样本：{sample[:120]}"
                 )
-        try:
-            composer.scroll_into_view_if_needed()
-        except Exception:
-            pass
-        composer.click(timeout=20000)
+        # 主页发布框可能被引导弹窗/通知层遮住，普通 click 会一直重试到 20 秒超时；
+        # 改为强制点击 + JS 点击兜底，并在被拦截时关闭遮挡后重试。
+        clicked = False
+        for attempt in range(3):
+            try:
+                composer.scroll_into_view_if_needed(timeout=3000)
+            except Exception:
+                pass
+            if self._robust_click(page, composer, timeout=6000):
+                clicked = True
+                break
+            self.log(f"[FB] 点击发布框失败（第 {attempt + 1} 次），尝试关闭遮挡后重试…")
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            page.wait_for_timeout(1200)
+            try:
+                again = self._find_composer(page)
+                if again is not None:
+                    composer = again
+            except Exception:
+                pass
+        if not clicked:
+            raise RuntimeError("主页发布框存在但无法点击打开（可能被弹窗/遮罩拦截）")
         # 慢网络下 dialog 壳会先出现、内容后到；等弹窗真正渲染出输入框或附件按钮，最多 45 秒
         ready_at = time.time()
         deadline = ready_at + 45
