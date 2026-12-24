@@ -3584,6 +3584,29 @@ app.get("/download/wangpai-pull.exe", (c) =>
 app.get("/download/wangpai-hitlist.exe", (c) =>
   exeResponse(c, "downloads/wangpai-hitlist.exe", "wangpai-hitlist.exe"),
 );
+// 精简模式：小型启动器、共享运行环境安装包、程序更新包与更新清单（R2: downloads/thin/*）
+app.get("/download/thin/:name", async (c) => {
+  const name = c.req.param("name");
+  if (!/^wangpai-[a-z0-9.-]+\.(exe|zip)$/.test(name) && name !== "version.json") {
+    return c.notFound();
+  }
+  const obj = await c.env.ASSETS.get(`downloads/thin/${name}`);
+  if (!obj) return c.notFound();
+  const contentType =
+    name === "version.json"
+      ? "application/json; charset=utf-8"
+      : name.endsWith(".zip")
+        ? "application/zip"
+        : "application/octet-stream";
+  return new Response(obj.body, {
+    headers: {
+      "Content-Type": contentType,
+      "Content-Length": String(obj.size),
+      "Content-Disposition": `attachment; filename="${name}"`,
+      "Cache-Control": name === "version.json" ? "no-store" : "public, max-age=300",
+    },
+  });
+});
 // 下载页对未登录也开放；已登录时带上用户，右侧账号菜单才完整
 app.get("/download", async (c) => c.html(viewDownload(await cookieUser(c))));
 
