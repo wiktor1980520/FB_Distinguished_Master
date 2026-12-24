@@ -567,7 +567,10 @@ export async function settlePageCreated(
     .run();
 
   const episodes = await db
-    .prepare("SELECT * FROM episodes WHERE user_id=? ORDER BY id")
+    .prepare(
+      "SELECT e.* FROM episodes e JOIN user_drama_links ul ON ul.episode_id=e.id AND ul.user_id=?" +
+        " WHERE e.status='active' AND (COALESCE(ul.promo_url,'')<>'' OR COALESCE(ul.app_url,'')<>'') ORDER BY e.id",
+    )
     .bind(userId)
     .all<Episode>();
   for (const episode of episodes.results) {

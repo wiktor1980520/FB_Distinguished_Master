@@ -70,7 +70,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-22.47"
+CLIENT_VERSION = "2026-12-24.48"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -5831,6 +5831,10 @@ class App:
         )
         self.btn_auto_run = ttk.Button(auto_row, text="立即选剧", command=self.start_auto_select_manual)
         self.btn_auto_run.pack(side="left", padx=4)
+        self.btn_sync_links = ttk.Button(
+            auto_row, text="同步我的王牌链接", command=self.start_sync_my_links
+        )
+        self.btn_sync_links.pack(side="left", padx=4)
         self.auto_progress_var = tk.StringVar(value="")
         ttk.Label(auto, textvariable=self.auto_progress_var, foreground="#2f6f4f").pack(
             anchor="w", padx=10, pady=(0, 6)
@@ -17692,6 +17696,8 @@ class App:
         excluded = parse_excluded_theaters(str(cfg.get("auto_select_exclude") or "DramaBox,GoodShort"))
         dynamic = bool(cfg.get("auto_select_dynamic", True))
         dynamic_quotas: dict = {}
+        dynamic_remaining: dict = {}
+        dynamic_used: dict = {}
         if dynamic:
             try:
                 plan = self._api_request(
@@ -17706,12 +17712,23 @@ class App:
                         q = int(row.get("quota") or 0)
                         if lang and q > 0:
                             dynamic_quotas[lang] = dynamic_quotas.get(lang, 0) + q
+                            if "remaining" in row:
+                                dynamic_remaining[lang] = dynamic_remaining.get(lang, 0) + max(
+                                    0, int(row.get("remaining") or 0)
+                                )
+                            if "used_today" in row:
+                                dynamic_used[lang] = dynamic_used.get(lang, 0) + max(
+                                    0, int(row.get("used_today") or 0)
+                                )
                 if dynamic_quotas:
                     total_posts = plan.get("total_daily_posts") if isinstance(plan, dict) else ""
                     self.log(
-                        "[自动选剧] 动态配额："
-                        + "、".join(f"{k} {v} 部" for k, v in dynamic_quotas.items())
-                        + f"（按主页未来7天计划需求换算，当前日均需求 {total_posts} 条，3集/部）"
+                        "[自动选剧] 全平台统一配额："
+                        + "、".join(
+                            f"{k} 今日已入库 {dynamic_used.get(k, 0)}/{v} 部（剩余 {dynamic_remaining.get(k, v)} 部）"
+                            for k, v in dynamic_quotas.items()
+                        )
+                        + f"（按全平台活跃主页未来7天计划需求换算，当前日均需求 {total_posts} 条，3集/部）"
                     )
                 else:
                     self.log("[自动选剧] 当前没有活跃主页的排期需求，本轮跳过")
@@ -17720,20 +17737,48 @@ class App:
                 self.log(f"[自动选剧] 获取动态配额失败，回退本地固定部数：{exc}")
                 dynamic = False
         state = _load_auto_select_state()
+        # 共享剧库：已有剧不再重复选为新剧，缺少本人王牌链接的剧走「补链接」只同步链接
+        shared_ids: set = set()
+        missing_link_ids: list = []
+        try:
+            lib = self._api_request("GET", "/api/agent/shared-library", token=self._client_token())
+            for item in (lib.get("episodes") or []) if isinstance(lib, dict) else []:
+                if not isinstance(item, dict):
+                    continue
+                sid = str(item.get("external_id") or "").strip()
+                if not sid:
+                    continue
+                shared_ids.add(sid)
+                if item.get("status") == "active" and not int(item.get("has_my_link") or 0):
+                    missing_link_ids.append(sid)
+            self.log(
+                f"[自动选剧] 共享剧库共 {len(shared_ids)} 部，其中待补我的王牌链接 {len(missing_link_ids)} 部"
+            )
+        except Exception as exc:
+            self.log(f"[自动选剧] 读取共享剧库失败（按本地规则继续）：{exc}")
+        progress_used: dict = dict(dynamic_used)
         remaining_by_lang: dict = {}
         if dynamic:
-            lang_done = {
-                lang: len(state["daily_lang_ids"].get(lang, [])) for lang in dynamic_quotas
-            }
-            remaining_by_lang = {
-                lang: max(0, q - lang_done.get(lang, 0))
-                for lang, q in dynamic_quotas.items()
-            }
-            done = sum(lang_done.values())
+            if dynamic_remaining:
+                remaining_by_lang = {
+                    lang: max(0, int(dynamic_remaining.get(lang, q)))
+                    for lang, q in dynamic_quotas.items()
+                }
+            else:
+                lang_done = {
+                    lang: len(state["daily_lang_ids"].get(lang, [])) for lang in dynamic_quotas
+                }
+                remaining_by_lang = {
+                    lang: max(0, q - lang_done.get(lang, 0))
+                    for lang, q in dynamic_quotas.items()
+                }
+                progress_used = dict(lang_done)
+            done = sum(remaining_by_lang.get(lang, 0) for lang in dynamic_quotas)
             remaining = sum(remaining_by_lang.values())
             quota = sum(dynamic_quotas.values())
             progress_text = "、".join(
-                f"{lang} {lang_done.get(lang, 0)}/{q}" for lang, q in dynamic_quotas.items()
+                f"{lang} 今日已入库 {progress_used.get(lang, 0)}/{q}"
+                for lang, q in dynamic_quotas.items()
             )
         else:
             done = len(state["daily_ids"])
@@ -17741,8 +17786,10 @@ class App:
             progress_text = f"{done}/{quota}"
         self.ui(self._refresh_auto_select_label)
         if remaining <= 0:
+            if missing_link_ids:
+                self._sync_missing_links_batch(missing_link_ids, limit=5)
             if manual:
-                self.log(f"[自动选剧] 今日配额已完成（{progress_text}），明天再选。")
+                self.log(f"[自动选剧] 今日全平台配额已完成（{progress_text}），明天再选。")
             return
         if not STATE_PATH.exists():
             if manual or not self._auto_login_warned:
@@ -17831,6 +17878,7 @@ class App:
         except Exception:
             pass
 
+        existing_ids.update(shared_ids)
         attempted = set(state.get("attempted", {}).keys())
         batch_keys: set = set()
         candidates = []
@@ -17898,6 +17946,8 @@ class App:
             f"候选 {len(candidates)} 部"
         )
         if not candidates:
+            if missing_link_ids:
+                self._sync_missing_links_batch(missing_link_ids, limit=5)
             self.log("[自动选剧] 没有符合当前语言配额且满足条件的候选剧")
             return
         candidates.sort(key=lambda x: x[0], reverse=True)
@@ -17940,6 +17990,19 @@ class App:
                 f"分成={rate:g}% 分数={score:.1f} {hit_note}"
             )
             try:
+                try:
+                    claim = self._api_request(
+                        "POST", "/api/agent/auto-select-claim",
+                        payload={"drama_id": tid, "language": pick_lang},
+                        token=self._client_token(),
+                    )
+                    if isinstance(claim, dict) and not claim.get("ok"):
+                        reason = str(claim.get("reason") or "")
+                        note = "共享库已存在" if reason == "exists" else "其他选剧端已认领"
+                        self.log(f"[自动选剧] #{tid} 跳过：{note}")
+                        continue
+                except Exception as claim_exc:
+                    self.log(f"[自动选剧] #{tid} 认领接口异常，继续拉取：{claim_exc}")
                 self._pull_one(tid, False, theater=theater, fallback_title=title)
                 self._register_local_episode(tid)
             except Exception as exc:
@@ -17961,6 +18024,7 @@ class App:
                 lang_ids = state["daily_lang_ids"].setdefault(pick_lang, [])
                 if tid not in lang_ids:
                     lang_ids.append(tid)
+                progress_used[pick_lang] = progress_used.get(pick_lang, 0) + 1
             _save_auto_select_state(state)
             self.ui(self._refresh_auto_select_label)
             self.set_status(f"自动上传 {tid}")
@@ -17972,10 +18036,12 @@ class App:
                 self.log(f"[自动选剧] #{tid} 上传异常：{exc}")
         if dynamic:
             done_text = "、".join(
-                f"{lang} {len(state['daily_lang_ids'].get(lang, []))}/{q}"
+                f"{lang} {progress_used.get(lang, 0)}/{q}"
                 for lang, q in dynamic_quotas.items()
             )
-            self.log(f"[自动选剧] 本轮结束：今日各语言进度 {done_text}，共 {len(state['daily_ids'])} 部")
+            self.log(f"[自动选剧] 本轮结束：全平台今日各语言入库 {done_text}")
+            if missing_link_ids:
+                self._sync_missing_links_batch(missing_link_ids, limit=5)
         else:
             self.log(f"[自动选剧] 本轮结束：今日已自动选 {len(state['daily_ids'])}/{quota} 部")
         self.ui(self.refresh_all)
@@ -17996,6 +18062,12 @@ class App:
             for i, drama in enumerate(ids, 1):
                 self.set_status(f"拉取 {drama}（{i}/{len(ids)}）")
                 try:
+                    shared = self._shared_episode_status(drama)
+                    if shared.get("found") and shared.get("has_videos"):
+                        self.log(f"[{drama}] 共享库已有该剧，仅同步我的王牌推广链接（不重复下载视频）")
+                        self._pull_one(drama, headed, links_only=True)
+                        self._sync_my_links_from_manifest(drama)
+                        continue
                     self._pull_one(drama, headed)
                     self._register_local_episode(drama)
                     self._upload_one_episode(drama)
@@ -18033,6 +18105,104 @@ class App:
         if not meta["promo"]:
             self.log(f"[{drama}] 提示：未识别到官方推广链接，帖子将不带链接。")
         return res
+
+    def _shared_episode_status(self, drama: str) -> dict:
+        """查询共享剧库是否已有该剧（以及是否已有视频）。"""
+        try:
+            q = urllib.parse.urlencode({"drama": drama})
+            data = self._api_request("GET", "/api/agent/shared-library?" + q, token=self._client_token())
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _sync_my_links_from_manifest(self, drama: str) -> bool:
+        """把本地 manifest 中属于当前王牌账号的推广链接同步到服务端共享库映射。"""
+        folder = DOWNLOAD_DIR / drama
+        manifest = folder / "manifest.json"
+        data = {}
+        if manifest.is_file():
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
+        promos = [str(x).strip() for x in (data.get("promo_links") or []) if str(x).strip()]
+        if not promos:
+            self.log(f"[{drama}] 未读取到我的王牌推广链接，无法同步")
+            return False
+        payload = {
+            "drama": drama,
+            "title": str(data.get("title") or "").strip(),
+            "upstream": str(data.get("upstream") or "").strip(),
+            "language": str(data.get("language") or "").strip(),
+            "share": data.get("rate"),
+            "promo": promos[0],
+            "app": promos[1] if len(promos) > 1 else "",
+            "copy": str(data.get("promo_copy") or "").strip(),
+        }
+        try:
+            res = self._api_request(
+                "POST", "/api/episodes/sync", payload=payload, token=self._client_token()
+            )
+            if not isinstance(res, dict) or res.get("error"):
+                raise RuntimeError(str((res or {}).get("error") or "返回无效"))
+            self.log(f"[{drama}] 我的王牌推广链接已同步（共享库不重复下载视频）")
+            return True
+        except Exception as exc:
+            self.log(f"[{drama}] 同步我的王牌链接失败：{exc}")
+            return False
+
+    def start_sync_my_links(self) -> None:
+        if self.busy:
+            return
+        self._run("同步我的王牌链接", self._sync_my_links_worker, save=True)
+
+    def _sync_my_links_worker(self) -> None:
+        if not STATE_PATH.exists():
+            self.log(LOGIN_HINT)
+            return
+        try:
+            lib = self._api_request("GET", "/api/agent/shared-library", token=self._client_token())
+        except Exception as exc:
+            self.log(f"[同步我的链接] 读取共享剧库失败：{exc}")
+            return
+        missing = [
+            str(item.get("external_id") or "").strip()
+            for item in (lib.get("episodes") or [])
+            if str(item.get("external_id") or "").strip()
+            and item.get("status") == "active"
+            and not int(item.get("has_my_link") or 0)
+        ]
+        if not missing:
+            self.log("[同步我的链接] 共享库里所有在架剧都已有我的王牌链接")
+            return
+        self.log(
+            f"[同步我的链接] 共享库待补我的王牌链接 {len(missing)} 部，"
+            "开始逐部打开详情页同步（不下载视频）"
+        )
+        ok = 0
+        for i, drama in enumerate(missing, 1):
+            self.set_status(f"同步我的链接 {i}/{len(missing)}：{drama}")
+            try:
+                self._pull_one(drama, False, links_only=True)
+                if self._sync_my_links_from_manifest(drama):
+                    ok += 1
+            except Exception as exc:
+                self.log(f"[{drama}] 同步我的链接失败：{exc}")
+        self.log(f"[同步我的链接] 完成：成功 {ok}/{len(missing)} 部")
+        self.ui(self.refresh_all)
+
+    def _sync_missing_links_batch(self, ids: list, limit: int = 5) -> None:
+        todo = [str(x) for x in ids[:limit] if str(x).strip()]
+        if not todo:
+            return
+        self.log(f"[自动选剧] 共享库待补我的王牌链接 {len(ids)} 部，本轮先同步 {len(todo)} 部")
+        for i, drama in enumerate(todo, 1):
+            self.set_status(f"补我的链接 {i}/{len(todo)}：{drama}")
+            try:
+                self._pull_one(drama, False, links_only=True)
+                self._sync_my_links_from_manifest(drama)
+            except Exception as exc:
+                self.log(f"[{drama}] 补我的链接失败：{exc}")
 
     @staticmethod
     def _upstream_ticket(page) -> str:
@@ -18092,7 +18262,7 @@ class App:
         return ""
 
     def _pull_one(self, drama: str, headed: bool, theater: str = "",
-                  fallback_title: str = "") -> None:
+                  fallback_title: str = "", links_only: bool = False) -> None:
         from playwright.sync_api import sync_playwright
 
         folder = DOWNLOAD_DIR / drama
@@ -18214,6 +18384,34 @@ class App:
                 promo_copy = ""
             if promo_copy:
                 self.log(f"[{drama}] 已拉取官方推广文案（{len(promo_copy)} 字）")
+
+            if links_only:
+                # 共享库已有该剧：只抓当前登录王牌账号自己的推广链接，不重复下载视频/封面
+                meta = {
+                    "drama_id": drama,
+                    "page_url": url,
+                    "title": title,
+                    "upstream": info.get("thread") or theater or "",
+                    "theater": info.get("thread") or theater or "",
+                    "language": info.get("language") or "",
+                    "rate": info.get("rate"),
+                    "promo_links": promos,
+                    "promo_copy": promo_copy,
+                    "exported_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "links_only": True,
+                    "episodes": [],
+                    "files": [],
+                    "failed": [],
+                }
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / "manifest.json").write_text(
+                    json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                if promos:
+                    self.log(f"[{drama}] 仅同步链接：已识别到我的王牌推广链接 {promos[0]}")
+                else:
+                    self.log(f"[{drama}] 仅同步链接：未识别到我的王牌推广链接")
+                return
 
             def read_episodes_from_page() -> list[tuple[int, str]]:
                 chapters = []

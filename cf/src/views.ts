@@ -17,8 +17,11 @@ import {
   beijingToMarketText,
   dateStrOffset,
   detectLanguage,
+  episodeCopyTemplate,
   fmtOrDash,
   getPublishPolicy,
+  getUserDramaLink,
+  maybeRecycleStaleEpisodes,
   nowTs,
   planDayNo,
   stageDaily,
@@ -405,7 +408,8 @@ export function page(title: string, active: string, body: string, user?: User | 
       ? '<a class="navlink" href="/admin/users">用户</a>' +
         '<a class="navlink" href="/admin/subscriptions">订阅订单</a>' +
         '<a class="navlink" href="/admin/agents">代理商</a>' +
-        '<a class="navlink" href="/admin/cloud-pcs">云电脑</a>'
+        '<a class="navlink" href="/admin/cloud-pcs">云电脑</a>' +
+        `<a class="navlink${active === "/recycle-bin" ? " active" : ""}" href="/recycle-bin">回收站</a>`
       : user && user.role === "agent"
         ? '<a class="navlink" href="/agent">代理中心</a>'
         : "";
@@ -1638,7 +1642,7 @@ interface AssetItem {
 export async function listAssets(
   bucket: R2Bucket,
   episode: Episode,
-  userId: number,
+  _userId?: number,
 ): Promise<AssetItem[]> {
   const listPrefix = async (prefix: string): Promise<AssetItem[]> => {
     const out: AssetItem[] = [];
@@ -1655,28 +1659,28 @@ export async function listAssets(
     return out;
   };
 
-  let out = await listPrefix(`assets/${assetFolder(episode, userId)}/`);
-  // 兼容迁移前的公共目录（仅首个管理员）
-  if (!out.length && userId === 1) {
-    out = await listPrefix(`assets/${String(episode.external_id || episode.id)}/`);
+  let out = await listPrefix(`assets/${assetFolder(episode)}/`);
+  // 兼容迁移前的公共目录 assets/<剧ID>/
+  if (!out.length && episode.external_id) {
+    out = await listPrefix(`assets/${String(episode.external_id)}/`);
   }
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-export async function scanAssets(env: Env, episode: Episode, user: User): Promise<void> {
-  const files = await listAssets(env.ASSETS, episode, user.id);
+export async function scanAssets(env: Env, episode: Episode, _user?: User): Promise<void> {
+  const files = await listAssets(env.ASSETS, episode);
   const imgs = files.filter((f) => IMG_EXT.some((ext) => f.name.toLowerCase().endsWith(ext)));
   const vids = files.filter((f) => VIDEO_EXT.some((ext) => f.name.toLowerCase().endsWith(ext)));
   const largest = (list: AssetItem[]) => list.reduce((a, b) => (b.size > a.size ? b : a)).name;
   const cover = imgs.length ? largest(imgs) : episode.cover_file;
   const video = vids.length ? largest(vids) : episode.video_file;
-  await env.DB.prepare("UPDATE episodes SET cover_file=?, video_file=? WHERE user_id=? AND id=?")
-    .bind(cover, video, user.id, episode.id)
+  await env.DB.prepare("UPDATE episodes SET cover_file=?, video_file=? WHERE id=?")
+    .bind(cover, video, episode.id)
     .run();
 }
 
-/** 统计当前用户各剧 R2 目录里的分集视频数量（按集号去重，兼容旧公共目录）。 */
-async function episodeVideoCounts(bucket: R2Bucket, userId: number): Promise<Map<string, Set<string>>> {
+/** 统计共享库各剧 R2 目录里的分集视频数量（按集号去重，兼容旧公共目录）。 */
+async function episodeVideoCounts(bucket: R2Bucket): Promise<Map<string, Set<string>>> {
   const counts = new Map<string, Set<string>>();
   const mark = (folder: string, name: string) => {
     const key = name.toLowerCase();
@@ -1684,26 +1688,30 @@ async function episodeVideoCounts(bucket: R2Bucket, userId: number): Promise<Map
     if (set) set.add(key);
     else counts.set(folder, new Set([key]));
   };
-  const scan = async (prefix: string, legacy: boolean) => {
-    let cursor: string | undefined;
-    for (;;) {
-      const listed = await bucket.list({ prefix, cursor });
-      for (const obj of listed.objects) {
-        const rest = obj.key.slice(prefix.length);
-        const slash = rest.indexOf("/");
-        if (slash <= 0) continue;
-        const folder = rest.slice(0, slash);
-        if (legacy && /^u\d+$/.test(folder)) continue;
-        const name = rest.slice(slash + 1);
-        if (name.includes("/") || !/^ep\d+\.(mp4|mov|webm|m4v)$/i.test(name)) continue;
-        mark(folder, name);
+  let cursor: string | undefined;
+  for (;;) {
+    const listed = await bucket.list({ prefix: "assets/", cursor });
+    for (const obj of listed.objects) {
+      const rest = obj.key.slice("assets/".length);
+      const parts = rest.split("/");
+      let folder = "";
+      let name = "";
+      if (parts.length === 3 && (parts[0] === "shared" || /^u\d+$/.test(parts[0]))) {
+        folder = parts[1];
+        name = parts[2];
+      } else if (parts.length === 2) {
+        folder = parts[0];
+        name = parts[1];
+      } else {
+        continue;
       }
-      if (!listed.truncated) break;
-      cursor = listed.cursor;
+      if (!folder || folder === "page-avatars" || folder === "downloads") continue;
+      if (!/^ep\d+\.(mp4|mov|webm|m4v)$/i.test(name)) continue;
+      mark(folder, name);
     }
-  };
-  await scan(`assets/u${userId}/`, false);
-  if (userId === 1) await scan("assets/", true);
+    if (!listed.truncated) break;
+    cursor = listed.cursor;
+  }
   return counts;
 }
 
@@ -1813,22 +1821,40 @@ const fmtHitHot = (n: number): string => {
 };
 
 export async function viewEpisodes(env: Env, origin: string, user: User): Promise<string> {
-  const eps = await env.DB.prepare("SELECT * FROM episodes WHERE user_id=? ORDER BY id DESC")
-    .bind(user.id)
-    .all<Episode>();
+  try {
+    await maybeRecycleStaleEpisodes(env.DB);
+  } catch {
+    // 回收检查失败不影响页面
+  }
+  // 全平台共享剧库（回收站中的剧不在列表展示）
+  const eps = await env.DB.prepare("SELECT * FROM episodes WHERE status<>'recycled' ORDER BY id DESC").all<Episode>();
   const hitData = await loadHitMatcher(env, user.id);
+  const myLinkRows = await env.DB.prepare(
+    "SELECT episode_id, promo_url, app_url FROM user_drama_links WHERE user_id=?",
+  )
+    .bind(user.id)
+    .all<{ episode_id: number; promo_url: string; app_url: string }>();
+  const myLinkMap = new Map(myLinkRows.results.map((r) => [r.episode_id, r]));
   const linkCounts = await env.DB.prepare(
     "SELECT episode_id AS id, COUNT(*) AS n FROM links WHERE user_id=? GROUP BY episode_id",
   )
     .bind(user.id)
     .all<{ id: number; n: number }>();
   const linkMap = new Map(linkCounts.results.map((r) => [r.id, r.n]));
-  const videoCounts = await episodeVideoCounts(env.ASSETS, user.id);
+  const globalClickRows = await env.DB.prepare(
+    "SELECT l.episode_id AS id, COUNT(*) AS c FROM clicks k JOIN links l ON l.id=k.link_id GROUP BY l.episode_id",
+  ).all<{ id: number; c: number }>();
+  const globalClickMap = new Map(globalClickRows.results.map((r) => [r.id, Number(r.c || 0)]));
+  const videoCounts = await episodeVideoCounts(env.ASSETS);
   const videoCountFor = (ep: Episode) => {
-    const folder = String(ep.external_id || ep.id);
-    const set = videoCounts.get(folder);
+    const set = videoCounts.get(String(ep.external_id || ep.id));
     return set ? set.size : ep.video_file ? 1 : 0;
   };
+
+  const missingMyLink = eps.results.filter((ep) => {
+    const my = myLinkMap.get(ep.id);
+    return ep.status === "active" && !(my && (my.promo_url || "").trim());
+  }).length;
 
   const cards = eps.results
     .map((ep) => {
@@ -1836,7 +1862,8 @@ export async function viewEpisodes(env: Env, origin: string, user: User): Promis
         .filter(Boolean)
         .join(" ")
         .toLowerCase();
-      const hasCopy = Boolean(ep.promo_copy);
+      const hasCopy = Boolean(episodeCopyTemplate(ep));
+      const myLink = Boolean((myLinkMap.get(ep.id)?.promo_url || "").trim());
       const parts = videoCountFor(ep);
       const lang = ep.language || detectLanguage(ep.title, ep.promo_copy ?? "");
       const offline = ep.status === "offline";
@@ -1856,19 +1883,21 @@ export async function viewEpisodes(env: Env, origin: string, user: User): Promis
         `<div class="sub">ID ${e(ep.external_id || "-")}${lang ? ` · ${e(lang)}` : ""}${ep.series_name ? ` · ${e(ep.series_name)}` : ""}</div>` +
         '<div class="foot">' +
         `<span><b>${parts}</b> 集</span>` +
-        `<span>短链 <b>${linkMap.get(ep.id) ?? 0}</b></span>` +
-        `<span class="${hasCopy ? "ok" : "miss"}" style="margin-left:auto">${offline ? "暂停发布" : hasCopy ? "文案 ✓" : "缺文案"}</span>` +
+        `<span>全平台点击 <b>${globalClickMap.get(ep.id) ?? 0}</b></span>` +
+        `<span class="${myLink ? "ok" : "miss"}">${myLink ? "我的链接 ✓" : "缺我的链接"}</span>` +
+        `<span class="${hasCopy ? "ok" : "miss"}">${offline ? "暂停发布" : hasCopy ? "文案 ✓" : "缺文案"}</span>` +
         "</div></div></a>"
       );
     })
     .join("");
 
   const body = `
-<h1>选剧与素材</h1>
-<div class="sub">点击剧卡片进入「剧内容」查看封面、推广文案与分发短链。素材由客户端拉取上传后自动登记；每个注册账号最多保留 100 部剧，超量后自动删除最旧的已发布旧剧并清理 R2 素材。</div>
+<h1>选剧与素材（全平台共享剧库）</h1>
+<div class="sub">全平台共用一份剧集资料与 R2 素材；每个用户使用自己的王牌推广链接，短链按「主页 × 剧」自动生成。无流量且入库超过 3 个月的剧会自动移入历史剧回收站，由管理员处理。</div>
 <div class="searchbar">
   <input id="epq" placeholder="搜索剧名 / 剧 ID / 上游" autocomplete="off">
-  <span class="tag">共 ${eps.results.length} 部剧</span>
+  <span class="tag">共享库共 ${eps.results.length} 部剧</span>
+  ${missingMyLink ? `<span class="tag" style="color:var(--red);border-color:var(--red)">待补我的链接 ${missingMyLink} 部</span>` : ""}
   ${
     hitData.count
       ? `<span class="tag" style="color:var(--gold);border-color:#4a3a1c">官方爆款标记 · ${hitData.count} 部 · 同步 ${e(hitData.snap?.fetched_at || "-")}</span>`
@@ -1887,14 +1916,14 @@ export async function viewEpisodes(env: Env, origin: string, user: User): Promis
       <div><label>上游平台</label><input name="upstream" placeholder="StardustTV"></div>
     </div>
     <div class="formrow">
-      <div><label>推广短链（官方）</label><input name="promo_url" required placeholder="https://abroad.yd126.com/ab_short/..."></div>
-      <div><label>APP 链接（官方）</label><input name="app_url" placeholder="https://abroad.yd126.com/ab_short/..."></div>
+      <div><label>我的王牌推广链接（必填）</label><input name="promo_url" required placeholder="https://abroad.yd126.com/ab_short/..."></div>
+      <div><label>我的 APP 链接</label><input name="app_url" placeholder="https://abroad.yd126.com/ab_short/..."></div>
       <div><label>分成 %</label><input name="share_rate" type="number" step="0.1" value="57.6"></div>
       <div><label>封面文件名</label><input name="cover_file" placeholder="cover_3x4.jpg"></div>
     </div>
     <div class="actions">
       <button class="btn primary" type="submit">登记剧集</button>
-      <span class="tag">短链会按「主页 × 剧」自动生成</span>
+      <span class="tag">剧 ID 已存在时只保存我的王牌链接，不会重复建剧</span>
     </div>
   </form>
 </div>
@@ -1931,10 +1960,9 @@ export async function viewEpisodeDetail(
   origin: string,
   id: number,
   user: User,
+  msg = "",
 ): Promise<string> {
-  const ep = await env.DB.prepare("SELECT * FROM episodes WHERE user_id=? AND id=?")
-    .bind(user.id, id)
-    .first<Episode>();
+  const ep = await env.DB.prepare("SELECT * FROM episodes WHERE id=?").bind(id).first<Episode>();
   if (!ep) {
     return page(
       "剧集不存在",
@@ -1945,8 +1973,16 @@ export async function viewEpisodeDetail(
     );
   }
 
+  const myLink = await getUserDramaLink(env.DB, user.id, id);
+  const myPromo = (myLink?.promo_url || "").trim();
+  const myApp = (myLink?.app_url || "").trim();
+  const uploader = await env.DB.prepare("SELECT id,email,name FROM users WHERE id=?")
+    .bind(ep.user_id)
+    .first<{ id: number; email: string; name: string }>();
+  const canManage = user.role === "admin" || ep.user_id === user.id;
   const assetDir = assetFolder(ep, user.id);
   const offline = ep.status === "offline";
+  const recycled = ep.status === "recycled";
   const hitData = await loadHitMatcher(env, user.id);
   const hit = hitData.match(ep.title);
   const links = await env.DB.prepare(
@@ -1961,6 +1997,14 @@ export async function viewEpisodeDetail(
       name: string | null;
       clicks: number;
     }>();
+  const globalStat = await env.DB.prepare(
+    "SELECT" +
+      " (SELECT COUNT(*) FROM clicks k JOIN links l ON l.id=k.link_id WHERE l.episode_id=?) AS clicks," +
+      " (SELECT COUNT(*) FROM posts p WHERE p.episode_id=? AND p.status='published') AS published," +
+      " (SELECT COUNT(*) FROM user_drama_links ul WHERE ul.episode_id=? AND COALESCE(ul.promo_url,'')<>'') AS link_users",
+  )
+    .bind(id, id, id)
+    .first<{ clicks: number; published: number; link_users: number }>();
 
   const linkRows = links.results
     .map(
@@ -1977,6 +2021,7 @@ export async function viewEpisodeDetail(
   const parts =
     assets.filter((a) => /^ep\d+\.(mp4|mov|webm|m4v)$/i.test(a.name)).length || (ep.video_file ? 1 : 0);
   const lang = ep.language || detectLanguage(ep.title, ep.promo_copy ?? "");
+  const template = episodeCopyTemplate(ep);
   let assetHtml: string;
   if (assets.length) {
     const assetRows = assets
@@ -2004,29 +2049,12 @@ export async function viewEpisodeDetail(
       <span class="mono">npm run assets:upload</span> 后点「扫描 R2 素材」。</div>`;
   }
 
-  const body = `
-<div style="margin-bottom:14px"><a class="btn sm" href="/episodes">← 返回剧列表</a></div>
-<div class="detailhead">
-  ${posterBlock(ep, user.id)}
-  <div>
-    <h1>${e(ep.title)}</h1>
-    <div class="sub" style="margin-bottom:0">${e(ep.series_name || "未填写系列 / 来源")}</div>
-    <div class="pills">
-      ${hit ? `<span class="pill hitpill">官方爆款${hit.rank_no > 0 ? ` #${e(String(hit.rank_no))}` : ""}${hit.hot > 0 ? ` · 热度 ${e(fmtHitHot(hit.hot))}` : ""}</span>` : ""}
-      <span class="pill" style="color:${offline ? "var(--red)" : "var(--green)"};border-color:${offline ? "var(--red)" : "var(--green)"}">${offline ? "已下线" : "发布中"}</span>
-      <span class="pill">剧 ID ${e(ep.external_id || "-")}</span>
-      <span class="pill">语言 ${e(lang || "未识别")}</span>
-      <span class="pill">剧方 ${e(ep.publisher_id || "-")}</span>
-      <span class="pill">上游 ${e(ep.upstream || "-")}</span>
-      <span class="pill">分成 ${e(ep.share_rate)}%</span>
-      <span class="pill">分集 ${parts}</span>
-      <span class="pill">短链 ${links.results.length}</span>
-      <span class="pill">R2 素材 ${assets.length}</span>
-      <span class="pill">${ep.promo_copy ? "推广文案已拉取" : "缺推广文案"}</span>
-    </div>
-    <div class="actions">
-      <form method="post" action="/episodes/${ep.id}/status" style="display:inline"
-        onsubmit="return confirm('${offline ? "重新上线后，自动计划会重新纳入这部剧。确定上线？" : "下线后不再生成新的发布任务，未开始的计划会被取消；已发布内容保留。确定下线？"}')">
+  const statusText = recycled ? "回收站中" : offline ? "已下线" : "发布中";
+  const statusColor = recycled || offline ? "var(--red)" : "var(--green)";
+  const manageActions =
+    canManage && !recycled
+      ? `<form method="post" action="/episodes/${ep.id}/status" style="display:inline"
+        onsubmit="return confirm('${offline ? "重新上线后，全平台自动计划会重新纳入这部剧。确定上线？" : "下线会影响全平台：所有用户未开始的任务会被取消；已发布内容保留。确定下线？"}')">
         <input type="hidden" name="status" value="${offline ? "active" : "offline"}">
         <button class="btn sm ${offline ? "primary" : "danger"}" type="submit">${offline ? "重新上线" : "下线剧集"}</button>
       </form>
@@ -2034,52 +2062,150 @@ export async function viewEpisodeDetail(
         <button class="btn sm" type="submit">扫描 R2 素材</button>
       </form>
       <form method="post" action="/episodes/${ep.id}/delete" style="display:inline"
-        onsubmit="return confirm('确定删除这部剧？相关短链、发布计划、文案以及 R2 素材会一并删除，无法恢复。')">
+        onsubmit="return confirm('确定彻底删除这部共享剧？全平台的短链、记录、文案以及 R2 素材会一并删除，无法恢复。')">
         <button class="btn sm danger" type="submit">删除剧</button>
-      </form>
-      <span class="tag">扫描只补充封面/视频；剧名等由客户端上传时同步</span>
+      </form>`
+      : "";
+  const metadataHtml = canManage
+    ? `<form method="post" action="/episodes/${ep.id}/update">
+    <div class="formrow">
+      <div><label>剧名</label><input name="title" value="${e(ep.title)}"></div>
+      <div><label>封面文件名</label><input name="cover_file" value="${e(ep.cover_file)}"></div>
+      <div><label>视频文件名</label><input name="video_file" value="${e(ep.video_file)}"></div>
+      <div><label>分成 %</label><input name="share_rate" type="number" step="0.1" value="${e(ep.share_rate)}"></div>
+    </div>
+    <div class="formrow">
+      <div><label>系列 / 来源</label><input name="series_name" value="${e(ep.series_name)}"></div>
+      <div><label>上游</label><input name="upstream" value="${e(ep.upstream)}"></div>
+      <div><label>备注</label><input name="note" value="${e(ep.note)}"></div>
+    </div>
+    <div class="formrow">
+      <div style="grid-column:1/-1"><label>官方推广文案模板（{{PROMO_LINK}} / {{APP_LINK}} 生成任务时替换成各用户自己的平台短链）</label>
+        <textarea name="promo_copy" rows="6" placeholder="从推广列表拉取时自动填充">${e(template)}</textarea></div>
+    </div>
+    <div class="actions">
+      <button class="btn primary" type="submit">保存共享资料</button>
+      <span class="tag">只有上传者和管理员可以修改；不会改动任何用户的王牌链接</span>
+    </div>
+  </form>`
+    : `<div class="muted" style="font-size:12px">只有上传者（${e(uploader?.name || uploader?.email || `#${ep.user_id}`)}）和管理员可以修改共享剧资料。</div>
+    <div class="formrow" style="margin-top:8px">
+      <div><label>剧名</label><input value="${e(ep.title)}" readonly></div>
+      <div><label>系列 / 来源</label><input value="${e(ep.series_name || "")}" readonly></div>
+      <div><label>上游</label><input value="${e(ep.upstream || "")}" readonly></div>
+      <div><label>分成 %</label><input value="${e(ep.share_rate)}" readonly></div>
+    </div>
+    <div class="formrow">
+      <div style="grid-column:1/-1"><label>官方推广文案模板</label>
+        <textarea rows="6" readonly>${e(template)}</textarea></div>
+    </div>`;
+
+  const body = `
+<div style="margin-bottom:14px"><a class="btn sm" href="/episodes">← 返回剧列表</a>
+  ${recycled && user.role === "admin" ? ' <a class="btn sm" href="/recycle-bin">去回收站</a>' : ""}</div>
+${msg ? `<div class="card" style="color:var(--gold)">${e(msg)}</div>` : ""}
+<div class="detailhead">
+  ${posterBlock(ep, user.id)}
+  <div>
+    <h1>${e(ep.title)}</h1>
+    <div class="sub" style="margin-bottom:0">${e(ep.series_name || "未填写系列 / 来源")}</div>
+    <div class="pills">
+      ${hit ? `<span class="pill hitpill">官方爆款${hit.rank_no > 0 ? ` #${e(String(hit.rank_no))}` : ""}${hit.hot > 0 ? ` · 热度 ${e(fmtHitHot(hit.hot))}` : ""}</span>` : ""}
+      <span class="pill" style="color:${statusColor};border-color:${statusColor}">${statusText}</span>
+      <span class="pill">剧 ID ${e(ep.external_id || "-")}</span>
+      <span class="pill">语言 ${e(lang || "未识别")}</span>
+      <span class="pill">剧方 ${e(ep.publisher_id || "-")}</span>
+      <span class="pill">上游 ${e(ep.upstream || "-")}</span>
+      <span class="pill">分成 ${e(ep.share_rate)}%</span>
+      <span class="pill">分集 ${parts}</span>
+      <span class="pill">全平台点击 ${globalStat?.clicks ?? 0}</span>
+      <span class="pill">全平台已发 ${globalStat?.published ?? 0}</span>
+      <span class="pill">已配链接用户 ${globalStat?.link_users ?? 0}</span>
+      <span class="pill">上传者 ${e(uploader?.name || uploader?.email || `#${ep.user_id}`)}</span>
+      ${recycled && ep.recycled_at ? `<span class="pill">回收时间 ${e(ep.recycled_at)}</span>` : ""}
+    </div>
+    <div class="actions">
+      ${manageActions}
+      ${!myPromo && !recycled ? '<span class="tag" style="color:var(--red);border-color:var(--red)">待补我的王牌链接：缺链接不会排入我的任务</span>' : ""}
     </div>
   </div>
 </div>
 
 <div class="card">
-  <h2>剧信息与推广文案</h2>
-  <form method="post" action="/episodes/${ep.id}/update">
+  <h2>我的王牌链接</h2>
+  <div class="sub" style="margin-top:0">每部剧在王牌侧都有独立推广链接；这里只保存并用于当前账号自己的主页和任务。链接原样保存、原样跳转，不追加参数、不改写，王牌归因不受影响。</div>
+  ${myPromo ? "" : '<div class="miss" style="margin-bottom:8px">还没有填写我的王牌推广链接，该剧不会进入当前账号的排期。</div>'}
+  <form method="post" action="/episodes/${ep.id}/my-links">
     <div class="formrow">
-      <div><label>封面文件名</label><input name="cover_file" value="${e(ep.cover_file)}"></div>
-      <div><label>视频文件名</label><input name="video_file" value="${e(ep.video_file)}"></div>
-      <div><label>分成 %</label><input name="share_rate" type="number" step="0.1" value="${e(ep.share_rate)}"></div>
-      <div><label>备注</label><input name="note" value="${e(ep.note)}"></div>
-    </div>
-    <div class="formrow">
-      <div><label>推广短链（官方）</label><input name="promo_url" value="${e(ep.promo_url)}"></div>
-      <div><label>APP 链接（官方）</label><input name="app_url" value="${e(ep.app_url)}"></div>
-      <div><label>系列 / 来源</label><input name="series_name" value="${e(ep.series_name)}"></div>
-      <div><label>上游</label><input name="upstream" value="${e(ep.upstream)}"></div>
-    </div>
-    <div class="formrow">
-      <div style="grid-column:1/-1"><label>官方推广文案（生成时自动替换成该主页短链）</label>
-        <textarea name="promo_copy" rows="6" placeholder="从推广列表拉取时自动填充">${e(ep.promo_copy)}</textarea></div>
+      <div><label>我的王牌推广链接</label><input name="promo_url" required value="${e(myPromo)}" placeholder="https://abroad.yd126.com/ab_short/..."></div>
+      <div><label>我的 APP 链接（可选）</label><input name="app_url" value="${e(myApp)}" placeholder="https://abroad.yd126.com/ab_short/..."></div>
     </div>
     <div class="actions">
-      <button class="btn primary" type="submit">保存</button>
-      <span class="tag">保存后新计划才会使用新链接</span>
+      <button class="btn primary" type="submit">保存我的王牌链接</button>
+      <span class="tag">保存后自动更新当前账号所有主页的 /l/ 短链目标，历史帖子短链同步生效</span>
     </div>
   </form>
 </div>
 
 <div class="card">
-  <h2>R2 素材目录</h2>
+  <h2>共享剧资料与推广文案模板</h2>
+  ${metadataHtml}
+</div>
+
+<div class="card">
+  <h2>R2 素材目录（全平台共享）</h2>
   ${assetHtml}
 </div>
 
 <div class="card">
-  <h2>分发短链</h2>
+  <h2>我的分发短链</h2>
   <table><thead><tr><th>平台</th><th>主页</th><th>类型</th><th>路径</th><th>点击</th><th></th></tr></thead>
-  <tbody>${linkRows || '<tr><td colspan="6" class="muted">还没有短链。新增主页或保存推广链接后会自动生成。</td></tr>'}</tbody></table>
+  <tbody>${linkRows || '<tr><td colspan="6" class="muted">还没有短链。新增主页或保存我的王牌链接后会自动生成。</td></tr>'}</tbody></table>
 </div>
 `;
   return page(ep.title, "/episodes", body, user);
+}
+
+/** 历史剧回收站（仅管理员）：展示自动回收的剧，可恢复上线或彻底删除。 */
+export async function viewRecycleBin(env: Env, user: User, msg = ""): Promise<string> {
+  const rows = await env.DB.prepare(
+    "SELECT e.*," +
+      " (SELECT COUNT(*) FROM clicks k JOIN links l ON l.id=k.link_id WHERE l.episode_id=e.id) AS clicks," +
+      " (SELECT COUNT(*) FROM posts p WHERE p.episode_id=e.id AND p.status='published') AS published" +
+      " FROM episodes e WHERE e.status='recycled' ORDER BY e.recycled_at DESC, e.id DESC",
+  ).all<Episode & { clicks: number; published: number }>();
+  const items = rows.results
+    .map(
+      (ep) =>
+        `<tr><td><a href="/episodes/${ep.id}">${e(ep.title)}</a></td>` +
+        `<td class="mono">${e(ep.external_id || "-")}</td>` +
+        `<td>${e(ep.language || "-")}</td>` +
+        `<td>${e(ep.created_at)}</td>` +
+        `<td>${e(ep.recycled_at || "-")}</td>` +
+        `<td>${Number(ep.clicks || 0)}</td>` +
+        `<td>${Number(ep.published || 0)}</td>` +
+        `<td><form method="post" action="/recycle-bin/${ep.id}/restore" style="display:inline">` +
+        '<button class="btn sm primary" type="submit">恢复上线</button></form> ' +
+        `<form method="post" action="/recycle-bin/${ep.id}/delete" style="display:inline"` +
+        ` onsubmit="return confirm('彻底删除《${e(ep.title)}》？全平台关联记录与 R2 素材将永久删除。')">` +
+        '<button class="btn sm danger" type="submit">彻底删除</button></form></td></tr>',
+    )
+    .join("");
+  const body = `
+<h1>历史剧回收站</h1>
+<div class="sub">入库超过 3 个月、全平台无点击且无互动数据、并且没有待发任务或计划的共享剧，会自动移入这里；不会因为单个用户超过 100 部而删除共享剧。管理员可恢复上线或彻底删除，系统每 6 小时最多自动检查一次。</div>
+${msg ? `<div class="card" style="color:var(--gold)">${e(msg)}</div>` : ""}
+<div class="actions" style="margin-bottom:12px">
+  <form method="post" action="/recycle-bin/scan" style="display:inline">
+    <button class="btn primary" type="submit">立即检查可回收剧</button>
+  </form>
+  <span class="tag">回收站中共 ${rows.results.length} 部剧</span>
+</div>
+<div class="card">
+<table><thead><tr><th>剧名</th><th>剧 ID</th><th>语言</th><th>入库时间</th><th>回收时间</th><th>全平台点击</th><th>已发布</th><th>操作</th></tr></thead>
+<tbody>${items || '<tr><td colspan="8" class="muted">回收站为空。</td></tr>'}</tbody></table>
+</div>`;
+  return page("历史剧回收站", "/recycle-bin", body, user);
 }
 
 // ---------------------------------------------------------------- 发布队列
@@ -2309,7 +2435,11 @@ export async function viewQueue(
   )
     .bind(user.id)
     .all<{ id: number; platform: string; name: string }>();
-  const episodes = await env.DB.prepare("SELECT id, title FROM episodes WHERE user_id=? AND status='active' ORDER BY id")
+  const episodes = await env.DB.prepare(
+    "SELECT e.id, e.title FROM episodes e WHERE e.status='active'" +
+      " AND EXISTS (SELECT 1 FROM user_drama_links ul WHERE ul.episode_id=e.id AND ul.user_id=?" +
+      "   AND COALESCE(ul.promo_url,'')<>'') ORDER BY e.id",
+  )
     .bind(user.id)
     .all<{
     id: number;
@@ -4095,7 +4225,11 @@ export async function viewAccountPlans(env: Env, user: User, note = ""): Promise
       timezone: string;
     }>();
   const episodes = await db
-    .prepare("SELECT id, title, external_id FROM episodes WHERE user_id=? AND status='active' ORDER BY created_at, id")
+    .prepare(
+      "SELECT e.id, e.title, e.external_id FROM episodes e WHERE e.status='active'" +
+        " AND EXISTS (SELECT 1 FROM user_drama_links ul WHERE ul.episode_id=e.id AND ul.user_id=?" +
+        "   AND COALESCE(ul.promo_url,'')<>'') ORDER BY e.created_at, e.id",
+    )
     .bind(user.id)
     .all<{ id: number; title: string; external_id: string | null }>();
   const templateIds = new Map(templates.results.map((t) => [t.id, t]));

@@ -85,7 +85,23 @@ export interface Episode {
   share_rate: number;
   note: string | null;
   status: string;
+  /** 共享库素材目录前缀（assets/<asset_prefix>/）；存量剧为 u<上传者>/<剧ID>，新剧为 shared/<剧ID> */
+  asset_prefix?: string | null;
+  /** 官方文案模板：王牌链接已替换成 {{PROMO_LINK}} / {{APP_LINK}} 占位符，避免串用上传者链接 */
+  copy_template?: string | null;
+  /** 移入历史剧回收站的时间（status='recycled' 时有效） */
+  recycled_at?: string | null;
   created_at: string;
+}
+
+export interface UserDramaLink {
+  id: number;
+  user_id: number;
+  episode_id: number;
+  promo_url: string;
+  app_url: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface Link {
@@ -484,21 +500,115 @@ export function detectLanguage(title: string, copy = ""): string {
   return best || "英语";
 }
 
-/** 按「账号 × 剧」确保短链存在，返回完整短链地址。 */
+export const PROMO_LINK_TOKEN = "{{PROMO_LINK}}";
+export const APP_LINK_TOKEN = "{{APP_LINK}}";
+
+/** 清洗官方文案里的王牌短链：上传者的链接统一变占位符，绝不带到其他用户任务里。 */
+export function sanitizePromoCopy(copy: string, promo?: string | null, app?: string | null): string {
+  let s = String(copy ?? "").trim();
+  if (!s) return "";
+  const promoUrl = String(promo ?? "").trim();
+  const appUrl = String(app ?? "").trim();
+  if (appUrl && appUrl !== promoUrl) s = s.split(appUrl).join(APP_LINK_TOKEN);
+  if (promoUrl) s = s.split(promoUrl).join(PROMO_LINK_TOKEN);
+  if (appUrl && appUrl === promoUrl) s = s.split(appUrl).join(PROMO_LINK_TOKEN);
+  // 兼容官方文案里带的是别的 ab_short 链接（例如官方公共链接）
+  s = s.replace(/https?:\/\/abroad\.yd126\.com\/ab_short\/[A-Za-z0-9/_\-.?=&%]+/g, (raw) => {
+    const hitApp = appUrl && raw === appUrl;
+    return hitApp ? APP_LINK_TOKEN : PROMO_LINK_TOKEN;
+  });
+  return s;
+}
+
+/** 读取共享剧文案模板；存量剧没有 copy_template 时按字段即时清洗。 */
+export function episodeCopyTemplate(
+  ep: Pick<Episode, "copy_template" | "promo_copy" | "promo_url" | "app_url">,
+): string {
+  const tpl = String(ep.copy_template ?? "").trim();
+  if (tpl) return tpl;
+  return sanitizePromoCopy(ep.promo_copy ?? "", ep.promo_url, ep.app_url);
+}
+
+export function episodeAssetPrefix(
+  ep: Pick<Episode, "asset_prefix" | "user_id" | "external_id" | "id">,
+): string {
+  const saved = String(ep.asset_prefix ?? "").trim();
+  if (saved) return saved;
+  return `u${ep.user_id}/${ep.external_id || ep.id}`;
+}
+
+/** 读取某用户在某部剧上的王牌推广链接（原样保存，不做改写）。 */
+export async function getUserDramaLink(
+  db: D1Database,
+  userId: number,
+  episodeId: number,
+): Promise<UserDramaLink | null> {
+  return db
+    .prepare("SELECT * FROM user_drama_links WHERE user_id=? AND episode_id=?")
+    .bind(userId, episodeId)
+    .first<UserDramaLink>();
+}
+
+/** 同步该用户在某部剧上的全部平台短链目标（切换王牌链接后历史帖子短链同步生效）。 */
+export async function syncUserDramaLinkTargets(
+  db: D1Database,
+  userId: number,
+  episodeId: number,
+  promoUrl: string,
+  appUrl: string,
+): Promise<void> {
+  await db.batch([
+    db
+      .prepare("UPDATE links SET target_url=? WHERE user_id=? AND episode_id=? AND kind='episode'")
+      .bind(promoUrl, userId, episodeId),
+    db
+      .prepare("UPDATE links SET target_url=? WHERE user_id=? AND episode_id=? AND kind='app'")
+      .bind(appUrl, userId, episodeId),
+  ]);
+}
+
+/** 维护「用户 × 剧」自己的王牌链接；原样保存，不改写链接。 */
+export async function upsertUserDramaLink(
+  db: D1Database,
+  userId: number,
+  episodeId: number,
+  promoUrl: string,
+  appUrl: string,
+): Promise<void> {
+  const now = nowTs();
+  await db
+    .prepare(
+      "INSERT INTO user_drama_links(user_id,episode_id,promo_url,app_url,created_at,updated_at)" +
+        " VALUES(?,?,?,?,?,?)" +
+        " ON CONFLICT(user_id,episode_id) DO UPDATE SET promo_url=excluded.promo_url," +
+        " app_url=excluded.app_url, updated_at=excluded.updated_at",
+    )
+    .bind(userId, episodeId, promoUrl.trim(), appUrl.trim(), now, now)
+    .run();
+  await syncUserDramaLinkTargets(db, userId, episodeId, promoUrl.trim(), appUrl.trim());
+}
+
+/** 按「账号 × 剧」确保短链存在，目标取该主页所属用户自己的王牌链接。 */
 export async function ensureLink(
   db: D1Database,
   account: Account,
   episode: Episode,
   kind: "episode" | "app",
   origin: string,
+  ownLink?: UserDramaLink | null,
 ): Promise<string> {
+  const mapping = ownLink !== undefined ? ownLink : await getUserDramaLink(db, account.user_id, episode.id);
+  const target = kind === "episode" ? (mapping?.promo_url || "").trim() : (mapping?.app_url || "").trim();
   const row = await db
-    .prepare("SELECT code FROM links WHERE account_id=? AND episode_id=? AND kind=?")
+    .prepare("SELECT code, target_url FROM links WHERE account_id=? AND episode_id=? AND kind=?")
     .bind(account.id, episode.id, kind)
-    .first<{ code: string }>();
-  if (row) return `${origin}/l/${row.code}`;
-
-  const target = kind === "episode" ? episode.promo_url : episode.app_url;
+    .first<{ code: string; target_url: string }>();
+  if (row) {
+    if (target && row.target_url !== target) {
+      await db.prepare("UPDATE links SET target_url=? WHERE code=?").bind(target, row.code).run();
+    }
+    return `${origin}/l/${row.code}`;
+  }
   if (!target) return "";
 
   const abbr = account.platform === "facebook" ? "fb" : account.platform === "instagram" ? "ig" : "ot";
@@ -533,19 +643,21 @@ export function makeCopy(
   const epLabel = `EP${String(part).padStart(2, "0")}`;
   const multi = total > 1;
   const epText = multi ? `Episode ${part} of ${total}` : "Episode 1";
-  const official = (episode.promo_copy ?? "").trim();
-  const officialLink = (episode.promo_url ?? "").trim();
-  // 官方文案里带的是官方推广链接，换成该主页的可归因短链
-  const tracked = (link: string) => {
+  const official = episodeCopyTemplate(episode);
+  // 官方文案模板里的占位符换成该主页的归因短链（最终跳转到该用户自己的王牌链接）
+  const renderTemplate = (link: string, app: string, fallbackLink: string) => {
     if (!official) return "";
-    const body =
-      officialLink && official.includes(officialLink)
-        ? official.split(officialLink).join(link)
-        : `${official}\n\n🔗${link}`;
+    let body = official;
+    const hadPromo = body.includes(PROMO_LINK_TOKEN);
+    const hadApp = body.includes(APP_LINK_TOKEN);
+    body = body.split(PROMO_LINK_TOKEN).join(link || fallbackLink);
+    body = body.split(APP_LINK_TOKEN).join(app || "");
+    if (!hadPromo && link) body += `\n\n🔗${link}`;
+    if (!hadApp && app && !body.includes(app)) body += `\n📲 Get the app: ${app}`;
     return multi ? `📺 ${epLabel}\n\n${body}` : body;
   };
   if (platform === "facebook" || platform === "facebook_profile") {
-    let caption = tracked(promo) ||
+    let caption = renderTemplate(promo, appLink, promo) ||
       "She was never supposed to survive the night the Alpha King found her.\n\n" +
       `"${title}" - a werewolf romance about a fated bond that should not exist, ` +
       "and a family that will do anything to break it.\n\n" +
@@ -569,9 +681,11 @@ export function makeCopy(
   }
   if (platform === "instagram") {
     const stripped = official
-      ? (officialLink && official.includes(officialLink)
-          ? official.split(officialLink).join("link in bio")
-          : `${official}\n\nlink in bio`)
+      ? official
+          .split(PROMO_LINK_TOKEN)
+          .join("link in bio")
+          .split(APP_LINK_TOKEN)
+          .join("link in bio")
       : "";
     const caption = (multi && stripped ? `📺 ${epLabel}\n\n${stripped}` : stripped) ||
       "One glance from the Alpha King and her whole life changed.\n\n" +
@@ -586,7 +700,7 @@ export function makeCopy(
       cta: "link in bio",
     };
   }
-  const caption = tracked(promo) ||
+  const caption = renderTemplate(promo, appLink, promo) ||
     `"${title}" - ${epText} is live. Werewolf romance, new episodes daily.\n\n${promo}`;
   return { caption, first_comment: "", link: promo, cta: "link in post" };
 }
@@ -678,19 +792,19 @@ export async function backfillDraftCopy(
 }
 
 /** R2 里该剧的分集视频（ep01.mp4 / ep02.mp4 / ep03.mp4）；没有分集时退回登记的单个视频。 */
-/** 每个用户的素材目录：assets/u<userId>/<剧ID>/。 */
-export function assetFolder(episode: Episode, userId: number): string {
-  return `u${userId}/${episode.external_id || episode.id}`;
+/** 共享素材目录按 asset_prefix 取；存量剧保留 u<上传者>/<剧ID>，新剧为 shared/<剧ID>。 */
+export function assetFolder(episode: Episode, _userId?: number): string {
+  return episodeAssetPrefix(episode);
 }
 
-export function assetKey(episode: Episode, userId: number, name: string): string {
-  return `assets/${assetFolder(episode, userId)}/${name}`;
+export function assetKey(episode: Episode, _userId: number | undefined, name: string): string {
+  return `assets/${assetFolder(episode)}/${name}`;
 }
 
 export async function episodeVideoFiles(
   bucket: R2Bucket,
   episode: Episode,
-  userId: number,
+  _userId?: number,
 ): Promise<string[]> {
   const listNames = async (prefix: string): Promise<string[]> => {
     const names: string[] = [];
@@ -707,10 +821,10 @@ export async function episodeVideoFiles(
     return names;
   };
 
-  let names = await listNames(`assets/${assetFolder(episode, userId)}/`);
-  // 兼容迁移前的公共目录（仅首个管理员）
-  if (!names.length && userId === 1) {
-    names = await listNames(`assets/${String(episode.external_id || episode.id)}/`);
+  let names = await listNames(`assets/${assetFolder(episode)}/`);
+  // 兼容迁移前的公共目录 assets/<剧ID>/
+  if (!names.length && episode.external_id) {
+    names = await listNames(`assets/${String(episode.external_id)}/`);
   }
   names.sort(
     (a, b) => Number(/\d+/.exec(a)?.[0] ?? 0) - Number(/\d+/.exec(b)?.[0] ?? 0) || a.localeCompare(b),
@@ -732,8 +846,8 @@ export async function generatePost(
   if ((existing?.c ?? 0) > 0) return 0;
 
   const episode = await db
-    .prepare("SELECT * FROM episodes WHERE user_id=? AND id=?")
-    .bind(plan.user_id, plan.episode_id)
+    .prepare("SELECT * FROM episodes WHERE id=? AND status='active'")
+    .bind(plan.episode_id)
     .first<Episode>();
   const account = await db
     .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
@@ -742,8 +856,10 @@ export async function generatePost(
   if (!episode || !account) return 0;
 
   const promo = await ensureLink(db, account, episode, "episode", origin);
+  // 共享库剧集必须已配置本人王牌推广链接，缺链接不生成任务，杜绝发出别人的链接
+  if (!promo) return 0;
   const appLink = await ensureLink(db, account, episode, "app", origin);
-  const videos = await episodeVideoFiles(bucket, episode, plan.user_id);
+  const videos = await episodeVideoFiles(bucket, episode);
   const parts = videos.length ? videos : [null];
   const total = parts.length;
 
@@ -905,8 +1021,8 @@ export async function publishPost(
 
   // 已下线的剧不再发布（含手动发布）
   const episodeStatus = await db
-    .prepare("SELECT status FROM episodes WHERE user_id=? AND id=?")
-    .bind(userId, post.episode_id)
+    .prepare("SELECT status FROM episodes WHERE id=?")
+    .bind(post.episode_id)
     .first<{ status: string }>();
   if (episodeStatus?.status === "offline") return false;
 
@@ -934,8 +1050,8 @@ export async function publishPost(
     .bind(userId, post.account_id)
     .first<Account>();
   const episode = await db
-    .prepare("SELECT * FROM episodes WHERE user_id=? AND id=?")
-    .bind(userId, post.episode_id)
+    .prepare("SELECT * FROM episodes WHERE id=?")
+    .bind(post.episode_id)
     .first<Episode>();
   const pageId = (account?.external_id || env.META_PAGE_ID || "").trim();
   const token = (account?.access_token || env.META_PAGE_ACCESS_TOKEN || "").trim();
@@ -1069,17 +1185,14 @@ export async function computeStats(db: D1Database, userId: number): Promise<Stat
     .bind(userId, userId, userId)
     .all<{ id: number; platform: string; name: string; clicks: number; published: number }>();
 
+  // 共享剧集：按剧汇总全平台点击与已发布量，沉淀全平台选剧经验
   const episodeRows = await db
     .prepare(
-      "SELECT e.id, e.title, COALESCE(ec.c,0) AS clicks, COALESCE(pc.c,0) AS published" +
-        " FROM episodes e" +
-        " LEFT JOIN (SELECT l.episode_id AS eid, COUNT(*) AS c FROM clicks k" +
-        "   JOIN links l ON l.id=k.link_id WHERE k.user_id=? GROUP BY l.episode_id) ec ON ec.eid=e.id" +
-        " LEFT JOIN (SELECT episode_id AS eid, COUNT(*) AS c FROM posts" +
-        "   WHERE user_id=? AND status='published' GROUP BY episode_id) pc ON pc.eid=e.id" +
-        " WHERE e.user_id=? ORDER BY e.id",
+      "SELECT e.id, e.title," +
+        " (SELECT COUNT(*) FROM clicks k JOIN links l ON l.id=k.link_id WHERE l.episode_id=e.id) AS clicks," +
+        " (SELECT COUNT(*) FROM posts p WHERE p.episode_id=e.id AND p.status='published') AS published" +
+        " FROM episodes e WHERE e.status<>'recycled' ORDER BY e.id",
     )
-    .bind(userId, userId, userId)
     .all<{ id: number; title: string; clicks: number; published: number }>();
 
   const postClicks = await one(
@@ -1645,13 +1758,18 @@ async function loadAutoPlanContent(
   userId: number,
 ): Promise<PlanContentItem[]> {
   const content: PlanContentItem[] = [];
+  // 共享剧集：只排该用户已配置本人王牌推广链接的剧，避免发出别人的链接
   const episodes = await db
-    .prepare("SELECT * FROM episodes WHERE user_id=? AND status='active' ORDER BY created_at, id")
+    .prepare(
+      "SELECT e.* FROM episodes e WHERE e.status='active'" +
+        " AND EXISTS (SELECT 1 FROM user_drama_links ul WHERE ul.episode_id=e.id AND ul.user_id=?" +
+        "   AND COALESCE(ul.promo_url,'')<>'') ORDER BY e.created_at, e.id",
+    )
     .bind(userId)
     .all<Episode>();
   let epOrder = 0;
   for (const ep of episodes.results) {
-    const files = await episodeVideoFiles(bucket, ep, userId);
+    const files = await episodeVideoFiles(bucket, ep);
     files.forEach((file, i) => {
       content.push({
         episode: ep,
@@ -1948,14 +2066,13 @@ export async function generatePlanPosts(
     | null = null;
   let created = 0;
 
-  // 全平台已排/已发素材统计（按账号去重）：用于优先从未被任何主页使用过的素材，
-  // 让多个主页的排期尽量错开，避免内容过于一致、聚集。
+  // 全平台已排/已发素材统计（按账号去重，跨用户）：共享库优先从未被任何主页使用过的素材，
+  // 让新剧被不同主页逐步测试，避免内容过度聚集。
   const globalUseRows = await db
     .prepare(
       "SELECT episode_id, COALESCE(video_file,'') AS video_file, COUNT(DISTINCT account_id) AS c" +
-        " FROM posts WHERE user_id=? GROUP BY episode_id, COALESCE(video_file,'')",
+        " FROM posts GROUP BY episode_id, COALESCE(video_file,'')",
     )
-    .bind(userId)
     .all<{ episode_id: number; video_file: string; c: number }>();
   const globalUse = new Map<string, number>();
   for (const row of globalUseRows.results) {
@@ -2004,12 +2121,16 @@ export async function generatePlanPosts(
       if (!content) {
         content = [];
         const episodes = await db
-          .prepare("SELECT * FROM episodes WHERE user_id=? AND status='active' ORDER BY created_at, id")
+          .prepare(
+            "SELECT e.* FROM episodes e WHERE e.status='active'" +
+              " AND EXISTS (SELECT 1 FROM user_drama_links ul WHERE ul.episode_id=e.id AND ul.user_id=?" +
+              "   AND COALESCE(ul.promo_url,'')<>'') ORDER BY e.created_at, e.id",
+          )
           .bind(userId)
           .all<Episode>();
         let epOrder = 0;
         for (const ep of episodes.results) {
-          const files = await episodeVideoFiles(bucket, ep, userId);
+          const files = await episodeVideoFiles(bucket, ep);
           const lang =
             normalizeLanguage(ep.language) ||
             normalizeLanguage(detectLanguage(ep.title, ep.promo_copy ?? ""));
@@ -2186,12 +2307,16 @@ export async function computeMaterialGaps(
   if (!plans.results.length) return [];
 
   const episodes = await db
-    .prepare("SELECT * FROM episodes WHERE user_id=? AND status='active' ORDER BY created_at, id")
+    .prepare(
+      "SELECT e.* FROM episodes e WHERE e.status='active'" +
+        " AND EXISTS (SELECT 1 FROM user_drama_links ul WHERE ul.episode_id=e.id AND ul.user_id=?" +
+        "   AND COALESCE(ul.promo_url,'')<>'') ORDER BY e.created_at, e.id",
+    )
     .bind(userId)
     .all<Episode>();
   const content: Array<{ episodeId: number; file: string; lang: string }> = [];
   for (const ep of episodes.results) {
-    const files = await episodeVideoFiles(bucket, ep, userId);
+    const files = await episodeVideoFiles(bucket, ep);
     const lang =
       normalizeLanguage(ep.language) ||
       normalizeLanguage(detectLanguage(ep.title, ep.promo_copy ?? ""));
@@ -2255,6 +2380,10 @@ export interface AutoSelectLanguageQuota {
   seven_day_posts: number;
   daily_posts: number;
   quota: number;
+  /** 全平台今天已入库的该语言新剧数 */
+  used_today: number;
+  /** 今天还剩多少部新剧配额 */
+  remaining: number;
 }
 
 export interface AutoSelectQuotaPlan {
@@ -2274,19 +2403,26 @@ export async function computeAutoSelectPlan(
   userId: number,
   days = 7,
 ): Promise<AutoSelectQuotaPlan> {
-  const policy = await getPublishPolicy(db, userId);
+  const fallbackPolicy = await getPublishPolicy(db, userId);
+  const policyRows = await db
+    .prepare("SELECT * FROM publish_policy")
+    .all<PublishPolicy & { user_id: number }>();
+  const policyByUser = new Map<number, PublishPolicy>(
+    policyRows.results.map((p) => [Number(p.user_id), p]),
+  );
+  // 全平台统一配额：汇总所有用户活跃主页的未来需求（管理员/财务无主页时不参与）
   const plans = await db
     .prepare(
-      "SELECT ap.account_id, ap.start_date, ap.stages AS plan_stages," +
+      "SELECT ap.user_id AS owner_user_id, ap.account_id, ap.start_date, ap.stages AS plan_stages," +
         " a.created_at AS account_created_at, a.language AS account_language," +
         " t.stages AS t_stages, t.timezone AS t_timezone" +
         " FROM account_plans ap JOIN accounts a ON a.id=ap.account_id" +
         " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
-        " WHERE ap.user_id=? AND ap.status='active' AND a.status='active'" +
+        " WHERE ap.status='active' AND a.status='active'" +
         " AND a.platform='facebook'",
     )
-    .bind(userId)
     .all<{
+      owner_user_id: number;
       account_id: number;
       start_date: string;
       plan_stages: string | null;
@@ -2296,12 +2432,10 @@ export async function computeAutoSelectPlan(
       t_timezone: string | null;
     }>();
 
-  const byLanguage = new Map<
-    string,
-    { pages: Set<number>; posts: number }
-  >();
-  const gap = Math.max(1, Number(policy.interval_min) || 10);
+  const byLanguage = new Map<string, { pages: Set<number>; posts: number }>();
   for (const plan of plans.results) {
+    const policy = policyByUser.get(Number(plan.owner_user_id)) ?? fallbackPolicy;
+    const gap = Math.max(1, Number(policy.interval_min) || 10);
     const language = normalizeLanguage(plan.account_language) || "英语";
     const entry = byLanguage.get(language) ?? {
       pages: new Set<number>(),
@@ -2326,15 +2460,36 @@ export async function computeAutoSelectPlan(
     byLanguage.set(language, entry);
   }
 
+  // 今日已消耗配额：共享库今天新增的剧（全平台任意用户拉取入库都算）
+  const today = todayStr();
+  const usedByLang = new Map<string, number>();
+  const todayEps = await db
+    .prepare(
+      "SELECT language, title, COALESCE(promo_copy,'') AS promo_copy, COALESCE(copy_template,'') AS copy_template" +
+        " FROM episodes WHERE substr(created_at,1,10)=? AND status<>'recycled'",
+    )
+    .bind(today)
+    .all<{ language: string | null; title: string; promo_copy: string; copy_template: string }>();
+  for (const ep of todayEps.results) {
+    const lang =
+      normalizeLanguage(ep.language) ||
+      normalizeLanguage(detectLanguage(ep.title, ep.copy_template || ep.promo_copy || ""));
+    usedByLang.set(lang, (usedByLang.get(lang) ?? 0) + 1);
+  }
+
   const languages: AutoSelectLanguageQuota[] = Array.from(byLanguage.entries())
     .map(([language, entry]) => {
       const dailyPosts = Math.round((entry.posts / days) * 10) / 10;
+      const quota = entry.posts > 0 ? Math.max(1, Math.ceil(entry.posts / days / 3)) : 0;
+      const usedToday = usedByLang.get(language) ?? 0;
       return {
         language,
         pages: entry.pages.size,
         seven_day_posts: entry.posts,
         daily_posts: dailyPosts,
-        quota: entry.posts > 0 ? Math.max(1, Math.ceil(entry.posts / days / 3)) : 0,
+        quota,
+        used_today: usedToday,
+        remaining: Math.max(0, quota - usedToday),
       };
     })
     .sort((a, b) => b.pages - a.pages || a.language.localeCompare(b.language));
@@ -2347,5 +2502,54 @@ export async function computeAutoSelectPlan(
     total_quota: languages.reduce((sum, x) => sum + x.quota, 0),
     languages,
   };
+}
+
+/** 历史剧回收站：入库超过 3 个月、全平台无点击/无互动、且没有待发任务或计划的剧自动移入回收站。 */
+export async function recycleStaleEpisodes(db: D1Database, minAgeDays = 90): Promise<number> {
+  const cutoff = new Date(Date.now() + 8 * 3600_000 - minAgeDays * 86400_000)
+    .toISOString()
+    .slice(0, 19);
+  const rows = await db
+    .prepare(
+      "SELECT e.id FROM episodes e WHERE e.status='active' AND e.created_at < ?" +
+        " AND NOT EXISTS (SELECT 1 FROM clicks k JOIN links l ON l.id=k.link_id WHERE l.episode_id=e.id)" +
+        " AND NOT EXISTS (SELECT 1 FROM post_metrics m JOIN posts p ON p.id=m.post_id" +
+        "   WHERE p.episode_id=e.id AND (m.views>0 OR m.likes>0 OR m.comments>0 OR m.shares>0))" +
+        " AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.episode_id=e.id" +
+        "   AND p.status IN ('draft','processing','failed'))" +
+        " AND NOT EXISTS (SELECT 1 FROM plans pl WHERE pl.episode_id=e.id AND pl.status<>'published')",
+    )
+    .bind(cutoff)
+    .all<{ id: number }>();
+  if (!rows.results.length) return 0;
+  const now = nowTs();
+  const stmts = rows.results.map((r) =>
+    db.prepare("UPDATE episodes SET status='recycled', recycled_at=? WHERE id=? AND status='active'").bind(now, r.id),
+  );
+  await db.batch(stmts);
+  return stmts.length;
+}
+
+/** 每 6 小时最多自动检查一次回收站；管理员手动检查时传 force。 */
+export async function maybeRecycleStaleEpisodes(db: D1Database, force = false): Promise<number> {
+  const key = "recycle_check";
+  const now = Date.now();
+  if (!force) {
+    const row = await db
+      .prepare("SELECT value FROM system_state WHERE key=?")
+      .bind(key)
+      .first<{ value: string }>();
+    const last = Number(row?.value ?? 0);
+    if (Number.isFinite(last) && last > 0 && now - last < 6 * 3600_000) return 0;
+  }
+  const moved = await recycleStaleEpisodes(db);
+  await db
+    .prepare(
+      "INSERT INTO system_state(key,value,updated_at) VALUES(?,?,?)" +
+        " ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+    )
+    .bind(key, String(now), nowTs())
+    .run();
+  return moved;
 }
 

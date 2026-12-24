@@ -18,6 +18,14 @@ import {
   computeAutoSelectPlan,
   computeStats,
   detectLanguage,
+  episodeAssetPrefix,
+  episodeCopyTemplate,
+  episodeVideoFiles,
+  getUserDramaLink,
+  maybeRecycleStaleEpisodes,
+  sanitizePromoCopy,
+  syncUserDramaLinkTargets,
+  upsertUserDramaLink,
   ensureAccountPlans,
   ensureLink,
   generatePlanPosts,
@@ -117,6 +125,7 @@ import {
   viewManual,
   viewPageJobs,
   viewQueue,
+  viewRecycleBin,
   viewRegister,
   viewSettings,
   viewSubscription,
@@ -151,6 +160,17 @@ async function touchClient(c: Ctx, client: ClientCred): Promise<void> {
 }
 
 const originOf = (c: Ctx) => new URL(c.req.url).origin;
+
+/** 共享素材目录前缀 -> 公网访问地址。 */
+function assetPublicUrl(origin: string, prefix: string, file: string): string {
+  const p = (prefix || "").trim().replace(/^\/+|\/+$/g, "");
+  if (!p || !file) return "";
+  return `${origin}/assets/${p.split("/").map(encodeURIComponent).join("/")}/${encodeURIComponent(file)}`;
+}
+
+/** 剧集素材前缀的 SQL 表达式（存量兼容 u<上传者>/<剧ID>）。 */
+const EP_PREFIX_SQL =
+  "COALESCE(NULLIF(e.asset_prefix,''), 'u' || e.user_id || '/' || COALESCE(NULLIF(e.external_id,''), CAST(e.id AS TEXT)))";
 
 /** 出口地区：客户端显式指定优先，其次 Cloudflare 边缘国家，最后默认美东。 */
 function requestRegion(c: Ctx): string {
@@ -505,27 +525,26 @@ interface EpisodeMetaInput {
   share: number;
 }
 
-/** 每个注册账号在服务端最多保留的剧集（存量）数量。 */
-const MAX_EPISODES_PER_USER = 100;
-
-/** 删除一部剧的全部关联数据与 R2 素材。 */
-async function deleteEpisodeCascade(env: Env, userId: number, episode: Episode): Promise<void> {
+/** 删除一部共享剧的全部关联数据与 R2 素材（仅管理员/上传者，且调用前已确认全平台无待发任务）。 */
+async function deleteEpisodeCascade(env: Env, episode: Episode): Promise<void> {
   const db = env.DB;
   const id = episode.id;
-  await db
-    .prepare(
-      "DELETE FROM clicks WHERE user_id=? AND link_id IN (SELECT id FROM links WHERE episode_id=? AND user_id=?)",
-    )
-    .bind(userId, id, userId)
-    .run();
-  await db.prepare("DELETE FROM links WHERE user_id=? AND episode_id=?").bind(userId, id).run();
-  await db.prepare("DELETE FROM posts WHERE user_id=? AND episode_id=?").bind(userId, id).run();
-  await db.prepare("DELETE FROM plans WHERE user_id=? AND episode_id=?").bind(userId, id).run();
-  await db.prepare("DELETE FROM episodes WHERE user_id=? AND id=?").bind(userId, id).run();
+  await db.batch([
+    db.prepare("DELETE FROM clicks WHERE link_id IN (SELECT id FROM links WHERE episode_id=?)").bind(id),
+    db.prepare("DELETE FROM links WHERE episode_id=?").bind(id),
+    db.prepare("DELETE FROM post_metrics WHERE post_id IN (SELECT id FROM posts WHERE episode_id=?)").bind(id),
+    db.prepare("DELETE FROM posts WHERE episode_id=?").bind(id),
+    db.prepare("DELETE FROM plans WHERE episode_id=?").bind(id),
+    db.prepare("DELETE FROM user_drama_links WHERE episode_id=?").bind(id),
+    db.prepare("DELETE FROM episodes WHERE id=?").bind(id),
+    db.prepare("DELETE FROM drama_claims WHERE drama_id=?").bind(String(episode.external_id || "")),
+  ]);
 
+  const prefixes = new Set<string>();
+  prefixes.add(`assets/${episodeAssetPrefix(episode)}/`);
   const folder = String(episode.external_id || episode.id);
-  const prefixes = [`assets/${assetFolder(episode, userId)}/`];
-  if (userId === 1) prefixes.push(`assets/${folder}/`);
+  prefixes.add(`assets/${folder}/`);
+  prefixes.add(`assets/u${episode.user_id}/${folder}/`);
   for (const prefix of prefixes) {
     const keys: string[] = [];
     let cursor: string | undefined;
@@ -542,42 +561,9 @@ async function deleteEpisodeCascade(env: Env, userId: number, episode: Episode):
 }
 
 /**
- * 动态留新删旧：存量超过上限时，从最旧的已发布剧开始清理。
- * 只删除已有已发布帖子、且没有待发布任务/未完成计划的剧，避免打断追更。
+ * 按客户端元数据登记或补全共享剧集，并把本次上传统计到的王牌链接写入当前用户自己的映射。
+ * 共享资料（标题/简介/文案模板/素材）只补空缺；任何用户都不会覆盖其他用户的王牌链接。
  */
-async function pruneOldEpisodes(
-  env: Env,
-  userId: number,
-  limit = MAX_EPISODES_PER_USER,
-): Promise<number> {
-  const db = env.DB;
-  const countRow = await db
-    .prepare("SELECT COUNT(*) AS c FROM episodes WHERE user_id=?")
-    .bind(userId)
-    .first<{ c: number }>();
-  let total = Number(countRow?.c ?? 0);
-  let removed = 0;
-  while (total > limit) {
-    const victim = await db
-      .prepare(
-        "SELECT e.* FROM episodes e WHERE e.user_id=?" +
-          " AND EXISTS (SELECT 1 FROM posts p WHERE p.user_id=e.user_id AND p.episode_id=e.id AND p.status='published')" +
-          " AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.user_id=e.user_id AND p.episode_id=e.id AND p.status IN ('draft','failed'))" +
-          " AND NOT EXISTS (SELECT 1 FROM plans pl WHERE pl.user_id=e.user_id AND pl.episode_id=e.id AND pl.status<>'published')" +
-          " ORDER BY e.created_at ASC, e.id ASC LIMIT 1",
-      )
-      .bind(userId)
-      .first<Episode>();
-    if (!victim) break;
-    await deleteEpisodeCascade(env, userId, victim);
-    removed++;
-    total--;
-  }
-  if (removed) console.log(`pruned ${removed} old episodes for user ${userId}`);
-  return removed;
-}
-
-/** 按客户端元数据登记或补全剧集；新建时自动生成该用户各主页的推广 / APP 短链。 */
 async function applyEpisodeMeta(
   env: Env,
   origin: string,
@@ -588,37 +574,43 @@ async function applyEpisodeMeta(
   const drama = input.drama;
   const isPlaceholder = (v: string | null) => !v || v === drama;
   let ep = await db
-    .prepare("SELECT * FROM episodes WHERE user_id=? AND external_id=?")
-    .bind(userId, drama)
+    .prepare("SELECT * FROM episodes WHERE external_id=?")
+    .bind(drama)
     .first<Episode>();
   let created = false;
   let changed = false;
 
   if (!ep && input.title) {
     const language = input.language || detectLanguage(input.title, input.copy);
+    const template = sanitizePromoCopy(input.copy, input.promo, input.app);
     const res = await db
       .prepare(
         "INSERT INTO episodes(user_id,external_id,title,publisher_id,upstream,language,share_rate,cover_file,video_file," +
-          "promo_url,app_url,promo_copy,series_name,note,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "promo_url,app_url,promo_copy,copy_template,asset_prefix,series_name,note,created_at)" +
+          " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
       )
-      .bind(userId, drama, input.title, input.publisher, input.upstream, language, input.share || 57.6, "", "",
-        input.promo, input.app, input.copy, input.series, "", nowTs())
+      .bind(
+        userId,
+        drama,
+        input.title,
+        input.publisher,
+        input.upstream,
+        language,
+        input.share || 57.6,
+        "",
+        "",
+        input.promo,
+        input.app,
+        template,
+        template,
+        `shared/${drama}`,
+        input.series,
+        "",
+        nowTs(),
+      )
       .run();
-    ep = await db
-      .prepare("SELECT * FROM episodes WHERE user_id=? AND id=?")
-      .bind(userId, Number(res.meta.last_row_id))
-      .first<Episode>();
+    ep = await db.prepare("SELECT * FROM episodes WHERE id=?").bind(Number(res.meta.last_row_id)).first<Episode>();
     created = true;
-    if (ep) {
-      const accounts = await db
-        .prepare("SELECT * FROM accounts WHERE user_id=? AND status='active'")
-        .bind(userId)
-        .all<Account>();
-      for (const account of accounts.results) {
-        await ensureLink(db, account, ep, "episode", origin);
-        await ensureLink(db, account, ep, "app", origin);
-      }
-    }
   } else if (ep) {
     const updates: Record<string, string | number> = {};
     if (input.title && isPlaceholder(ep.title)) updates.title = input.title;
@@ -630,41 +622,41 @@ async function applyEpisodeMeta(
     }
     if (input.publisher && !ep.publisher_id) updates.publisher_id = input.publisher;
     if (input.series && !ep.series_name) updates.series_name = input.series;
-    if (input.promo) {
-      if (isPlaceholder(ep.promo_url)) updates.promo_url = input.promo;
-    } else if (ep.promo_url === drama) {
-      updates.promo_url = "";
-    }
+    if (input.promo && isPlaceholder(ep.promo_url)) updates.promo_url = input.promo;
     if (input.app && !ep.app_url) updates.app_url = input.app;
-    if (input.copy && !ep.promo_copy) updates.promo_copy = input.copy;
+    if (input.copy && !episodeCopyTemplate(ep)) {
+      const template = sanitizePromoCopy(input.copy, input.promo || ep.promo_url, input.app || ep.app_url);
+      updates.copy_template = template;
+      updates.promo_copy = template;
+    }
     if (input.share && ep.share_rate !== input.share && (!ep.share_rate || ep.share_rate === 57.6)) {
       updates.share_rate = input.share;
     }
-
     const cols = Object.keys(updates);
     if (cols.length) {
       await db
-        .prepare(`UPDATE episodes SET ${cols.map((col) => `${col}=?`).join(",")} WHERE user_id=? AND id=?`)
-        .bind(...cols.map((col) => updates[col]), userId, ep.id)
+        .prepare(`UPDATE episodes SET ${cols.map((col) => `${col}=?`).join(",")} WHERE id=?`)
+        .bind(...cols.map((col) => updates[col]), ep.id)
         .run();
-      changed = true;
       ep = { ...ep, ...updates } as Episode;
-      if (updates.promo_url) {
-        await db
-          .prepare("UPDATE links SET target_url=? WHERE user_id=? AND episode_id=? AND kind='episode'")
-          .bind(String(updates.promo_url), userId, ep.id)
-          .run();
-      }
-      if (updates.app_url) {
-        await db
-          .prepare("UPDATE links SET target_url=? WHERE user_id=? AND episode_id=? AND kind='app'")
-          .bind(String(updates.app_url), userId, ep.id)
-          .run();
+      changed = true;
+    }
+  }
+
+  if (ep) {
+    const existing = await getUserDramaLink(db, userId, ep.id);
+    const promo = (input.promo || existing?.promo_url || "").trim();
+    const app = (input.app || existing?.app_url || "").trim();
+    if ((input.promo || input.app) && (promo || app)) {
+      const prevPromo = (existing?.promo_url || "").trim();
+      const prevApp = (existing?.app_url || "").trim();
+      if (!existing || promo !== prevPromo || app !== prevApp) {
+        await upsertUserDramaLink(db, userId, ep.id, promo, app);
+        changed = true;
       }
     }
-
-    if (ep.promo_url || ep.app_url) {
-      // 补齐历史上缺失的短链（ensureLink 已存在则直接复用）
+    if (promo || app) {
+      // 只补当前用户自己的主页短链，不触碰其他用户的短链
       const accounts = await db
         .prepare("SELECT * FROM accounts WHERE user_id=? AND status='active'")
         .bind(userId)
@@ -676,7 +668,6 @@ async function applyEpisodeMeta(
     }
   }
 
-  if (created) await pruneOldEpisodes(env, userId);
   return { episode: ep, created, changed };
 }
 
@@ -694,13 +685,20 @@ app.get("/api/assets/stat", async (c) => {
   if (/[\\/]/.test(name) || name.includes("..") || /[\\/]/.test(drama) || drama.includes("..")) {
     return c.json({ error: "文件名或剧 ID 非法" }, 400);
   }
-  const key = `assets/u${user.id}/${drama}/${name}`;
+  // 共享素材：已有剧沿用其素材前缀（存量 u<上传者>/<剧ID>，新剧 shared/<剧ID>）
+  const existing = await c.env.DB.prepare("SELECT * FROM episodes WHERE external_id=?")
+    .bind(drama)
+    .first<Episode>();
+  const prefix = existing ? episodeAssetPrefix(existing) : `shared/${drama}`;
+  const key = `assets/${prefix}/${name}`;
   const head = await c.env.ASSETS.head(key);
   return c.json({
     ok: true,
     exists: Boolean(head),
     size: head?.size ?? 0,
     etag: head?.etag ?? "",
+    shared_episode: Boolean(existing),
+    asset_prefix: prefix,
   });
 });
 
@@ -722,7 +720,12 @@ app.post("/api/assets/upload", async (c) => {
     return c.json({ error: "文件名或剧 ID 非法" }, 400);
   }
 
-  const key = `assets/u${user.id}/${drama}/${name}`;
+  // 全平台共享素材只存一份：已有剧用其素材前缀，新剧统一 shared/<剧ID>
+  const existingEp = await c.env.DB.prepare("SELECT * FROM episodes WHERE external_id=?")
+    .bind(drama)
+    .first<Episode>();
+  const assetPrefix = existingEp ? episodeAssetPrefix(existingEp) : `shared/${drama}`;
+  const key = `assets/${assetPrefix}/${name}`;
   let bytes = 0;
   if (reuse) {
     const head = await c.env.ASSETS.head(key);
@@ -767,16 +770,10 @@ app.post("/api/assets/upload", async (c) => {
   if (primary && ep) {
     const db = c.env.DB;
     if (isImage(name)) {
-      await db
-        .prepare("UPDATE episodes SET cover_file=? WHERE user_id=? AND id=?")
-        .bind(name, user.id, ep.id)
-        .run();
+      await db.prepare("UPDATE episodes SET cover_file=? WHERE id=?").bind(name, ep.id).run();
       updated = true;
     } else if (isVideo(name)) {
-      await db
-        .prepare("UPDATE episodes SET video_file=? WHERE user_id=? AND id=?")
-        .bind(name, user.id, ep.id)
-        .run();
+      await db.prepare("UPDATE episodes SET video_file=? WHERE id=?").bind(name, ep.id).run();
       updated = true;
     }
   }
@@ -834,7 +831,9 @@ app.get("/api/posts/pending", async (c) => {
   const origin = originOf(c);
   const rows = await c.env.DB.prepare(
     "SELECT p.id, p.platform, p.part, p.caption, p.first_comment, p.link_url, p.video_file, p.status," +
-      " e.external_id AS ep_folder, e.title AS ep_title, a.name AS account_name, a.page_url AS account_page_url" +
+      " e.external_id AS ep_folder, e.title AS ep_title, COALESCE(e.cover_file,'') AS ep_cover_file," +
+      ` ${EP_PREFIX_SQL} AS ep_asset_prefix,` +
+      " a.name AS account_name, a.page_url AS account_page_url" +
       " FROM posts p JOIN plans pl ON p.plan_id=pl.id JOIN episodes e ON p.episode_id=e.id" +
       " JOIN accounts a ON p.account_id=a.id" +
       " WHERE p.user_id=? AND p.status IN ('draft','failed') ORDER BY pl.scheduled_at, p.part",
@@ -851,16 +850,16 @@ app.get("/api/posts/pending", async (c) => {
       status: string;
       ep_folder: string | null;
       ep_title: string;
+      ep_cover_file: string;
+      ep_asset_prefix: string;
       account_name: string;
       account_page_url: string | null;
     }>();
 
   const posts = rows.results.map((r) => ({
     ...r,
-    video_url:
-      r.video_file && r.ep_folder
-        ? `${origin}/assets/u${user.id}/${encodeURIComponent(r.ep_folder)}/${encodeURIComponent(r.video_file)}`
-        : "",
+    video_url: r.video_file ? assetPublicUrl(origin, r.ep_asset_prefix, r.video_file) : "",
+    cover_url: r.ep_cover_file ? assetPublicUrl(origin, r.ep_asset_prefix, r.ep_cover_file) : "",
   }));
   return c.json({ ok: true, count: posts.length, posts });
 });
@@ -1067,10 +1066,13 @@ app.post("/api/accounts/upsert", async (c) => {
     }
   }
 
-  // 补齐该主页在各剧上的短链
+  // 补齐该主页在共享库里「本人已配置王牌链接」的剧上的短链
   if (account) {
     const episodes = await db
-      .prepare("SELECT * FROM episodes WHERE user_id=? ORDER BY id")
+      .prepare(
+        "SELECT e.* FROM episodes e JOIN user_drama_links ul ON ul.episode_id=e.id AND ul.user_id=?" +
+          " WHERE e.status='active' AND (COALESCE(ul.promo_url,'')<>'' OR COALESCE(ul.app_url,'')<>'') ORDER BY e.id",
+      )
       .bind(user.id)
       .all<Episode>();
     for (const ep of episodes.results) {
@@ -2122,6 +2124,11 @@ app.get("/api/agent/jobs", async (c) => {
   if (!client) return c.json({ error: "请升级客户端，改用机器凭证领取任务" }, 401);
   const machine = client.machine;
   await touchClient(c, client);
+  try {
+    await maybeRecycleStaleEpisodes(c.env.DB);
+  } catch (err) {
+    console.error("recycle check failed", err);
+  }
   // 普通用户与代理商必须拥有生效中的订阅授权才能领取发布任务；管理员不受限制
   if (user.role !== "admin") {
     const sub = await effectiveSubscription(c.env.DB, user.id);
@@ -2227,6 +2234,7 @@ app.get("/api/agent/jobs", async (c) => {
         "SELECT p.id, p.plan_id, p.episode_id, p.platform, p.part, p.caption, p.first_comment, p.link_url," +
           " p.video_file, p.status, pl.scheduled_at, e.external_id AS ep_folder, e.title AS ep_title," +
           " COALESCE(e.cover_file,'') AS ep_cover_file," +
+          ` ${EP_PREFIX_SQL} AS ep_asset_prefix,` +
           " a.id AS account_id, a.name AS account_name, a.page_url AS account_page_url," +
           " a.created_at AS account_created_at, a.fail_streak, a.paused_until," +
           " COALESCE(t.timezone,ap.timezone,'Asia/Shanghai') AS plan_tz," +
@@ -2259,6 +2267,7 @@ app.get("/api/agent/jobs", async (c) => {
         ep_folder: string | null;
         ep_title: string;
         ep_cover_file: string;
+        ep_asset_prefix: string;
         account_id: number;
         account_name: string;
         account_page_url: string | null;
@@ -2359,14 +2368,11 @@ app.get("/api/agent/jobs", async (c) => {
           account_name: r.account_name,
           account_page_url: r.account_page_url,
           plan_tz: r.plan_tz,
-          video_url:
-            r.video_file && r.ep_folder
-              ? `${origin}/assets/u${user.id}/${encodeURIComponent(r.ep_folder)}/${encodeURIComponent(r.video_file)}`
-              : "",
-          cover_url:
-            r.ep_cover_file && r.ep_folder
-              ? `${origin}/assets/u${user.id}/${encodeURIComponent(r.ep_folder)}/${encodeURIComponent(r.ep_cover_file)}`
-              : "",
+          ep_asset_prefix: r.ep_asset_prefix,
+          video_url: r.video_file ? assetPublicUrl(origin, r.ep_asset_prefix, r.video_file) : "",
+          cover_url: r.ep_cover_file
+            ? assetPublicUrl(origin, r.ep_asset_prefix, r.ep_cover_file)
+            : "",
           market_schedule: `${beijingToMarketDate(r.scheduled_at, r.plan_tz)} ${(
             beijingToMarketText(r.scheduled_at, r.plan_tz).split(" ")[1] || "00:00"
           )}`,
@@ -2379,6 +2385,7 @@ app.get("/api/agent/jobs", async (c) => {
       "SELECT p.id, p.plan_id, p.platform, p.part, p.caption, p.first_comment, p.link_url, p.video_file," +
         " p.status, pl.scheduled_at, e.external_id AS ep_folder, e.title AS ep_title," +
         " COALESCE(e.cover_file,'') AS ep_cover_file," +
+        ` ${EP_PREFIX_SQL} AS ep_asset_prefix,` +
         " a.id AS account_id, a.name AS account_name, a.page_url AS account_page_url," +
         " a.created_at AS account_created_at, a.fail_streak, a.paused_until," +
         " COALESCE(t.timezone,ap.timezone,'Asia/Shanghai') AS plan_tz" +
@@ -2412,6 +2419,7 @@ app.get("/api/agent/jobs", async (c) => {
       ep_folder: string | null;
       ep_title: string;
       ep_cover_file: string;
+      ep_asset_prefix: string;
       account_id: number;
       account_name: string;
       account_page_url: string | null;
@@ -2444,14 +2452,10 @@ app.get("/api/agent/jobs", async (c) => {
     if (!claimed.meta.changes) continue;
     jobs.push({
       ...row,
-      video_url:
-        row.video_file && row.ep_folder
-          ? `${origin}/assets/u${user.id}/${encodeURIComponent(row.ep_folder)}/${encodeURIComponent(row.video_file)}`
-          : "",
-      cover_url:
-        row.ep_cover_file && row.ep_folder
-          ? `${origin}/assets/u${user.id}/${encodeURIComponent(row.ep_folder)}/${encodeURIComponent(row.ep_cover_file)}`
-          : "",
+      video_url: row.video_file ? assetPublicUrl(origin, row.ep_asset_prefix, row.video_file) : "",
+      cover_url: row.ep_cover_file
+        ? assetPublicUrl(origin, row.ep_asset_prefix, row.ep_cover_file)
+        : "",
       lease_until: lease,
       daily_limit: cap,
     });
@@ -2744,11 +2748,114 @@ app.post("/api/agent/post-urls", async (c) => {
   return c.json({ ok: true, saved });
 });
 
-/** 自动选剧动态配额：按各语言主页未来 7 天计划需求 ÷ 3集/部 计算每日新增剧数。 */
+/** 自动选剧动态配额：全平台活跃主页未来 7 天计划需求 ÷ 3集/部，今天全平台已入库的新剧消耗配额。 */
 app.get("/api/agent/auto-select-plan", async (c) => {
   const user = c.get("user");
+  try {
+    await maybeRecycleStaleEpisodes(c.env.DB);
+  } catch (err) {
+    console.error("recycle check failed", err);
+  }
   const plan = await computeAutoSelectPlan(c.env.DB, user.id, 7);
   return c.json({ ok: true, ...plan });
+});
+
+/** 共享剧集库：全平台已入库的剧，附当前用户是否已配置自己的王牌推广链接。 */
+app.get("/api/agent/shared-library", async (c) => {
+  const user = c.get("user");
+  const db = c.env.DB;
+  const drama = (c.req.query("drama") ?? "").trim();
+  const baseSelect =
+    "SELECT e.id, COALESCE(e.external_id,'') AS external_id, e.title, COALESCE(e.language,'') AS language," +
+    " e.status, COALESCE(e.cover_file,'') AS cover_file, e.created_at," +
+    " COALESCE(ul.promo_url,'') AS my_promo_url, COALESCE(ul.app_url,'') AS my_app_url," +
+    " CASE WHEN COALESCE(ul.promo_url,'')<>'' THEN 1 ELSE 0 END AS has_my_link" +
+    " FROM episodes e LEFT JOIN user_drama_links ul ON ul.episode_id=e.id AND ul.user_id=?";
+  if (drama) {
+    const ep = await db
+      .prepare(baseSelect + " WHERE e.external_id=? AND e.status IN ('active','offline') LIMIT 1")
+      .bind(user.id, drama)
+      .first<{
+        id: number;
+        external_id: string;
+        title: string;
+        language: string;
+        status: string;
+        cover_file: string;
+        created_at: string;
+        my_promo_url: string;
+        my_app_url: string;
+        has_my_link: number;
+      }>();
+    if (!ep) return c.json({ ok: true, found: false });
+    const full = await db.prepare("SELECT * FROM episodes WHERE id=?").bind(ep.id).first<Episode>();
+    const files = full ? await episodeVideoFiles(c.env.ASSETS, full) : [];
+    return c.json({ ok: true, found: true, has_videos: files.length > 0, episode: ep });
+  }
+  const rows = await db
+    .prepare(baseSelect + " WHERE e.status IN ('active','offline') ORDER BY e.created_at, e.id")
+    .bind(user.id)
+    .all<{
+      id: number;
+      external_id: string;
+      title: string;
+      language: string;
+      status: string;
+      cover_file: string;
+      created_at: string;
+      my_promo_url: string;
+      my_app_url: string;
+      has_my_link: number;
+    }>();
+  const episodes = rows.results.map((r) => ({
+    ...r,
+    has_my_link: Number(r.has_my_link || 0),
+    language: normalizeLanguage(r.language) || detectLanguage(r.title, ""),
+    // 不向其他用户暴露别人的王牌链接
+    my_promo_url: r.has_my_link ? r.my_promo_url : "",
+    my_app_url: r.has_my_link ? r.my_app_url : "",
+  }));
+  const missing = episodes.filter((e) => e.status === "active" && !e.has_my_link).length;
+  return c.json({
+    ok: true,
+    count: episodes.length,
+    missing_my_link: missing,
+    episodes,
+  });
+});
+
+/** 自动选剧认领：同一部新剧只允许一个选剧端拉取上传，20 分钟租约自动释放。 */
+app.post("/api/agent/auto-select-claim", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    drama_id?: unknown;
+    language?: unknown;
+  };
+  const drama = String(body.drama_id ?? "").trim();
+  if (!drama) return c.json({ ok: false, error: "缺少 drama_id" }, 400);
+  const db = c.env.DB;
+  const existing = await db
+    .prepare("SELECT id FROM episodes WHERE external_id=? LIMIT 1")
+    .bind(drama)
+    .first<{ id: number }>();
+  if (existing) return c.json({ ok: false, reason: "exists" });
+  const now = nowTs();
+  const expires = tsPlusMinutes(20);
+  const language = String(body.language ?? "").trim().slice(0, 30);
+  const res = await db
+    .prepare(
+      "INSERT INTO drama_claims(drama_id,user_id,machine,language,claimed_at,expires_at) VALUES(?,?,?,?,?,?)" +
+        " ON CONFLICT(drama_id) DO UPDATE SET user_id=excluded.user_id, machine=excluded.machine," +
+        " language=excluded.language, claimed_at=excluded.claimed_at, expires_at=excluded.expires_at" +
+        " WHERE drama_claims.expires_at <= excluded.claimed_at",
+    )
+    .bind(drama, user.id, client?.machine ?? "", language, now, expires)
+    .run();
+  if (!Number(res.meta.changes || 0)) {
+    return c.json({ ok: false, reason: "claimed" });
+  }
+  return c.json({ ok: true, expires_at: expires });
 });
 
 // ---------------------------------------------------------------- 公共主页自动创建
@@ -2778,18 +2885,21 @@ app.get("/api/agent/page-jobs", async (c) => {
   // 复用剧集封面图作为新建主页的头像和背景封面；按任务 ID 取两张不同封面
   const origin = originOf(c);
   const covers = await c.env.DB.prepare(
-    "SELECT id,external_id,cover_file,language FROM episodes" +
-      " WHERE user_id=? AND cover_file IS NOT NULL AND cover_file<>'' ORDER BY id DESC LIMIT 120",
-  )
-    .bind(user.id)
-    .all<{ id: number; external_id: string | null; cover_file: string; language: string | null }>();
+    "SELECT e.id, e.user_id, e.external_id, e.cover_file, e.language, COALESCE(e.asset_prefix,'') AS asset_prefix FROM episodes e" +
+      " WHERE e.status='active' AND e.cover_file IS NOT NULL AND e.cover_file<>'' ORDER BY e.id DESC LIMIT 120",
+  ).all<{
+    id: number;
+    user_id: number;
+    external_id: string | null;
+    cover_file: string;
+    language: string | null;
+    asset_prefix: string;
+  }>();
   const coverUrls: string[] = [];
   const coversByLanguage = new Map<string, string[]>();
   for (const ep of covers.results) {
-    const folder = [`u${user.id}`, ep.external_id || String(ep.id)]
-      .map(encodeURIComponent)
-      .join("/");
-    const url = `${origin}/assets/${folder}/${encodeURIComponent(ep.cover_file)}`;
+    const folder = ep.asset_prefix || `u${ep.user_id}/${ep.external_id || ep.id}`;
+    const url = assetPublicUrl(origin, folder, ep.cover_file);
     coverUrls.push(url);
     const key = normalizeLanguage(ep.language);
     const list = coversByLanguage.get(key) ?? [];
@@ -4044,7 +4154,9 @@ app.get("/episodes", async (c) =>
 app.get("/episodes/:id", async (c) => {
   const id = Number.parseInt(c.req.param("id"), 10);
   if (!Number.isFinite(id)) return c.redirect("/episodes", 303);
-  return c.html(await viewEpisodeDetail(c.env, originOf(c), id, c.get("user")));
+  return c.html(
+    await viewEpisodeDetail(c.env, originOf(c), id, c.get("user"), c.req.query("msg") ?? ""),
+  );
 });
 
 app.get("/queue", async (c) => {
@@ -5030,45 +5142,75 @@ app.post("/episodes/add", async (c) => {
   const db = c.env.DB;
   const user = c.get("user");
   const title = f("title").trim();
+  const externalId = f("external_id").trim();
   const promo = f("promo_url").trim();
   if (!title || !promo) return c.redirect("/episodes", 303);
   const share = Number.parseFloat(f("share_rate") || "57.6");
 
+  // 共享库：同剧 ID 已存在时不再重复建剧，只补当前用户自己的王牌链接
+  const existing = externalId
+    ? await db.prepare("SELECT * FROM episodes WHERE external_id=?").bind(externalId).first<Episode>()
+    : null;
+  if (existing) {
+    await upsertUserDramaLink(db, user.id, existing.id, promo, f("app_url").trim());
+    await applyEpisodeMeta(c.env, originOf(c), user.id, {
+      drama: externalId,
+      title,
+      upstream: f("upstream").trim(),
+      language: "",
+      publisher: f("publisher_id").trim(),
+      promo,
+      app: f("app_url").trim(),
+      copy: "",
+      series: f("series_name").trim(),
+      share: Number.isFinite(share) ? share : 0,
+    });
+    return c.redirect(`/episodes/${existing.id}?msg=${encodeURIComponent("该剧已在共享库中，已更新我的王牌链接")}`, 303);
+  }
+
+  const dramaKey = externalId || `manual${Date.now()}`;
+  const template = sanitizePromoCopy(f("promo_copy").trim(), promo, f("app_url").trim());
   const res = await db
     .prepare(
-      "INSERT INTO episodes(user_id,external_id,title,series_name,publisher_id,upstream,cover_file," +
-        "video_file,promo_url,app_url,share_rate,note,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      "INSERT INTO episodes(user_id,external_id,title,series_name,publisher_id,upstream,language,cover_file," +
+        "video_file,promo_url,app_url,promo_copy,copy_template,asset_prefix,share_rate,note,status,created_at)" +
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(
       user.id,
-      f("external_id").trim(),
+      dramaKey,
       title,
       f("series_name").trim(),
       f("publisher_id").trim(),
       f("upstream").trim(),
+      detectLanguage(title, template),
       f("cover_file").trim(),
       f("video_file").trim(),
       promo,
       f("app_url").trim(),
+      template,
+      template,
+      `shared/${dramaKey}`,
       Number.isFinite(share) ? share : 57.6,
       f("note").trim(),
+      "active",
       nowTs(),
     )
     .run();
   const episode = await db
-    .prepare("SELECT * FROM episodes WHERE user_id=? AND id=?")
-    .bind(user.id, Number(res.meta.last_row_id))
+    .prepare("SELECT * FROM episodes WHERE id=?")
+    .bind(Number(res.meta.last_row_id))
     .first<Episode>();
-  const accounts = await db
-    .prepare("SELECT * FROM accounts WHERE user_id=? AND status='active'")
-    .bind(user.id)
-    .all<Account>();
   if (episode) {
+    await upsertUserDramaLink(db, user.id, episode.id, promo, f("app_url").trim());
+    const accounts = await db
+      .prepare("SELECT * FROM accounts WHERE user_id=? AND status='active'")
+      .bind(user.id)
+      .all<Account>();
     for (const account of accounts.results) {
       await ensureLink(db, account, episode, "episode", originOf(c));
       await ensureLink(db, account, episode, "app", originOf(c));
     }
-    await pruneOldEpisodes(c.env, user.id);
   }
   return c.redirect(episode ? `/episodes/${episode.id}` : "/episodes", 303);
 });
@@ -5078,47 +5220,66 @@ app.post("/episodes/:id/update", async (c) => {
   const db = c.env.DB;
   const user = c.get("user");
   const id = Number(c.req.param("id"));
+  const episode = await db.prepare("SELECT * FROM episodes WHERE id=?").bind(id).first<Episode>();
+  if (!episode) return c.redirect("/episodes", 303);
+  if (user.role !== "admin" && episode.user_id !== user.id) {
+    return c.redirect(`/episodes/${id}?msg=${encodeURIComponent("只有上传者或管理员可以修改共享剧资料")}`, 303);
+  }
   const share = Number.parseFloat(f("share_rate") || "57.6");
-  const promo = f("promo_url").trim();
-  const appUrl = f("app_url").trim();
-
+  const template = sanitizePromoCopy(f("promo_copy").trim(), episode.promo_url, episode.app_url);
   await db
     .prepare(
-      "UPDATE episodes SET cover_file=?, video_file=?, share_rate=?, note=?, promo_url=?," +
-        " app_url=?, promo_copy=?, series_name=?, upstream=? WHERE user_id=? AND id=?",
+      "UPDATE episodes SET title=?, cover_file=?, video_file=?, share_rate=?, note=?, promo_copy=?," +
+        " copy_template=?, series_name=?, upstream=? WHERE id=?",
     )
     .bind(
+      f("title").trim() || episode.title,
       f("cover_file").trim(),
       f("video_file").trim(),
       Number.isFinite(share) ? share : 57.6,
       f("note").trim(),
-      promo,
-      appUrl,
-      f("promo_copy").trim(),
+      template,
+      template,
       f("series_name").trim(),
       f("upstream").trim(),
-      user.id,
       id,
     )
-    .run();
-  await db
-    .prepare("UPDATE links SET target_url=? WHERE user_id=? AND episode_id=? AND kind='episode'")
-    .bind(promo, user.id, id)
-    .run();
-  await db
-    .prepare("UPDATE links SET target_url=? WHERE user_id=? AND episode_id=? AND kind='app'")
-    .bind(appUrl, user.id, id)
     .run();
   return c.redirect(`/episodes/${id}`, 303);
 });
 
+/** 保存当前用户在该共享剧上的王牌链接（原样保存，仅影响自己的任务与短链）。 */
+app.post("/episodes/:id/my-links", async (c) => {
+  const f = await formReader(c);
+  const db = c.env.DB;
+  const user = c.get("user");
+  const id = Number(c.req.param("id"));
+  const episode = await db.prepare("SELECT * FROM episodes WHERE id=?").bind(id).first<Episode>();
+  if (!episode) return c.redirect("/episodes", 303);
+  const promo = f("promo_url").trim();
+  const appUrl = f("app_url").trim();
+  if (!promo || !/^https?:\/\//i.test(promo)) {
+    return c.redirect(`/episodes/${id}?msg=${encodeURIComponent("请填写有效的王牌推广链接（http/https 开头）")}`, 303);
+  }
+  if (appUrl && !/^https?:\/\//i.test(appUrl)) {
+    return c.redirect(`/episodes/${id}?msg=${encodeURIComponent("APP 链接需 http/https 开头，或留空")}`, 303);
+  }
+  await upsertUserDramaLink(db, user.id, id, promo, appUrl);
+  const accounts = await db
+    .prepare("SELECT * FROM accounts WHERE user_id=? AND status='active'")
+    .bind(user.id)
+    .all<Account>();
+  for (const account of accounts.results) {
+    await ensureLink(db, account, episode, "episode", originOf(c));
+    await ensureLink(db, account, episode, "app", originOf(c));
+  }
+  return c.redirect(`/episodes/${id}?msg=${encodeURIComponent("我的王牌链接已保存")}`, 303);
+});
+
 app.post("/episodes/:id/scan", async (c) => {
   const id = Number(c.req.param("id"));
-  const user = c.get("user");
-  const episode = await c.env.DB.prepare("SELECT * FROM episodes WHERE user_id=? AND id=?")
-    .bind(user.id, id)
-    .first<Episode>();
-  if (episode) await scanAssets(c.env, episode, user);
+  const episode = await c.env.DB.prepare("SELECT * FROM episodes WHERE id=?").bind(id).first<Episode>();
+  if (episode) await scanAssets(c.env, episode);
   return c.redirect(`/episodes/${id}`, 303);
 });
 
@@ -5128,29 +5289,27 @@ app.post("/episodes/:id/status", async (c) => {
   const user = c.get("user");
   const next = (await formReader(c))("status") === "offline" ? "offline" : "active";
   const episode = await db
-    .prepare("SELECT id, title, status FROM episodes WHERE user_id=? AND id=?")
-    .bind(user.id, id)
-    .first<{ id: number; title: string; status: string }>();
+    .prepare("SELECT id, title, status, user_id FROM episodes WHERE id=?")
+    .bind(id)
+    .first<{ id: number; title: string; status: string; user_id: number }>();
   if (!episode) return c.redirect("/episodes", 303);
+  if (user.role !== "admin" && episode.user_id !== user.id) {
+    return c.redirect(`/episodes/${id}?msg=${encodeURIComponent("只有上传者或管理员可以下线/上线共享剧")}`, 303);
+  }
 
   if (next === "offline" && episode.status !== "offline") {
-    // 下线时取消尚未开始的自动任务；已发布内容与进行中的任务保留
+    // 共享剧下线影响全平台：取消所有用户尚未开始的自动任务；已发布内容与进行中的任务保留
     await db.batch([
-      db
-        .prepare("DELETE FROM posts WHERE user_id=? AND episode_id=? AND status='draft'")
-        .bind(user.id, id),
+      db.prepare("DELETE FROM posts WHERE episode_id=? AND status='draft'").bind(id),
       db
         .prepare(
-          "DELETE FROM plans WHERE user_id=? AND episode_id=? AND status<>'published'" +
+          "DELETE FROM plans WHERE episode_id=? AND status<>'published'" +
             " AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.plan_id=plans.id)",
         )
-        .bind(user.id, id),
+        .bind(id),
     ]);
   }
-  await db
-    .prepare("UPDATE episodes SET status=? WHERE user_id=? AND id=?")
-    .bind(next, user.id, id)
-    .run();
+  await db.prepare("UPDATE episodes SET status=? WHERE id=?").bind(next, id).run();
   await audit(
     c,
     next === "offline" ? "下线剧集" : "重新上线剧集",
@@ -5160,18 +5319,73 @@ app.post("/episodes/:id/status", async (c) => {
   return c.redirect(`/episodes/${id}`, 303);
 });
 
+async function episodePendingCount(db: D1Database, episodeId: number): Promise<number> {
+  const row = await db
+    .prepare(
+      "SELECT" +
+        " (SELECT COUNT(*) FROM posts WHERE episode_id=? AND status IN ('draft','processing','failed')) AS posts," +
+        " (SELECT COUNT(*) FROM plans pl WHERE pl.episode_id=? AND pl.status<>'published'" +
+        "   AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.plan_id=pl.id)) AS plans",
+    )
+    .bind(episodeId, episodeId)
+    .first<{ posts: number; plans: number }>();
+  return Number(row?.posts ?? 0) + Number(row?.plans ?? 0);
+}
+
 app.post("/episodes/:id/delete", async (c) => {
   const db = c.env.DB;
   const id = Number(c.req.param("id"));
   const user = c.get("user");
-  const episode = await db
-    .prepare("SELECT * FROM episodes WHERE user_id=? AND id=?")
-    .bind(user.id, id)
-    .first<Episode>();
+  const episode = await db.prepare("SELECT * FROM episodes WHERE id=?").bind(id).first<Episode>();
   if (!episode) return c.redirect("/episodes", 303);
-
-  await deleteEpisodeCascade(c.env, user.id, episode);
+  if (user.role !== "admin" && episode.user_id !== user.id) {
+    return c.redirect(`/episodes/${id}?msg=${encodeURIComponent("只有上传者或管理员可以删除共享剧")}`, 303);
+  }
+  if ((await episodePendingCount(db, id)) > 0) {
+    return c.redirect(`/episodes/${id}?msg=${encodeURIComponent("该剧在全平台还有待发布任务或计划，不能删除；可先下线或移入回收站")}`, 303);
+  }
+  await deleteEpisodeCascade(c.env, episode);
+  await audit(c, "删除剧集", `episode#${id}`, episode.title);
   return c.redirect("/episodes", 303);
+});
+
+/** 历史剧回收站：仅管理员可查看/恢复/彻底删除。 */
+app.get("/recycle-bin", async (c) => {
+  const user = c.get("user");
+  if (user.role !== "admin") return c.redirect("/episodes", 303);
+  return c.html(await viewRecycleBin(c.env, user, c.req.query("msg") ?? ""));
+});
+
+app.post("/recycle-bin/scan", async (c) => {
+  const user = c.get("user");
+  if (user.role !== "admin") return c.redirect("/episodes", 303);
+  const moved = await maybeRecycleStaleEpisodes(c.env.DB, true);
+  await audit(c, "检查历史剧回收", "recycle", `新回收 ${moved} 部`);
+  return c.redirect(`/recycle-bin?msg=${encodeURIComponent(`检查完成：新移入回收站 ${moved} 部剧`)}`, 303);
+});
+
+app.post("/recycle-bin/:id/restore", async (c) => {
+  const user = c.get("user");
+  if (user.role !== "admin") return c.redirect("/episodes", 303);
+  const id = Number(c.req.param("id"));
+  const ep = await c.env.DB.prepare("SELECT id,title,status FROM episodes WHERE id=?")
+    .bind(id)
+    .first<{ id: number; title: string; status: string }>();
+  if (!ep || ep.status !== "recycled") return c.redirect("/recycle-bin", 303);
+  await c.env.DB.prepare("UPDATE episodes SET status='active', recycled_at='' WHERE id=?").bind(id).run();
+  await audit(c, "回收站恢复剧集", `episode#${id}`, ep.title);
+  return c.redirect(`/recycle-bin?msg=${encodeURIComponent(`已恢复《${ep.title}》`)}`, 303);
+});
+
+app.post("/recycle-bin/:id/delete", async (c) => {
+  const user = c.get("user");
+  if (user.role !== "admin") return c.redirect("/episodes", 303);
+  const id = Number(c.req.param("id"));
+  const ep = await c.env.DB.prepare("SELECT * FROM episodes WHERE id=?").bind(id).first<Episode>();
+  if (!ep || ep.status !== "recycled") return c.redirect("/recycle-bin", 303);
+  await deleteEpisodeCascade(c.env, ep);
+  await audit(c, "回收站彻底删除剧集", `episode#${id}`, ep.title);
+  return c.redirect(`/recycle-bin?msg=${encodeURIComponent(`已彻底删除《${ep.title}》`)}`, 303);
 });
 
 app.post("/plans/ai-generate", async (c) => {
@@ -5208,7 +5422,10 @@ app.post("/plans/add", async (c) => {
     .bind(user.id, aid)
     .first<{ platform: string }>();
   const episode = await db
-    .prepare("SELECT id FROM episodes WHERE user_id=? AND id=? AND status='active'")
+    .prepare(
+      "SELECT e.id FROM episodes e JOIN user_drama_links ul ON ul.episode_id=e.id AND ul.user_id=?" +
+        " WHERE e.id=? AND e.status='active' AND COALESCE(ul.promo_url,'')<>''",
+    )
     .bind(user.id, eid)
     .first<{ id: number }>();
   const publishable = new Set(["facebook"]);
