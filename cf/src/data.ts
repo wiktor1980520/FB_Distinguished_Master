@@ -576,6 +576,70 @@ export function episodeAssetPrefix(
   return `u${ep.user_id}/${ep.external_id || ep.id}`;
 }
 
+/** 读取租户的剧集发布范围：默认允许共享剧集；关闭后只能发布自己上传的剧集。 */
+export async function allowSharedEpisodes(db: D1Database, userId: number): Promise<boolean> {
+  const row = await db
+    .prepare("SELECT COALESCE(allow_shared_episodes,1) AS allow_shared_episodes FROM users WHERE id=?")
+    .bind(userId)
+    .first<{ allow_shared_episodes: number }>();
+  return Number(row?.allow_shared_episodes ?? 1) !== 0;
+}
+
+/** 统一剧集发布范围 SQL 片段（调用方需在绑定参数末尾追加 [allow?1:0, userId, userId]）。 */
+export function episodeScopeSql(alias = "e"): string {
+  return (
+    ` AND (?=1 OR ${alias}.user_id=? OR EXISTS (` +
+    `SELECT 1 FROM user_episode_uploads ue WHERE ue.user_id=? AND ue.episode_id=${alias}.id))`
+  );
+}
+
+/** 记录某用户上传/入库了一部剧（共享库按剧去重时也记录上传归属）。 */
+export async function recordEpisodeUpload(
+  db: D1Database,
+  userId: number,
+  episodeId: number,
+  source = "upload",
+): Promise<void> {
+  const now = nowTs();
+  await db
+    .prepare(
+      "INSERT INTO user_episode_uploads(user_id,episode_id,source,first_uploaded_at,last_uploaded_at)" +
+        " VALUES(?,?,?,?,?) ON CONFLICT(user_id,episode_id) DO UPDATE SET" +
+        " source=CASE WHEN excluded.source<>'' THEN excluded.source ELSE source END," +
+        " last_uploaded_at=excluded.last_uploaded_at",
+    )
+    .bind(userId, episodeId, String(source || "upload").slice(0, 30), now, now)
+    .run();
+}
+
+/** 判断某用户当前是否能发布某部剧。 */
+export async function canUserPublishEpisode(
+  db: D1Database,
+  userId: number,
+  ep: Pick<Episode, "id" | "user_id">,
+): Promise<boolean> {
+  if (await allowSharedEpisodes(db, userId)) return true;
+  if (Number(ep.user_id) === Number(userId)) return true;
+  const row = await db
+    .prepare("SELECT 1 AS x FROM user_episode_uploads WHERE user_id=? AND episode_id=? LIMIT 1")
+    .bind(userId, ep.id)
+    .first();
+  return Boolean(row);
+}
+
+/** 判断某用户当前是否能发布某部剧（直接按 episode id 查询）。 */
+export async function canUserPublishEpisodeId(
+  db: D1Database,
+  userId: number,
+  episodeId: number,
+): Promise<boolean> {
+  const ep = await db
+    .prepare("SELECT id,user_id FROM episodes WHERE id=? AND status='active'")
+    .bind(episodeId)
+    .first<{ id: number; user_id: number }>();
+  return ep ? canUserPublishEpisode(db, userId, ep) : false;
+}
+
 /** 读取某用户在某部剧上的王牌推广链接（原样保存，不做改写）。 */
 export async function getUserDramaLink(
   db: D1Database,
@@ -893,6 +957,7 @@ export async function generatePost(
     .bind(plan.user_id, plan.account_id)
     .first<Account>();
   if (!episode || !account) return 0;
+  if (!(await canUserPublishEpisode(db, plan.user_id, episode))) return 0;
 
   const promo = await ensureLink(db, account, episode, "episode", origin);
   // 共享库剧集必须已配置本人王牌推广链接，缺链接不生成任务，杜绝发出别人的链接
@@ -1064,6 +1129,10 @@ export async function publishPost(
     .bind(post.episode_id)
     .first<{ status: string }>();
   if (episodeStatus?.status === "offline") return false;
+  if (!(await canUserPublishEpisodeId(db, userId, post.episode_id))) {
+    await markPostFailed(db, postId, userId, "当前账号已设置为仅发布自己上传的剧集，已拦截该共享剧任务");
+    return false;
+  }
 
   // 个人主页没有发帖 API，只能人工或浏览器自动化，这里直接按人工发布处理
   if (post.platform === "facebook_profile") {
@@ -2100,14 +2169,17 @@ async function loadAutoPlanContent(
   userId: number,
 ): Promise<PlanContentItem[]> {
   const content: PlanContentItem[] = [];
-  // 共享剧集：只排该用户已配置本人王牌推广链接的剧，避免发出别人的链接
+  const allowShared = await allowSharedEpisodes(db, userId);
+  // 共享剧集：只排该用户已配置本人王牌推广链接的剧，避免发出别人的链接；仅自己上传模式再限本人上传
   const episodes = await db
     .prepare(
       "SELECT e.* FROM episodes e WHERE e.status='active'" +
         " AND EXISTS (SELECT 1 FROM user_drama_links ul WHERE ul.episode_id=e.id AND ul.user_id=?" +
-        "   AND COALESCE(ul.promo_url,'')<>'') ORDER BY e.created_at, e.id",
+        "   AND COALESCE(ul.promo_url,'')<>'')" +
+        episodeScopeSql("e") +
+        " ORDER BY e.created_at, e.id",
     )
-    .bind(userId)
+    .bind(userId, allowShared ? 1 : 0, userId, userId)
     .all<Episode>();
   let epOrder = 0;
   for (const ep of episodes.results) {
@@ -2487,13 +2559,16 @@ export async function generatePlanPosts(
       });
       if (!content) {
         content = [];
+        const allowShared = await allowSharedEpisodes(db, userId);
         const episodes = await db
           .prepare(
             "SELECT e.* FROM episodes e WHERE e.status='active'" +
               " AND EXISTS (SELECT 1 FROM user_drama_links ul WHERE ul.episode_id=e.id AND ul.user_id=?" +
-              "   AND COALESCE(ul.promo_url,'')<>'') ORDER BY e.created_at, e.id",
+              "   AND COALESCE(ul.promo_url,'')<>'')" +
+              episodeScopeSql("e") +
+              " ORDER BY e.created_at, e.id",
           )
-          .bind(userId)
+          .bind(userId, allowShared ? 1 : 0, userId, userId)
           .all<Episode>();
         let epOrder = 0;
         for (const ep of episodes.results) {
@@ -2673,13 +2748,16 @@ export async function computeMaterialGaps(
     }>();
   if (!plans.results.length) return [];
 
+  const allowShared = await allowSharedEpisodes(db, userId);
   const episodes = await db
     .prepare(
       "SELECT e.* FROM episodes e WHERE e.status='active'" +
         " AND EXISTS (SELECT 1 FROM user_drama_links ul WHERE ul.episode_id=e.id AND ul.user_id=?" +
-        "   AND COALESCE(ul.promo_url,'')<>'') ORDER BY e.created_at, e.id",
+        "   AND COALESCE(ul.promo_url,'')<>'')" +
+        episodeScopeSql("e") +
+        " ORDER BY e.created_at, e.id",
     )
-    .bind(userId)
+    .bind(userId, allowShared ? 1 : 0, userId, userId)
     .all<Episode>();
   const content: Array<{ episodeId: number; file: string; lang: string }> = [];
   for (const ep of episodes.results) {

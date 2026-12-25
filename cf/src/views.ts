@@ -8,6 +8,7 @@ import {
   Plan,
   Post,
   accountDailyLimitOn,
+  allowSharedEpisodes,
   assetFolder,
   computeMaterialGaps,
   computeStats,
@@ -18,6 +19,7 @@ import {
   dateStrOffset,
   detectLanguage,
   episodeCopyTemplate,
+  episodeScopeSql,
   fmtOrDash,
   getPublishPolicy,
   getUserDramaLink,
@@ -1948,6 +1950,11 @@ export async function viewEpisodes(env: Env, origin: string, user: User): Promis
   }
   // 全平台共享剧库（回收站中的剧不在列表展示）
   const eps = await env.DB.prepare("SELECT * FROM episodes WHERE status<>'recycled' ORDER BY id DESC").all<Episode>();
+  const allowShared = await allowSharedEpisodes(env.DB, user.id);
+  const ownedRows = await env.DB.prepare("SELECT episode_id FROM user_episode_uploads WHERE user_id=?")
+    .bind(user.id)
+    .all<{ episode_id: number }>();
+  const uploadedByMe = new Set(ownedRows.results.map((r) => Number(r.episode_id)));
   const hitData = await loadHitMatcher(env, user.id);
   const myLinkRows = await env.DB.prepare(
     "SELECT episode_id, promo_url, app_url FROM user_drama_links WHERE user_id=?",
@@ -1987,6 +1994,15 @@ export async function viewEpisodes(env: Env, origin: string, user: User): Promis
       const parts = videoCountFor(ep);
       const lang = ep.language || detectLanguage(ep.title, ep.promo_copy ?? "");
       const offline = ep.status === "offline";
+      const owned = ep.user_id === user.id || uploadedByMe.has(Number(ep.id));
+      const blockedByScope = !offline && ep.status === "active" && !allowShared && !owned;
+      const scopeMark = offline
+        ? ""
+        : blockedByScope
+          ? ' <span class="tag" style="color:var(--red);border-color:var(--red)">当前范围不可发</span>'
+          : owned
+            ? ' <span class="tag" style="color:var(--green);border-color:var(--green)">我的上传</span>'
+            : "";
       const hit = hitData.match(ep.title);
       const hitMark = hit
         ? `<span class="hitmark" title="${e(
@@ -1999,7 +2015,7 @@ export async function viewEpisodes(env: Env, origin: string, user: User): Promis
         `<a class="dramacard" data-ep href="/episodes/${ep.id}" data-q="${e(q)}"${offline ? ' style="opacity:.66"' : ""}>` +
         posterBlock(ep, user.id) +
         '<div class="body">' +
-        `<div class="name">${e(ep.title)}${hitMark}${offline ? ' <span class="tag" style="color:var(--red);border-color:var(--red)">已下线</span>' : ""}</div>` +
+        `<div class="name">${e(ep.title)}${hitMark}${offline ? ' <span class="tag" style="color:var(--red);border-color:var(--red)">已下线</span>' : scopeMark}</div>` +
         `<div class="sub">ID ${e(ep.external_id || "-")}${lang ? ` · ${e(lang)}` : ""}${ep.series_name ? ` · ${e(ep.series_name)}` : ""}</div>` +
         '<div class="foot">' +
         `<span><b>${parts}</b> 集</span>` +
@@ -2014,6 +2030,7 @@ export async function viewEpisodes(env: Env, origin: string, user: User): Promis
   const body = `
 <h1>选剧与素材（全平台共享剧库）</h1>
 <div class="sub">全平台共用一份剧集资料与 R2 素材；每个用户使用自己的王牌推广链接，短链按「主页 × 剧」自动生成。无流量且入库超过 3 个月的剧会自动移入历史剧回收站，由管理员处理。</div>
+<div class="sub">当前发布范围：<b>${allowShared ? "共享剧集 + 我上传的剧集" : "仅我上传的剧集（共享剧不参与排期）"}</b>，可在 <a href="/settings#episode-scope" style="color:var(--gold)">账号设置</a> 修改。</div>
 <div class="searchbar">
   <input id="epq" placeholder="搜索剧名 / 剧 ID / 上游" autocomplete="off">
   <span class="tag">共享库共 ${eps.results.length} 部剧</span>
@@ -2555,12 +2572,15 @@ export async function viewQueue(
   )
     .bind(user.id)
     .all<{ id: number; platform: string; name: string }>();
+  const allowShared = await allowSharedEpisodes(env.DB, user.id);
   const episodes = await env.DB.prepare(
     "SELECT e.id, e.title FROM episodes e WHERE e.status='active'" +
       " AND EXISTS (SELECT 1 FROM user_drama_links ul WHERE ul.episode_id=e.id AND ul.user_id=?" +
-      "   AND COALESCE(ul.promo_url,'')<>'') ORDER BY e.id",
+      "   AND COALESCE(ul.promo_url,'')<>'')" +
+      episodeScopeSql("e") +
+      " ORDER BY e.id",
   )
-    .bind(user.id)
+    .bind(user.id, allowShared ? 1 : 0, user.id, user.id)
     .all<{
     id: number;
     title: string;
@@ -3099,10 +3119,37 @@ export function viewSettings(
     offline_minutes: number;
   } = { webhook: "", notify_offline: 1, notify_fail: 1, offline_minutes: 20 },
   subscribed = false,
+  episodeScope: { allowShared: boolean; publishable: number; own: number; total: number } = {
+    allowShared: true,
+    publishable: 0,
+    own: 0,
+    total: 0,
+  },
+  msg = "",
 ): string {
   const body = `
 <h1>账号设置</h1>
 <div class="sub">${e(user.email)} · ${userRoleLabel(user.role, subscribed)}</div>
+${msg ? `<div class="card" style="border-color:#2f6f4f"><strong>${e(msg)}</strong></div>` : ""}
+<div class="card" id="episode-scope">
+  <h2>剧集发布范围</h2>
+  <div class="sub">新租户默认允许发布共享剧集；关闭后只发布自己上传的剧集，共享剧不会进入自动排期、AI 规划、手动加计划和客户端任务。当前可发布 <b>${episodeScope.publishable}</b> 部（自己上传 ${episodeScope.own} 部，共享可用 ${episodeScope.total} 部）。</div>
+  <form method="post" action="/settings/episode-scope"${
+    episodeScope.allowShared
+      ? ` onsubmit="return confirm('切换为「只发布自己上传的剧集」后，当前账号未发布的共享剧草稿和计划会被自动撤销，已发布历史保留。继续？')"`
+      : ""
+  }>
+    <div class="formrow" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+      <label style="margin:0;text-transform:none;color:var(--txt);display:flex;gap:8px;align-items:center">
+        <input type="radio" name="allow_shared" value="1"${episodeScope.allowShared ? " checked" : ""}>
+        允许发布共享剧集（默认，共享剧库 + 我上传的剧集都能排期）</label>
+      <label style="margin:0;text-transform:none;color:var(--txt);display:flex;gap:8px;align-items:center">
+        <input type="radio" name="allow_shared" value="0"${episodeScope.allowShared ? "" : " checked"}>
+        只发布我上传的剧集（共享剧库只可查看和补链接，不会生成发布任务）</label>
+    </div>
+    <div class="actions"><button class="btn primary" type="submit">保存发布范围</button></div>
+  </form>
+</div>
 <div class="card">
   <h2>客户端主 Token（注册机器用）</h2>
   <div class="sub">客户端首次连接时用这个 Token 注册，服务端会给每台机器发一个独立 Token；主 Token 不要填到日常发布机器上共用。</div>
@@ -4356,13 +4403,16 @@ export async function viewAccountPlans(env: Env, user: User, note = ""): Promise
       drama_ids: string;
       timezone: string;
     }>();
+  const allowShared = await allowSharedEpisodes(db, user.id);
   const episodes = await db
     .prepare(
       "SELECT e.id, e.title, e.external_id FROM episodes e WHERE e.status='active'" +
         " AND EXISTS (SELECT 1 FROM user_drama_links ul WHERE ul.episode_id=e.id AND ul.user_id=?" +
-        "   AND COALESCE(ul.promo_url,'')<>'') ORDER BY e.created_at, e.id",
+        "   AND COALESCE(ul.promo_url,'')<>'')" +
+        episodeScopeSql("e") +
+        " ORDER BY e.created_at, e.id",
     )
-    .bind(user.id)
+    .bind(user.id, allowShared ? 1 : 0, user.id, user.id)
     .all<{ id: number; title: string; external_id: string | null }>();
   const templateIds = new Map(templates.results.map((t) => [t.id, t]));
 

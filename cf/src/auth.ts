@@ -23,6 +23,8 @@ export interface User {
   contact_email?: string;
   status: string;
   created_at: string;
+  /** 是否允许发布全平台共享剧集；0 表示只发布自己上传的剧集 */
+  allow_shared_episodes?: number;
 }
 
 /** 客户端机器凭证：每台机器一条，Token 只对应一台机器。 */
@@ -152,7 +154,8 @@ export async function cookieUser(c: Context): Promise<User | null> {
   const uid = await readSession(getCookie(c, SESSION_COOKIE), c.env as unknown as AuthEnv);
   if (!uid) return null;
   return await (c.env as unknown as AuthEnv).DB.prepare(
-    "SELECT id,email,name,role,api_token,invite_code,status,created_at FROM users WHERE id=? AND status='active'",
+    "SELECT id,email,name,role,api_token,invite_code,status,created_at,COALESCE(allow_shared_episodes,1) AS allow_shared_episodes" +
+      " FROM users WHERE id=? AND status='active'",
   )
     .bind(uid)
     .first<User>();
@@ -162,7 +165,8 @@ export async function cookieUser(c: Context): Promise<User | null> {
 export async function tokenUser(env: AuthEnv, token: string): Promise<User | null> {
   if (!token) return null;
   return await env.DB.prepare(
-    "SELECT id,email,name,role,api_token,invite_code,status,created_at FROM users WHERE api_token=? AND status='active'",
+    "SELECT id,email,name,role,api_token,invite_code,status,created_at,COALESCE(allow_shared_episodes,1) AS allow_shared_episodes" +
+      " FROM users WHERE api_token=? AND status='active'",
   )
     .bind(token)
     .first<User>();
@@ -186,7 +190,8 @@ export async function tokenIdentity(
     .first<ClientCred>();
   if (!client) return null;
   const owner = await env.DB.prepare(
-    "SELECT id,email,name,role,api_token,invite_code,status,created_at FROM users WHERE id=? AND status='active'",
+    "SELECT id,email,name,role,api_token,invite_code,status,created_at,COALESCE(allow_shared_episodes,1) AS allow_shared_episodes" +
+      " FROM users WHERE id=? AND status='active'",
   )
     .bind(client.user_id)
     .first<User>();

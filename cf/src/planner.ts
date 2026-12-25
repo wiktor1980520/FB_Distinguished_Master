@@ -1,5 +1,13 @@
 /** Phase 2：用大模型生成当天发布规划（主页 × 剧集 × 时段）。 */
-import { Plan, detectLanguage, generatePost, normalizeLanguage, nowTs } from "./data";
+import {
+  Plan,
+  allowSharedEpisodes,
+  detectLanguage,
+  episodeScopeSql,
+  generatePost,
+  normalizeLanguage,
+  nowTs,
+} from "./data";
 
 interface PlanEnv {
   DB: D1Database;
@@ -223,15 +231,18 @@ export async function generateAiPlans(
     .all<{ id: number; name: string; platform: string; language: string | null }>();
   const accounts = accountRows.results.filter((a) => PUBLISHABLE.includes(a.platform));
 
+  const allowShared = await allowSharedEpisodes(db, userId);
   const episodeRows = await db
     .prepare(
       "SELECT e.id, e.title, e.language, e.series_name, COALESCE(NULLIF(e.copy_template,''), e.promo_copy) AS promo_copy," +
         " (SELECT COUNT(*) FROM clicks k JOIN links l ON k.link_id=l.id WHERE l.episode_id=e.id) AS clicks" +
         " FROM episodes e WHERE e.status='active'" +
         " AND EXISTS (SELECT 1 FROM user_drama_links ul WHERE ul.episode_id=e.id AND ul.user_id=?" +
-        "   AND COALESCE(ul.promo_url,'')<>'') ORDER BY e.id",
+        "   AND COALESCE(ul.promo_url,'')<>'')" +
+        episodeScopeSql("e") +
+        " ORDER BY e.id",
     )
-    .bind(userId)
+    .bind(userId, allowShared ? 1 : 0, userId, userId)
     .all<{
       id: number;
       title: string;

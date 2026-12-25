@@ -10,8 +10,13 @@ import {
   PUBLISH_TIMEZONES,
   accountDailyLimit,
   accountDailyLimitOn,
+  allowSharedEpisodes,
   assetFolder,
+  canUserPublishEpisode,
+  canUserPublishEpisodeId,
+  episodeScopeSql,
   parseBeijingTsMs,
+  recordEpisodeUpload,
   staggerGapBetweenAccounts,
   beijingToMarketDate,
   beijingToMarketText,
@@ -901,6 +906,11 @@ app.post("/api/assets/upload", async (c) => {
     share: Number.isFinite(shareRaw) && shareRaw > 0 ? shareRaw : 0,
   });
 
+  if (ep) {
+    // 客户端实际上传/复用素材即记录当前租户的上传归属（同剧共享去重时也生效）
+    await recordEpisodeUpload(c.env.DB, user.id, ep.id, reuse ? "upload_reuse" : "upload");
+  }
+
   let updated = changed;
   if (primary && ep) {
     const db = c.env.DB;
@@ -964,6 +974,7 @@ app.post("/api/episodes/sync", async (c) => {
 app.get("/api/posts/pending", async (c) => {
   const user = c.get("user");
   const origin = originOf(c);
+  const allowShared = await allowSharedEpisodes(c.env.DB, user.id);
   const rows = await c.env.DB.prepare(
     "SELECT p.id, p.platform, p.part, p.caption, p.first_comment, p.link_url, p.video_file, p.status," +
       " e.external_id AS ep_folder, e.title AS ep_title, COALESCE(e.cover_file,'') AS ep_cover_file," +
@@ -971,9 +982,11 @@ app.get("/api/posts/pending", async (c) => {
       " a.name AS account_name, a.page_url AS account_page_url" +
       " FROM posts p JOIN plans pl ON p.plan_id=pl.id JOIN episodes e ON p.episode_id=e.id" +
       " JOIN accounts a ON p.account_id=a.id" +
-      " WHERE p.user_id=? AND p.status IN ('draft','failed') ORDER BY pl.scheduled_at, p.part",
+      " WHERE p.user_id=? AND p.status IN ('draft','failed')" +
+      episodeScopeSql("e") +
+      " ORDER BY pl.scheduled_at, p.part",
   )
-    .bind(user.id)
+    .bind(user.id, allowShared ? 1 : 0, user.id, user.id)
     .all<{
       id: number;
       platform: string;
@@ -2770,6 +2783,7 @@ app.get("/api/agent/jobs", async (c) => {
   const now = tsPlusMinutes(0);
   const lease = tsPlusMinutes(30);
   const db = c.env.DB;
+  const allowShared = await allowSharedEpisodes(db, user.id);
   // 待客户端修复的环境（例如页面环境区域/登录态需要从来源个人号重新继承）。
   const envRefreshRows = await db
     .prepare(
@@ -2924,10 +2938,11 @@ app.get("/api/agent/jobs", async (c) => {
           " AND (a.paused_until='' OR a.paused_until<=?)" +
           " AND NOT EXISTS (SELECT 1 FROM posts lk WHERE lk.user_id=p.user_id AND lk.account_id=p.account_id" +
           "   AND lk.status='processing' AND lk.lease_until>?)" +
+          episodeScopeSql("e") +
           skipClause +
           " ORDER BY pl.scheduled_at, p.part LIMIT 200",
       )
-      .bind(user.id, machine, now, now, ...skipIds)
+      .bind(user.id, machine, now, now, allowShared ? 1 : 0, user.id, user.id, ...skipIds)
       .all<{
         id: number;
         plan_id: number;
@@ -3089,10 +3104,11 @@ app.get("/api/agent/jobs", async (c) => {
         " AND (a.paused_until='' OR a.paused_until<=?)" +
         " AND NOT EXISTS (SELECT 1 FROM posts lk WHERE lk.user_id=p.user_id AND lk.account_id=p.account_id" +
         "   AND lk.status='processing' AND lk.id<>p.id AND lk.lease_until>?)" +
+        episodeScopeSql("e") +
         skipClause +
         " ORDER BY pl.scheduled_at, p.part LIMIT 20",
     )
-    .bind(user.id, machine, now, now, now, now, ...skipIds)
+    .bind(user.id, machine, now, now, now, now, allowShared ? 1 : 0, user.id, user.id, ...skipIds)
     .all<{
       id: number;
       plan_id: number;
@@ -3166,9 +3182,10 @@ app.get("/api/agent/jobs", async (c) => {
         "SELECT MIN(pl.scheduled_at) AS next_at FROM posts p JOIN plans pl ON pl.id=p.plan_id" +
           " JOIN accounts a ON a.id=p.account_id JOIN episodes e ON e.id=p.episode_id" +
           " WHERE p.user_id=? AND a.machine=? AND a.status='active' AND a.platform='facebook'" +
-          " AND e.status='active' AND p.status='draft' AND pl.scheduled_at>?",
+          " AND e.status='active' AND p.status='draft' AND pl.scheduled_at>?" +
+          episodeScopeSql("e"),
       )
-      .bind(user.id, machine, now)
+      .bind(user.id, machine, now, allowShared ? 1 : 0, user.id, user.id)
       .first<{ next_at: string | null }>();
     const nextAt = nextRow?.next_at ?? "";
     if (windowSkipped) {
@@ -3522,16 +3539,19 @@ app.get("/api/agent/shared-library", async (c) => {
   const user = c.get("user");
   const db = c.env.DB;
   const drama = (c.req.query("drama") ?? "").trim();
+  const allowShared = await allowSharedEpisodes(db, user.id);
   const baseSelect =
     "SELECT e.id, COALESCE(e.external_id,'') AS external_id, e.title, COALESCE(e.language,'') AS language," +
     " e.status, COALESCE(e.cover_file,'') AS cover_file, e.created_at," +
     " COALESCE(ul.promo_url,'') AS my_promo_url, COALESCE(ul.app_url,'') AS my_app_url," +
-    " CASE WHEN COALESCE(ul.promo_url,'')<>'' THEN 1 ELSE 0 END AS has_my_link" +
+    " CASE WHEN COALESCE(ul.promo_url,'')<>'' THEN 1 ELSE 0 END AS has_my_link," +
+    " CASE WHEN e.user_id=? OR EXISTS (SELECT 1 FROM user_episode_uploads ue" +
+    "   WHERE ue.user_id=? AND ue.episode_id=e.id) THEN 1 ELSE 0 END AS owned" +
     " FROM episodes e LEFT JOIN user_drama_links ul ON ul.episode_id=e.id AND ul.user_id=?";
   if (drama) {
     const ep = await db
       .prepare(baseSelect + " WHERE e.external_id=? AND e.status IN ('active','offline') LIMIT 1")
-      .bind(user.id, drama)
+      .bind(user.id, user.id, user.id, drama)
       .first<{
         id: number;
         external_id: string;
@@ -3543,15 +3563,26 @@ app.get("/api/agent/shared-library", async (c) => {
         my_promo_url: string;
         my_app_url: string;
         has_my_link: number;
+        owned: number;
       }>();
     if (!ep) return c.json({ ok: true, found: false });
     const full = await db.prepare("SELECT * FROM episodes WHERE id=?").bind(ep.id).first<Episode>();
     const files = full ? await episodeVideoFiles(c.env.ASSETS, full) : [];
-    return c.json({ ok: true, found: true, has_videos: files.length > 0, episode: ep });
+    const owned = Number(ep.owned || 0) === 1;
+    const episode = {
+      ...ep,
+      has_my_link: Number(ep.has_my_link || 0),
+      owned,
+      publishable: ep.status === "active" && (allowShared || owned),
+      // 不向其他用户暴露别人的王牌链接
+      my_promo_url: Number(ep.has_my_link || 0) ? ep.my_promo_url : "",
+      my_app_url: Number(ep.has_my_link || 0) ? ep.my_app_url : "",
+    };
+    return c.json({ ok: true, found: true, has_videos: files.length > 0, episode });
   }
   const rows = await db
     .prepare(baseSelect + " WHERE e.status IN ('active','offline') ORDER BY e.created_at, e.id")
-    .bind(user.id)
+    .bind(user.id, user.id, user.id)
     .all<{
       id: number;
       external_id: string;
@@ -3563,15 +3594,21 @@ app.get("/api/agent/shared-library", async (c) => {
       my_promo_url: string;
       my_app_url: string;
       has_my_link: number;
+      owned: number;
     }>();
-  const episodes = rows.results.map((r) => ({
-    ...r,
-    has_my_link: Number(r.has_my_link || 0),
-    language: normalizeLanguage(r.language) || detectLanguage(r.title, ""),
-    // 不向其他用户暴露别人的王牌链接
-    my_promo_url: r.has_my_link ? r.my_promo_url : "",
-    my_app_url: r.has_my_link ? r.my_app_url : "",
-  }));
+  const episodes = rows.results.map((r) => {
+    const owned = Number(r.owned || 0) === 1;
+    return {
+      ...r,
+      has_my_link: Number(r.has_my_link || 0),
+      owned,
+      publishable: r.status === "active" && (allowShared || owned),
+      language: normalizeLanguage(r.language) || detectLanguage(r.title, ""),
+      // 不向其他用户暴露别人的王牌链接
+      my_promo_url: r.has_my_link ? r.my_promo_url : "",
+      my_app_url: r.has_my_link ? r.my_app_url : "",
+    };
+  });
   const missing = episodes.filter((e) => e.status === "active" && !e.has_my_link).length;
   return c.json({
     ok: true,
@@ -5354,7 +5391,106 @@ app.get("/settings", async (c) => {
     }>();
   const alerts = await getAlertSettings(c.env, user.id);
   const summary = await effectiveSubscription(c.env.DB, user.id);
-  return c.html(viewSettings(user, policy, clients.results, alerts, summary.active));
+  const allowShared = await allowSharedEpisodes(c.env.DB, user.id);
+  const scopeCounts = await c.env.DB.prepare(
+    "SELECT COUNT(*) AS total," +
+      " SUM(CASE WHEN e.user_id=? OR EXISTS (SELECT 1 FROM user_episode_uploads ue" +
+      "   WHERE ue.user_id=? AND ue.episode_id=e.id) THEN 1 ELSE 0 END) AS own" +
+      " FROM episodes e WHERE e.status='active'" +
+      " AND EXISTS (SELECT 1 FROM user_drama_links ul WHERE ul.episode_id=e.id AND ul.user_id=?" +
+      "   AND COALESCE(ul.promo_url,'')<>'')",
+  )
+    .bind(user.id, user.id, user.id)
+    .first<{ total: number; own: number }>();
+  const ownCount = Number(scopeCounts?.own ?? 0);
+  const totalCount = Number(scopeCounts?.total ?? 0);
+  return c.html(
+    viewSettings(
+      user,
+      policy,
+      clients.results,
+      alerts,
+      summary.active,
+      {
+        allowShared,
+        publishable: allowShared ? totalCount : ownCount,
+        own: ownCount,
+        total: totalCount,
+      },
+      c.req.query("msg") ?? "",
+    ),
+  );
+});
+
+/** 保存剧集发布范围：关闭共享时只保留自己上传的剧集，并撤销当前账号未发布的共享剧任务。 */
+app.post("/settings/episode-scope", async (c) => {
+  const f = await formReader(c);
+  const user = c.get("user");
+  const db = c.env.DB;
+  const before = await allowSharedEpisodes(db, user.id);
+  const allowShared = f("allow_shared") === "1";
+  const now = nowTs();
+  await db
+    .prepare("UPDATE users SET allow_shared_episodes=? WHERE id=?")
+    .bind(allowShared ? 1 : 0, user.id)
+    .run();
+  let removedPosts = 0;
+  let removedPlans = 0;
+  if (before && !allowShared) {
+    const sharedPosts = await db
+      .prepare(
+        "SELECT COUNT(*) AS c FROM posts WHERE user_id=? AND status<>'published'" +
+          " AND episode_id NOT IN (SELECT e.id FROM episodes e WHERE e.user_id=?" +
+          "   OR EXISTS (SELECT 1 FROM user_episode_uploads ue WHERE ue.user_id=? AND ue.episode_id=e.id))",
+      )
+      .bind(user.id, user.id, user.id)
+      .first<{ c: number }>();
+    removedPosts = Number(sharedPosts?.c ?? 0);
+    await db
+      .prepare(
+        "DELETE FROM posts WHERE user_id=? AND status<>'published'" +
+          " AND episode_id NOT IN (SELECT e.id FROM episodes e WHERE e.user_id=?" +
+          "   OR EXISTS (SELECT 1 FROM user_episode_uploads ue WHERE ue.user_id=? AND ue.episode_id=e.id))",
+      )
+      .bind(user.id, user.id, user.id)
+      .run();
+    const sharedPlans = await db
+      .prepare(
+        "SELECT COUNT(*) AS c FROM plans WHERE user_id=? AND status<>'published'" +
+          " AND episode_id NOT IN (SELECT e.id FROM episodes e WHERE e.user_id=?" +
+          "   OR EXISTS (SELECT 1 FROM user_episode_uploads ue WHERE ue.user_id=? AND ue.episode_id=e.id))" +
+          " AND id NOT IN (SELECT plan_id FROM posts)",
+      )
+      .bind(user.id, user.id, user.id)
+      .first<{ c: number }>();
+    removedPlans = Number(sharedPlans?.c ?? 0);
+    await db
+      .prepare(
+        "DELETE FROM plans WHERE user_id=? AND status<>'published'" +
+          " AND episode_id NOT IN (SELECT e.id FROM episodes e WHERE e.user_id=?" +
+          "   OR EXISTS (SELECT 1 FROM user_episode_uploads ue WHERE ue.user_id=? AND ue.episode_id=e.id))" +
+          " AND id NOT IN (SELECT plan_id FROM posts)",
+      )
+      .bind(user.id, user.id, user.id)
+      .run();
+  }
+  try {
+    await syncPolicySchedule(db, c.env.ASSETS, originOf(c), user.id);
+  } catch (err) {
+    console.error("episode scope policy sync failed", err);
+  }
+  await audit(
+    c,
+    "修改剧集发布范围",
+    "episode_scope",
+    allowShared
+      ? "允许发布共享剧集"
+      : `仅发布自己上传的剧集（撤销未发布帖子 ${removedPosts} 条、计划 ${removedPlans} 条）`,
+  );
+  const msg = allowShared
+    ? "已保存：允许发布共享剧集"
+    : `已保存：仅发布自己上传的剧集${removedPosts || removedPlans ? `，已撤销未发布共享任务 ${removedPosts} 条` : ""}`;
+  return c.redirect(`/settings?msg=${encodeURIComponent(msg)}`, 303);
 });
 
 /** 重置某台机器的 Token：旧 Token 立即失效，客户端下次请求会自动重新注册。 */
@@ -6183,6 +6319,7 @@ app.post("/episodes/add", async (c) => {
     .bind(Number(res.meta.last_row_id))
     .first<Episode>();
   if (episode) {
+    await recordEpisodeUpload(db, user.id, episode.id, "web");
     await upsertUserDramaLink(db, user.id, episode.id, promo, f("app_url").trim());
     const accounts = await db
       .prepare("SELECT * FROM accounts WHERE user_id=? AND status='active'")
@@ -6402,12 +6539,14 @@ app.post("/plans/add", async (c) => {
     .prepare("SELECT platform FROM accounts WHERE user_id=? AND id=?")
     .bind(user.id, aid)
     .first<{ platform: string }>();
+  const allowShared = await allowSharedEpisodes(db, user.id);
   const episode = await db
     .prepare(
       "SELECT e.id FROM episodes e JOIN user_drama_links ul ON ul.episode_id=e.id AND ul.user_id=?" +
-        " WHERE e.id=? AND e.status='active' AND COALESCE(ul.promo_url,'')<>''",
+        " WHERE e.id=? AND e.status='active' AND COALESCE(ul.promo_url,'')<>''" +
+        episodeScopeSql("e"),
     )
-    .bind(user.id, eid)
+    .bind(user.id, eid, allowShared ? 1 : 0, user.id, user.id)
     .first<{ id: number }>();
   const publishable = new Set(["facebook"]);
   if (!account || !episode || !publishable.has(account.platform)) return c.redirect("/queue", 303);
