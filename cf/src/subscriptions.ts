@@ -67,6 +67,8 @@ export interface CloudComputerRow {
   order_id: number;
   status: string;
   note: string;
+  pc_type?: string;
+  pc_info?: string;
   created_at: string;
   updated_at: string;
 }

@@ -23,6 +23,7 @@ import {
   getUserDramaLink,
   maybeRecycleStaleEpisodes,
   nowTs,
+  pcTypeLabel,
   planDayNo,
   stageDaily,
   todayStr,
@@ -100,6 +101,50 @@ const NAV: Array<[string, string]> = [
 
 const IMG_EXT = [".jpg", ".jpeg", ".png", ".webp"];
 const VIDEO_EXT = [".mp4", ".mov", ".webm", ".m4v"];
+
+interface ClientPcInfo {
+  hostname?: string;
+  os?: string;
+  cpu?: string;
+  cores?: number;
+  memory_gb?: number;
+  disk_gb?: number;
+  disk_free_gb?: number;
+  local_ip?: string;
+  arch?: string;
+}
+
+function parsePcInfo(raw: string | undefined | null): ClientPcInfo {
+  if (!raw) return {};
+  try {
+    const obj = JSON.parse(raw);
+    return obj && typeof obj === "object" ? (obj as ClientPcInfo) : {};
+  } catch {
+    return {};
+  }
+}
+
+function pcSpecText(raw: string | undefined | null, withHost = false): string {
+  const info = parsePcInfo(raw);
+  const parts: string[] = [];
+  if (withHost && info.hostname) parts.push(`主机 ${info.hostname}`);
+  if (info.os) parts.push(info.os);
+  if (info.cpu) parts.push(info.cpu + (info.cores ? `（${info.cores}核）` : ""));
+  else if (info.cores) parts.push(`${info.cores} 核`);
+  if (info.memory_gb) parts.push(`${info.memory_gb}GB 内存`);
+  if (info.disk_gb) parts.push(`${info.disk_gb}GB 磁盘`);
+  if (withHost && info.local_ip) parts.push(`内网 ${info.local_ip}`);
+  return parts.join(" · ");
+}
+
+function pcTypeBadge(raw: string | undefined | null): string {
+  const code = String(raw ?? "").trim();
+  const label = pcTypeLabel(code);
+  if (code === "cloud_pc") return `<span class="badge planned">${e(label)}</span>`;
+  if (code === "cloud_host") return `<span class="badge published">${e(label)}</span>`;
+  if (code === "physical") return `<span class="badge">${e(label)}</span>`;
+  return `<span class="muted">${e(label)}</span>`;
+}
 
 const CSS = `
 :root{--bg:#0a0e13;--panel:#111821;--panel2:#0d141c;--line:#1e2a36;--txt:#e8eef6;--muted:#8b9bb0;--gold:#e9b95c;--green:#43d9a3;--red:#ff7a7a;--blue:#6aa8ff}
@@ -505,6 +550,7 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
     .prepare(
       "SELECT cs.machine, cs.version, cs.speed, cs.last_error, cs.last_publish_at," +
         " cs.updated_at, cs.pages, cs.role, cs.last_ip, cs.last_country, cs.last_city, cs.last_colo," +
+        " COALESCE(c.pc_type,'') AS pc_type, COALESCE(c.pc_info,'') AS pc_info," +
         " (SELECT COUNT(*) FROM accounts a WHERE a.user_id=cs.user_id AND a.machine=cs.machine" +
         "   AND a.status='active' AND a.platform IN ('facebook','facebook_page')) AS accounts," +
         " (SELECT COUNT(*) FROM posts p JOIN accounts a ON p.account_id=a.id" +
@@ -515,7 +561,8 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
         "   AND substr(p.published_at,1,10)=?) AS published_today," +
         " (SELECT COUNT(*) FROM posts p JOIN accounts a ON p.account_id=a.id" +
         "   WHERE p.user_id=cs.user_id AND a.machine=cs.machine AND p.status='failed') AS failed" +
-        " FROM client_status cs WHERE cs.user_id=? ORDER BY cs.updated_at DESC LIMIT 100",
+        " FROM client_status cs LEFT JOIN clients c ON c.id=cs.client_id" +
+        " WHERE cs.user_id=? ORDER BY cs.updated_at DESC LIMIT 100",
     )
     .bind(d, userId)
     .all<{
@@ -535,6 +582,8 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
       last_country: string;
       last_city: string;
       last_colo: string;
+      pc_type: string;
+      pc_info: string;
     }>();
   const machineAgeMin = (iso: string): number => {
     const t = new Date(iso).getTime();
@@ -689,6 +738,9 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
           `<tr><td>${e(r.machine)}<div class="muted mono">${e(r.role || "publish")}</div></td>` +
           `<td><span class="dot ${state[0]}"></span>${state[1]}</td>` +
           `<td class="mono">${e(r.version || "-")}</td>` +
+          `<td>${pcTypeBadge(r.pc_type)}<div class="muted" style="font-size:11px;max-width:240px" title="${e(
+            pcSpecText(r.pc_info, true) || "客户端尚未上报电脑配置",
+          )}">${e(pcSpecText(r.pc_info) || "未上报")}</div></td>` +
           `<td class="mono">${e(r.last_ip || "-")}${
             location
               ? `<div style="font-size:12px;color:#b9c7d8;margin-top:2px">${e(location)}</div>`
@@ -702,7 +754,7 @@ export async function viewDashboard(env: Env, user: User): Promise<string> {
         );
       })
       .join("") ||
-    '<tr><td colspan="11" class="muted">还没有客户端上报，启动客户端后约 10 秒出现。</td></tr>';
+    '<tr><td colspan="12" class="muted">还没有客户端上报，启动客户端后约 10 秒出现。</td></tr>';
 
   const clientPageRows =
     shownMachines
@@ -837,7 +889,7 @@ main.dash-main [style*="font-size:12px"]{font-size:15px!important}
   <h2>客户端机器</h2>
   <div class="muted" style="font-size:12px;margin-bottom:8px">主页 / 待发 / 今日已发 / 失败由服务端实时统计（主页只计可用于发布的公共主页）；版本、FB 网络、最近错误与在线状态来自客户端上报（5 分钟一次，10 分钟内算在线）。</div>
   <div style="overflow-x:auto">
-  <table><thead><tr><th>机器</th><th>状态</th><th>版本</th><th>IP / 位置</th><th>主页</th><th>待发</th><th>今日已发</th><th>失败</th><th>FB 网络</th><th>最近错误</th><th>更新时间</th></tr></thead>
+  <table><thead><tr><th>机器</th><th>状态</th><th>版本</th><th>电脑类型 / 配置</th><th>IP / 位置</th><th>主页</th><th>待发</th><th>今日已发</th><th>失败</th><th>FB 网络</th><th>最近错误</th><th>更新时间</th></tr></thead>
   <tbody>${machineRows}</tbody></table>
   </div>
   <div class="muted" style="font-size:11px;margin-top:6px">离线超过 30 分钟的机器不再展示旧的网络与错误信息；超过 48 小时未上报的机器自动隐藏。</div>
@@ -3037,6 +3089,8 @@ export function viewSettings(
     last_ip: string;
     last_seen_at: string;
     created_at: string;
+    pc_type?: string;
+    pc_info?: string;
   }> = [],
   alerts: {
     webhook: string;
@@ -3066,13 +3120,15 @@ export function viewSettings(
 </div>
 <div class="card">
   <h2>客户端机器凭证</h2>
-  <div class="sub">每台机器一条独立 Token，并记录最近上报 IP。同一机器名来自不同安装实例会被拒绝，需要换一个机器名。</div>
+  <div class="sub">每台机器一条独立 Token，并记录最近上报 IP、电脑类型与硬件配置。同一机器名来自不同安装实例会被拒绝，需要换一个机器名。</div>
   ${clients.length
-    ? `<div style="overflow-x:auto"><table><thead><tr><th>机器名</th><th>最近 IP</th><th>安装实例</th><th>最近上报</th><th>注册时间</th><th>操作</th></tr></thead><tbody>` +
+    ? `<div style="overflow-x:auto"><table><thead><tr><th>机器名</th><th>电脑类型</th><th>电脑信息</th><th>最近 IP</th><th>安装实例</th><th>最近上报</th><th>注册时间</th><th>操作</th></tr></thead><tbody>` +
       clients
         .map(
           (m) =>
             `<tr><td><strong>${e(m.machine)}</strong></td>` +
+            `<td>${pcTypeBadge(m.pc_type)}</td>` +
+            `<td class="muted" style="max-width:260px" title="${e(pcSpecText(m.pc_info, true) || "未上报")}">${e(pcSpecText(m.pc_info) || "未上报")}</td>` +
             `<td class="mono">${e(m.last_ip || "-")}</td>` +
             `<td class="mono muted">${e((m.instance_id || "").slice(0, 10) || "-")}</td>` +
             `<td class="mono">${e(fmtOrDash(m.last_seen_at))}</td>` +
@@ -3363,7 +3419,9 @@ export function viewCloudPcs(
     pcs
       .map(
         (p) =>
-          `<tr><td>${p.id}</td><td>${e(p.name || "—")}</td><td>${e(p.region || "香港")}</td>` +
+          `<tr><td>${p.id}</td><td>${e(p.name || "—")}</td><td>${pcTypeBadge(p.pc_type)}</td>` +
+          `<td class="muted" style="max-width:260px" title="${e(pcSpecText(p.pc_info, true) || "客户端尚未同步电脑信息")}">${e(pcSpecText(p.pc_info, true) || "—")}</td>` +
+          `<td>${e(p.region || "香港")}</td>` +
           `<td class="mono" style="user-select:all">${e(p.ip || "—")}</td>` +
           `<td class="mono" style="user-select:all">${e(p.username || "—")}</td>` +
           `<td class="mono" style="user-select:all">${e(p.password || "（未设置）")}</td>` +
@@ -3371,13 +3429,13 @@ export function viewCloudPcs(
           `<td>${p.status === "active" ? '<span class="badge published">可用</span>' : '<span class="badge failed">停用</span>'}</td>` +
           `<td>${e(p.note || "—")}</td><td class="mono">${e(p.created_at)}</td></tr>`,
       )
-      .join("") || '<tr><td colspan="10" class="muted">暂无分配给您的云电脑。</td></tr>';
+      .join("") || '<tr><td colspan="12" class="muted">暂无分配给您的云电脑。</td></tr>';
   const body = `
 <h1>我的云电脑</h1>
-<div class="sub">这里显示管理员分配给当前账号的香港云电脑登录信息；密码在服务端加密存储，仅本页对您本人显示，请勿外泄。</div>
+<div class="sub">这里显示管理员分配给当前账号的香港云电脑登录信息；在发布程序中选择「云电脑」或「云主机」的客户端会自动把机器名、IP 和电脑配置同步到本页。密码在服务端加密存储，仅本页对您本人显示，请勿外泄。</div>
 ${msg ? `<div class="card"><b>${e(msg)}</b></div>` : ""}
 <div class="card nopad">
-  <table><thead><tr><th>ID</th><th>名称</th><th>区域</th><th>IP</th><th>账号</th><th>密码</th>
+  <table><thead><tr><th>ID</th><th>名称</th><th>类型</th><th>电脑信息</th><th>区域</th><th>IP</th><th>账号</th><th>密码</th>
     <th>绑定机器名</th><th>状态</th><th>备注</th><th>分配时间</th></tr></thead>
   <tbody>${rows}</tbody></table>
 </div>`;
@@ -3631,6 +3689,8 @@ export function viewAdminCloudPcs(
         (p) =>
           `<tr><td>${p.id}</td><td>${e(p.user_name || "-")}<div class="muted mono">${e(p.user_email || `#${p.user_id}`)}</div></td>` +
           `<td>${e(p.name || "—")}<div class="muted">${e(p.region || "香港")}</div></td>` +
+          `<td>${pcTypeBadge(p.pc_type)}</td>` +
+          `<td class="muted" style="max-width:240px" title="${e(pcSpecText(p.pc_info, true) || "未同步")}">${e(pcSpecText(p.pc_info, true) || "—")}</td>` +
           `<td class="mono" style="user-select:all">${e(p.ip || "—")}</td>` +
           `<td class="mono" style="user-select:all">${e(p.username || "—")}</td>` +
           `<td class="mono" style="user-select:all">${e(p.password || "（未设置）")}</td>` +
@@ -3640,7 +3700,7 @@ export function viewAdminCloudPcs(
           `<td><form method="post" action="/admin/cloud-pcs/${p.id}/delete" style="display:inline"` +
           ' onsubmit="return confirm(\'确定删除这台云电脑记录？\')"><button class="btn sm danger">删除</button></form></td></tr>',
       )
-      .join("") || '<tr><td colspan="11" class="muted">还没有云电脑记录。</td></tr>';
+      .join("") || '<tr><td colspan="13" class="muted">还没有云电脑记录。</td></tr>';
   const body = `
 <h1>云电脑管理</h1>
 <div class="sub">登记分配给客户的香港区域云电脑；密码在服务端用 CRED_KEY 加密保存，客户在「我的云电脑」页查看自己的 IP / 账号 / 密码。请仅在确认收款/授权后分配。</div>
@@ -3665,7 +3725,7 @@ ${msg ? `<div class="card"><b>${e(msg)}</b></div>` : ""}
 </div>
 <div class="card nopad">
   <div style="padding:10px 12px" class="muted">全部云电脑</div>
-  <table><thead><tr><th>ID</th><th>归属客户</th><th>名称/区域</th><th>IP</th><th>账号</th><th>密码</th>
+  <table><thead><tr><th>ID</th><th>归属客户</th><th>名称/区域</th><th>类型</th><th>电脑信息</th><th>IP</th><th>账号</th><th>密码</th>
     <th>绑定机器</th><th>状态</th><th>备注</th><th>创建时间</th><th>操作</th></tr></thead>
   <tbody>${rows}</tbody></table>
 </div>`;

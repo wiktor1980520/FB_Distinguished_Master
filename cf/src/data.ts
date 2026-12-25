@@ -1,6 +1,18 @@
 /** 数据模型与业务函数（D1 版，逻辑对齐 mvp/app.py） */
 
 
+/** 发布程序电脑类型：云电脑 / 云主机 / 实体电脑。 */
+export const PC_TYPE_LABELS: Record<string, string> = {
+  cloud_pc: "云电脑",
+  cloud_host: "云主机",
+  physical: "实体电脑",
+};
+
+export function pcTypeLabel(value: string | null | undefined): string {
+  const key = String(value ?? "").trim();
+  return PC_TYPE_LABELS[key] ?? "未设置";
+}
+
 export const PROMO_URL = "https://abroad.yd126.com/ab_short/stardusttv/3y2Ha0ZFaB";
 export const APP_URL = "https://abroad.yd126.com/ab_short/stardusttv/zkqqiPk9WK";
 

@@ -17,6 +17,7 @@ import base64
 import ctypes
 import json
 import os
+import platform
 import queue
 import random
 import re
@@ -77,7 +78,10 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-25.59"
+CLIENT_VERSION = "2026-12-25.60"
+PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
+PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
+DEFAULT_PC_TYPE = "cloud_pc"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -4008,6 +4012,85 @@ def local_summary() -> dict:
         conn.close()
 
 
+def collect_pc_info() -> dict:
+    """采集本机基础电脑信息，随状态上报补充客户端机器详情。"""
+    info = {
+        "hostname": socket.gethostname(),
+        "os": "",
+        "cpu": "",
+        "cores": int(os.cpu_count() or 0),
+        "memory_gb": 0.0,
+        "disk_gb": 0.0,
+        "disk_free_gb": 0.0,
+        "local_ip": "",
+        "arch": platform.machine() or "",
+    }
+    try:
+        info["os"] = (f"{platform.system()} {platform.release()}").strip()
+    except Exception:
+        pass
+    try:
+        proc = os.environ.get("PROCESSOR_IDENTIFIER") or platform.processor() or ""
+        if os.name == "nt":
+            try:
+                import winreg
+                with winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+                ) as key:
+                    proc = str(winreg.QueryValueEx(key, "ProcessorNameString")[0]).strip()
+            except Exception:
+                pass
+        info["cpu"] = re.sub(r"\s+", " ", proc).strip()[:120]
+    except Exception:
+        pass
+    try:
+        if os.name == "nt":
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            mem = _MemoryStatusEx()
+            mem.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+                info["memory_gb"] = round(mem.ullTotalPhys / (1024 ** 3), 1)
+        else:
+            meminfo = Path("/proc/meminfo")
+            if meminfo.is_file():
+                for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("MemTotal:"):
+                        kb = int(line.split()[1])
+                        info["memory_gb"] = round(kb / (1024 ** 2), 1)
+                        break
+    except Exception:
+        pass
+    try:
+        usage = shutil.disk_usage(str(BASE_DIR if BASE_DIR.exists() else Path.cwd()))
+        info["disk_gb"] = round(usage.total / (1024 ** 3), 1)
+        info["disk_free_gb"] = round(usage.free / (1024 ** 3), 1)
+    except Exception:
+        pass
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(0.3)
+            sock.connect(("8.8.8.8", 80))
+            info["local_ip"] = str(sock.getsockname()[0] or "")
+        finally:
+            sock.close()
+    except Exception:
+        pass
+    return info
+
+
 # ---------------------------------------------------------------- 视频库 / 账号 / 计划
 def list_videos_local() -> list:
     """返回本地视频库（每集一行，另加封面），供表格展示。"""
@@ -5641,6 +5724,7 @@ class App:
         self._log_request_ids: set[int] = set()
         self._client_lock = threading.Lock()
         self._client_conflict = ""
+        self._pc_info_cache = collect_pc_info()
         self._ensure_instance_id()
         self._log_ui_lines = 0
         self._log_prune_next_at = time.time() + 6 * 3600
@@ -5662,6 +5746,8 @@ class App:
         self.log(f"{ROLE_LABELS[self.role]}版本：{CLIENT_VERSION}")
         self.log(f"[环境] 运营目录：{BASE_DIR}")
         self.log(f"[环境] 浏览器目录：{PW_BROWSERS_DIR}")
+        pc_label = PC_TYPE_LABELS.get(self._pc_type(), "未设置")
+        self.log(f"[本机] 电脑类型：{pc_label} · {self._pc_info_text()}")
         self._drain_log()
         self.refresh_local_info()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -6101,6 +6187,23 @@ class App:
         self.machine_var = tk.StringVar(value=str(self.cfg.get("machine_name") or MACHINE_NAME))
         ttk.Entry(server, textvariable=self.machine_var, width=20).pack(side="left", padx=(4, 12))
         ttk.Button(server, text="保存设置", command=self.save_settings).pack(side="left", padx=4)
+
+        if self.role == "publish":
+            pcrow = ttk.Frame(settings)
+            pcrow.pack(fill="x", padx=4, pady=(4, 2))
+            ttk.Label(pcrow, text="电脑类型").pack(side="left")
+            self.pc_type_var = tk.StringVar(
+                value=PC_TYPE_LABELS.get(self._pc_type(), PC_TYPE_LABELS[DEFAULT_PC_TYPE])
+            )
+            ttk.Combobox(
+                pcrow, textvariable=self.pc_type_var,
+                values=list(PC_TYPE_LABELS.values()), state="readonly", width=10,
+            ).pack(side="left", padx=(4, 12))
+            ttk.Label(pcrow, text="本机信息").pack(side="left")
+            self.pc_info_var = tk.StringVar(value=self._pc_info_text())
+            ttk.Label(
+                pcrow, textvariable=self.pc_info_var, foreground="#8b9bb0", wraplength=600,
+            ).pack(side="left", padx=(4, 0))
 
         if self.role == "publish":
             speed = ttk.Frame(settings)
@@ -7799,6 +7902,8 @@ class App:
             payload = {
                 "role": self.role,
                 "version": CLIENT_VERSION,
+                "pc_type": self._pc_type(),
+                "pc_info": self._pc_info(),
                 "accounts": accounts,
                 "pending": pending,
                 "published_today": published_today,
@@ -7876,6 +7981,37 @@ class App:
         return self.policy if isinstance(self.policy, dict) else None
 
     # ---------- 机器凭证（每台机器独立 Token）
+    def _pc_type(self) -> str:
+        if self.role != "publish":
+            return ""
+        raw = str(self.cfg.get("pc_type") or "").strip()
+        return raw if raw in PC_TYPE_LABELS else DEFAULT_PC_TYPE
+
+    def _pc_info(self) -> dict:
+        cached = getattr(self, "_pc_info_cache", None)
+        if not isinstance(cached, dict) or not cached:
+            cached = collect_pc_info()
+            self._pc_info_cache = cached
+        return dict(cached)
+
+    def _pc_info_text(self) -> str:
+        info = self._pc_info()
+        parts = []
+        if info.get("os"):
+            parts.append(str(info["os"]))
+        if info.get("cpu"):
+            cpu = str(info["cpu"])
+            if info.get("cores"):
+                cpu += f"（{info['cores']}核）"
+            parts.append(cpu)
+        elif info.get("cores"):
+            parts.append(f"{info['cores']}核")
+        if info.get("memory_gb"):
+            parts.append(f"{info['memory_gb']}GB内存")
+        if info.get("disk_gb"):
+            parts.append(f"{info['disk_gb']}GB磁盘")
+        return " · ".join(parts) or str(info.get("hostname") or "")
+
     def _machine_name(self) -> str:
         return str(self.cfg.get("machine_name") or MACHINE_NAME).strip() or MACHINE_NAME
 
@@ -7900,7 +8036,13 @@ class App:
         base = str(self.cfg.get("base_url") or DEFAULT_BASE).rstrip("/")
         machine = self._machine_name()
         instance_id = self._ensure_instance_id()
-        payload = {"machine": machine, "instance_id": instance_id, "role": self.role}
+        payload = {
+            "machine": machine,
+            "instance_id": instance_id,
+            "role": self.role,
+            "pc_type": self._pc_type(),
+            "pc_info": self._pc_info(),
+        }
         req = urllib.request.Request(
             base + "/api/client/register",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -12309,6 +12451,10 @@ class App:
             cfg.pop("client_token", None)
             cfg.pop("client_token_machine", None)
             self._client_conflict = ""
+        if self.role == "publish" and hasattr(self, "pc_type_var"):
+            cfg["pc_type"] = PC_TYPE_BY_LABEL.get(
+                str(self.pc_type_var.get() or "").strip(), DEFAULT_PC_TYPE
+            )
         if self.role == "publish" and hasattr(self, "agent_var"):
             cfg["workflow_enabled"] = bool(self.agent_var.get())
             self._agent_enabled = cfg["workflow_enabled"]

@@ -40,6 +40,7 @@ import {
   maybeSyncPolicySchedule,
   normalizeLanguage,
   nowTs,
+  pcTypeLabel,
   publishPost,
   publishPlan,
   reschedulePendingPlans,
@@ -158,6 +159,135 @@ async function touchClient(c: Ctx, client: ClientCred): Promise<void> {
   if (Number.isFinite(last) && Date.now() - last < 300_000) return;
   await c.env.DB.prepare("UPDATE clients SET last_ip=?, last_seen_at=? WHERE id=?")
     .bind(requestIp(c), new Date().toISOString(), client.id)
+    .run();
+}
+
+const clampInt = (v: unknown): number => {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(0, Math.min(Math.floor(n), 1_000_000)) : 0;
+};
+const clipText = (v: unknown, max: number): string => String(v ?? "").trim().slice(0, max);
+
+/** 客户端电脑类型：只接受云电脑/云主机/实体电脑，其余视为未设置。 */
+const PC_TYPE_CODES = new Set(["cloud_pc", "cloud_host", "physical"]);
+function normalizePcType(raw: unknown): string {
+  const v = clipText(raw, 20);
+  return PC_TYPE_CODES.has(v) ? v : "";
+}
+
+const round1 = (v: unknown): number => {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.round(n * 10) / 10 : 0;
+};
+
+/** 规范化客户端上报的电脑硬件/系统信息，避免任意大对象写库。 */
+function sanitizePcInfo(raw: unknown): Record<string, string | number> {
+  let obj: Record<string, unknown> = {};
+  if (raw && typeof raw === "object") {
+    obj = raw as Record<string, unknown>;
+  } else if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") obj = parsed as Record<string, unknown>;
+    } catch {
+      obj = {};
+    }
+  }
+  const out: Record<string, string | number> = {};
+  const putText = (key: string, max: number) => {
+    const s = clipText(obj[key], max);
+    if (s) out[key] = s;
+  };
+  putText("hostname", 80);
+  putText("os", 120);
+  putText("cpu", 160);
+  putText("local_ip", 64);
+  putText("arch", 40);
+  const cores = clampInt(obj.cores);
+  if (cores) out.cores = cores;
+  for (const key of ["memory_gb", "disk_gb", "disk_free_gb"]) {
+    const n = round1(obj[key]);
+    if (n) out[key] = n;
+  }
+  return out;
+}
+
+function pcInfoJson(raw: unknown): string {
+  const obj = sanitizePcInfo(raw);
+  return Object.keys(obj).length ? JSON.stringify(obj).slice(0, 1200) : "";
+}
+
+/**
+ * 云电脑/云主机类型的发布客户端上报时，把机器/IP/配置同步到「我的云电脑」。
+ * 优先匹配已绑定同机器名的记录，其次补齐管理员预建但尚未绑定机器的空白记录，最后新建。
+ */
+async function syncCloudComputerFromClient(
+  c: Ctx,
+  userId: number,
+  machine: string,
+  pcType: string,
+  infoJson: string,
+): Promise<void> {
+  if (pcType !== "cloud_pc" && pcType !== "cloud_host") return;
+  if (!machine) return;
+  const db = c.env.DB;
+  const ip = requestIp(c);
+  const now = nowTs();
+  const cf = (c.req.raw as Request & { cf?: { country?: string; city?: string; colo?: string } }).cf;
+  const label = pcTypeLabel(pcType);
+  const existing = await db
+    .prepare("SELECT id,ip FROM cloud_computers WHERE user_id=? AND machine=? ORDER BY id LIMIT 1")
+    .bind(userId, machine)
+    .first<{ id: number; ip: string }>();
+  if (existing) {
+    await db
+      .prepare("UPDATE cloud_computers SET ip=?, pc_type=?, pc_info=?, updated_at=? WHERE id=?")
+      .bind(ip || existing.ip || "", pcType, infoJson, now, existing.id)
+      .run();
+    return;
+  }
+  const blank = await db
+    .prepare(
+      "SELECT id,ip,name FROM cloud_computers WHERE user_id=? AND machine='' AND status='active'" +
+        " ORDER BY id LIMIT 1",
+    )
+    .bind(userId)
+    .first<{ id: number; ip: string; name: string }>();
+  if (blank) {
+    await db
+      .prepare(
+        "UPDATE cloud_computers SET machine=?, ip=?, pc_type=?, pc_info=?, name=?, updated_at=? WHERE id=?",
+      )
+      .bind(
+        machine,
+        ip || blank.ip || "",
+        pcType,
+        infoJson,
+        clipText(blank.name || `${label}-${machine}`, 60),
+        now,
+        blank.id,
+      )
+      .run();
+    return;
+  }
+  const region = clipText([cf?.country, cf?.city].filter(Boolean).join(" · ") || "香港", 30);
+  await db
+    .prepare(
+      "INSERT INTO cloud_computers(user_id,name,region,ip,username,password_enc,machine,status,note,pc_type,pc_info,created_at,updated_at)" +
+        " VALUES(?,?,?,?,'','',?,'active',?,?,?,?,?)",
+    )
+    .bind(
+      userId,
+      clipText(machine, 60) || `${label}客户端`,
+      region,
+      ip,
+      machine,
+      `发布程序自动同步（${label}）`,
+      pcType,
+      infoJson,
+      now,
+      now,
+    )
     .run();
 }
 
@@ -3896,9 +4026,13 @@ app.post("/api/client/register", async (c) => {
     machine?: string;
     instance_id?: string;
     role?: string;
+    pc_type?: string;
+    pc_info?: unknown;
   };
   const machine = clipText(body.machine, 64);
   const instanceId = clipText(body.instance_id, 64);
+  const pcType = normalizePcType(body.pc_type);
+  const pcInfo = pcInfoJson(body.pc_info);
   if (!machine) return c.json({ error: "缺少 machine" }, 400);
   if (!instanceId) return c.json({ error: "缺少 instance_id" }, 400);
   const db = c.env.DB;
@@ -3925,9 +4059,15 @@ app.post("/api/client/register", async (c) => {
         .bind(instanceId, existing.id)
         .run();
     }
-    await db.prepare("UPDATE clients SET last_ip=?, last_seen_at=? WHERE id=?")
-      .bind(ip, seenAt, existing.id)
+    await db
+      .prepare(
+        "UPDATE clients SET last_ip=?, last_seen_at=?," +
+          " pc_type=CASE WHEN ?<>'' THEN ? ELSE pc_type END," +
+          " pc_info=CASE WHEN ?<>'' THEN ? ELSE pc_info END WHERE id=?",
+      )
+      .bind(ip, seenAt, pcType, pcType, pcInfo, pcInfo, existing.id)
       .run();
+    await syncCloudComputerFromClient(c, user.id, machine, pcType, pcInfo);
     return c.json({ ok: true, machine, token: existing.token, client_id: existing.id, reused: true });
   }
   // 新机器注册硬性校验：普通用户/代理商必须有生效订阅，且已注册机器数不能超过授权台数
@@ -3964,11 +4104,12 @@ app.post("/api/client/register", async (c) => {
   const token = randomToken(24);
   const res = await db
     .prepare(
-      "INSERT INTO clients(user_id,machine,instance_id,token,last_ip,last_seen_at,created_at)" +
-        " VALUES(?,?,?,?,?,?,?)",
+      "INSERT INTO clients(user_id,machine,instance_id,token,last_ip,last_seen_at,created_at,pc_type,pc_info)" +
+        " VALUES(?,?,?,?,?,?,?,?,?)",
     )
-    .bind(user.id, machine, instanceId, token, ip, seenAt, seenAt)
+    .bind(user.id, machine, instanceId, token, ip, seenAt, seenAt, pcType, pcInfo)
     .run();
+  await syncCloudComputerFromClient(c, user.id, machine, pcType, pcInfo);
   return c.json({
     ok: true,
     machine,
@@ -5198,7 +5339,7 @@ app.get("/settings", async (c) => {
   const user = c.get("user");
   const policy = await getPublishPolicy(c.env.DB, user.id);
   const clients = await c.env.DB.prepare(
-    "SELECT id,machine,instance_id,last_ip,last_seen_at,created_at FROM clients WHERE user_id=? ORDER BY machine",
+    "SELECT id,machine,instance_id,last_ip,last_seen_at,created_at,pc_type,pc_info FROM clients WHERE user_id=? ORDER BY machine",
   )
     .bind(user.id)
     .all<{
@@ -5208,6 +5349,8 @@ app.get("/settings", async (c) => {
       last_ip: string;
       last_seen_at: string;
       created_at: string;
+      pc_type: string;
+      pc_info: string;
     }>();
   const alerts = await getAlertSettings(c.env, user.id);
   const summary = await effectiveSubscription(c.env.DB, user.id);
@@ -6534,12 +6677,6 @@ app.post("/demo/click", async (c) => {
 });
 
 // ---------------------------------------------------------------- 客户端状态上报
-const clampInt = (v: unknown): number => {
-  const n = Number(v);
-  return Number.isFinite(n) ? Math.max(0, Math.min(Math.floor(n), 1_000_000)) : 0;
-};
-const clipText = (v: unknown, max: number): string => String(v ?? "").trim().slice(0, max);
-
 /** 客户端定期上报本机状态（必须带机器 Token，服务端记录来源 IP）。 */
 app.post("/client/report", async (c) => {
   const token = (c.req.header("x-api-token") ?? "").trim();
@@ -6573,6 +6710,8 @@ app.post("/client/report", async (c) => {
     .filter((p) => p.name || p.url);
   const now = new Date().toISOString();
   const clientRole = clipText(body.role, 16) || "publish";
+  const pcType = normalizePcType(body.pc_type);
+  const pcInfo = pcInfoJson(body.pc_info);
   const cf = (c.req.raw as Request & { cf?: { country?: string; city?: string; colo?: string } }).cf;
   const lastCountry = clipText(cf?.country, 8);
   const lastCity = clipText(cf?.city, 80);
@@ -6609,9 +6748,16 @@ app.post("/client/report", async (c) => {
       lastColo,
     )
     .run();
-  await c.env.DB.prepare("UPDATE clients SET last_ip=?, last_seen_at=? WHERE id=?")
-    .bind(ip, now, client.id)
+  await c.env.DB.prepare(
+    "UPDATE clients SET last_ip=?, last_seen_at=?," +
+      " pc_type=CASE WHEN ?<>'' THEN ? ELSE pc_type END," +
+      " pc_info=CASE WHEN ?<>'' THEN ? ELSE pc_info END WHERE id=?",
+  )
+    .bind(ip, now, pcType, pcType, pcInfo, pcInfo, client.id)
     .run();
+  if (pcType === "cloud_pc" || pcType === "cloud_host") {
+    await syncCloudComputerFromClient(c, user.id, machine, pcType, pcInfo);
+  }
   // 超过 48 小时未上报的状态视为过期，直接清理
   const staleBefore = new Date(Date.now() - 48 * 3600_000).toISOString();
   await c.env.DB.prepare("DELETE FROM client_status WHERE user_id=? AND datetime(updated_at) < datetime(?)")
@@ -6633,8 +6779,9 @@ app.get("/client/reports", async (c) => {
   const user = await cookieUser(c);
   if (!user) return c.json({ error: "请先登录" }, 401);
   const rows = await c.env.DB.prepare(
-    "SELECT machine,version,accounts,pending,published_today,failed,speed,last_error,last_publish_at,updated_at,pages,role,last_ip,instance_id" +
-      " FROM client_status WHERE user_id=? ORDER BY updated_at DESC LIMIT 200",
+    "SELECT cs.machine,cs.version,cs.accounts,cs.pending,cs.published_today,cs.failed,cs.speed,cs.last_error,cs.last_publish_at,cs.updated_at,cs.pages,cs.role,cs.last_ip,cs.instance_id," +
+      " COALESCE(c.pc_type,'') AS pc_type, COALESCE(c.pc_info,'') AS pc_info" +
+      " FROM client_status cs LEFT JOIN clients c ON c.id=cs.client_id WHERE cs.user_id=? ORDER BY cs.updated_at DESC LIMIT 200",
   )
     .bind(user.id)
     .all();
