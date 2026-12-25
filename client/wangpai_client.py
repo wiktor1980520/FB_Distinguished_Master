@@ -79,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-25.63"
+CLIENT_VERSION = "2026-12-25.64"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
@@ -352,25 +352,23 @@ def make_reel_cover_with_ep_label(cover_path: Path, part: int,
         if w < 8 or h < 8:
             return None
         min_side = min(w, h)
-        font_size = max(20, int(min_side * 0.12))
+        font_size = max(20, int(min_side * 0.075))
         font = _reel_cover_font(font_size)
         if font is None:
             return None
         probe = ImageDraw.Draw(base)
         bbox = probe.textbbox((0, 0), label, font=font)
         tw, th = max(1, bbox[2] - bbox[0]), max(1, bbox[3] - bbox[1])
-        pad_x = max(10, int(font_size * 0.38))
-        pad_y = max(8, int(font_size * 0.22))
+        pad_x = max(8, int(font_size * 0.28))
+        pad_y = max(6, int(font_size * 0.16))
         badge_w = tw + pad_x * 2
         badge_h = th + pad_y * 2
-        # 竖版封面在 Reels 主页宫格会被裁成中间正方形；把标签放在安全区内右上角，
-        # 保证个人主页宫格和 Reel 播放页都能看到 EP 号。
+        # 竖版封面在 Reels 主页宫格会被裁成中间正方形；标识放在正方形左下安全区，避免遮挡人物
         safe_top = max(0, (h - w) // 2) if h > w else 0
-        margin_x = max(10, int(w * 0.06))
-        x = max(4, w - margin_x - badge_w)
-        y = safe_top + max(10, int(h * 0.045))
-        if y + badge_h > h - 4:
-            y = max(4, h - badge_h - max(10, int(h * 0.05)))
+        square_bottom = safe_top + min(w, h)
+        margin_x = max(10, int(w * 0.03))
+        x = margin_x
+        y = max(4, square_bottom - max(8, int(min_side * 0.015)) - badge_h)
         radius = max(8, int(font_size * 0.34))
         layer = Image.new("RGBA", base.size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(layer)
@@ -395,6 +393,8 @@ def make_reel_cover_with_ep_label(cover_path: Path, part: int,
             font=font,
             fill=(255, 255, 255, 255),
         )
+        alpha = layer.getchannel("A").point(lambda a: int(a * 0.5))
+        layer.putalpha(alpha)
         out = Image.alpha_composite(base, layer).convert("RGB")
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.suffix.lower() in (".jpg", ".jpeg"):
@@ -443,12 +443,11 @@ def make_reel_lead_image(cover_path: Path, part: int,
         pad_y = max(6, int(font_size * 0.16))
         badge_w = tw + pad_x * 2
         badge_h = th + pad_y * 2
-        # 竖版 9:16 在 Reels 主页宫格会裁成中间正方形，标识放在正方形左上安全区
+        # 竖版 9:16 在 Reels 主页宫格会裁成中间正方形，标识放在正方形左下安全区，避开人物面部
         safe_top = max(0, (H - W) // 2) if H > W else 0
+        square_bottom = safe_top + min(W, H)
         x = max(12, int(W * 0.03))
-        y = safe_top + max(8, int(W * 0.015))
-        if y + badge_h > H - 12:
-            y = max(12, H - badge_h - max(12, int(H * 0.04)))
+        y = max(12, square_bottom - max(8, int(min(W, H) * 0.015)) - badge_h)
         radius = max(8, int(font_size * 0.34))
         layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(layer)
@@ -17091,12 +17090,12 @@ class App:
         num = max(1, int(part))
         cache_dir = BASE_DIR / ".state" / "lead_cache" / drama
         cache_dir.mkdir(parents=True, exist_ok=True)
-        lead_img = make_reel_lead_image(Path(cover), num, out_path=cache_dir / f"ep{num:02d}_lead_v2.jpg")
+        lead_img = make_reel_lead_image(Path(cover), num, out_path=cache_dir / f"ep{num:02d}_lead_v3.jpg")
         if lead_img is None or not Path(lead_img).is_file():
             raise RuntimeError("生成 9:16 封面首帧图失败")
         return prepend_cover_first_frame(
             Path(video), Path(lead_img),
-            out_path=cache_dir / f"{Path(video).stem}_lead_v2{Path(video).suffix}",
+            out_path=cache_dir / f"{Path(video).stem}_lead_v3{Path(video).suffix}",
             log=self.log,
         )
 
