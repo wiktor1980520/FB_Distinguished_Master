@@ -257,6 +257,23 @@ label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
 .mt0{margin-top:0}.mb0{margin-bottom:0}
 .livebar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:-4px 0 14px}
 .livebar .tag{font-variant-numeric:tabular-nums}
+.scope-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap;margin-bottom:14px}
+.scope-status{font-size:12px;color:var(--gold);border:1px solid #4a3a1c;background:#1b1710;border-radius:999px;padding:4px 12px;white-space:nowrap}
+.scope-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.scope-card{display:flex;gap:12px;align-items:flex-start;margin:0;padding:14px 16px;border:1px solid var(--line);border-radius:12px;background:var(--panel2);cursor:pointer;text-transform:none;transition:border-color .15s,background .15s}
+.scope-card:hover{border-color:#30445a;background:#101a24}
+.scope-card input[type="radio"]{appearance:none;-webkit-appearance:none;flex:0 0 auto;width:18px;height:18px;margin:1px 0 0;padding:0;border:1.5px solid #41566b;border-radius:50%;background:#0a1118;cursor:pointer;position:relative}
+.scope-card input[type="radio"]:checked{border-color:var(--gold);background:radial-gradient(circle,var(--gold) 0 5px,#0a1118 5.5px)}
+.scope-card:has(input[type="radio"]:checked){border-color:#8f6b2c;background:linear-gradient(135deg,rgba(233,185,92,.10),rgba(13,20,28,.7))}
+.scope-body{min-width:0}
+.scope-title{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600;color:var(--txt);line-height:1.4}
+.scope-default{color:var(--gold);border-color:#4a3a1c;background:rgba(233,185,92,.08)}
+.scope-desc{font-size:12px;color:var(--muted);line-height:1.65;margin-top:5px}
+.scope-stats{font-size:11px;color:#a9b8c9;margin-top:9px;font-variant-numeric:tabular-nums}
+.scope-stats b{color:var(--txt)}
+.scope-foot{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-top:14px;padding-top:12px;border-top:1px solid #16202b}
+.scope-foot .muted{font-size:12px}
+@media(max-width:760px){.scope-grid{grid-template-columns:1fr}}
 html:fullscreen header{display:none}
 html:fullscreen main{max-width:none;padding:18px 22px 48px}
 html:fullscreen body{background:var(--bg)}
@@ -3132,22 +3149,40 @@ export function viewSettings(
 <div class="sub">${e(user.email)} · ${userRoleLabel(user.role, subscribed)}</div>
 ${msg ? `<div class="card" style="border-color:#2f6f4f"><strong>${e(msg)}</strong></div>` : ""}
 <div class="card" id="episode-scope">
-  <h2>剧集发布范围</h2>
-  <div class="sub">新租户默认允许发布共享剧集；关闭后只发布自己上传的剧集，共享剧不会进入自动排期、AI 规划、手动加计划和客户端任务。当前可发布 <b>${episodeScope.publishable}</b> 部（自己上传 ${episodeScope.own} 部，共享可用 ${episodeScope.total} 部）。</div>
+  <div class="scope-head">
+    <div>
+      <h2 style="margin-bottom:4px">剧集发布范围</h2>
+      <div class="sub" style="margin-bottom:0">控制当前账号能排期、生成计划和发布哪些剧集；新租户默认允许共享剧集。</div>
+    </div>
+    <span class="scope-status">当前：${episodeScope.allowShared ? "允许共享剧集" : "仅我上传的剧集"}</span>
+  </div>
   <form method="post" action="/settings/episode-scope"${
     episodeScope.allowShared
       ? ` onsubmit="return confirm('切换为「只发布自己上传的剧集」后，当前账号未发布的共享剧草稿和计划会被自动撤销，已发布历史保留。继续？')"`
       : ""
   }>
-    <div class="formrow" style="grid-template-columns:repeat(2,minmax(0,1fr))">
-      <label style="margin:0;text-transform:none;color:var(--txt);display:flex;gap:8px;align-items:center">
+    <div class="scope-grid">
+      <label class="scope-card">
         <input type="radio" name="allow_shared" value="1"${episodeScope.allowShared ? " checked" : ""}>
-        允许发布共享剧集（默认，共享剧库 + 我上传的剧集都能排期）</label>
-      <label style="margin:0;text-transform:none;color:var(--txt);display:flex;gap:8px;align-items:center">
+        <div class="scope-body">
+          <div class="scope-title">允许发布共享剧集 <span class="tag scope-default">默认</span></div>
+          <div class="scope-desc">共享剧库 + 我上传的剧集都能进入自动排期、AI 规划和手动发布。</div>
+          <div class="scope-stats">共享库可用 <b>${episodeScope.total}</b> 部 · 我上传 <b>${episodeScope.own}</b> 部</div>
+        </div>
+      </label>
+      <label class="scope-card">
         <input type="radio" name="allow_shared" value="0"${episodeScope.allowShared ? "" : " checked"}>
-        只发布我上传的剧集（共享剧库只可查看和补链接，不会生成发布任务）</label>
+        <div class="scope-body">
+          <div class="scope-title">只发布我上传的剧集</div>
+          <div class="scope-desc">共享剧只可查看和补链接，不会生成发布任务；切换后撤销未发布的共享剧草稿和计划，已发布历史保留。</div>
+          <div class="scope-stats">仅我上传 <b>${episodeScope.own}</b> 部可发布</div>
+        </div>
+      </label>
     </div>
-    <div class="actions"><button class="btn primary" type="submit">保存发布范围</button></div>
+    <div class="scope-foot">
+      <span class="muted">当前可发布 <b style="color:var(--txt)">${episodeScope.publishable}</b> 部</span>
+      <button class="btn primary" type="submit">保存发布范围</button>
+    </div>
   </form>
 </div>
 <div class="card">
