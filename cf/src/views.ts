@@ -3065,22 +3065,8 @@ function turnstileField(siteKey = ""): string {
   );
 }
 
-export function viewLogin(error?: string, siteKey = "", email = ""): string {
-  const key = siteKey.trim();
-  const turnstile = key
-    ? `<div class="turnstile-box"><div class="cf-turnstile" data-sitekey="${e(key)}" data-theme="dark" data-language="zh-cn"></div></div>` +
-      '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>'
-    : "";
-  const alert = error ? `<div class="alert" role="alert">${e(error)}</div>` : "";
-  return `<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex">
-<meta name="theme-color" content="#07090c">
-<title>登录 · fastdrama</title>
-<style>
+/** 登录与前导验证共用样式（午夜金枢主题）。 */
+const AUTH_CSS = `
   :root{
     --ink:#07090c;--ink-2:#0d1117;--gold:#e3b767;--gold-2:#f4d79c;
     --line:rgba(227,183,103,.22);--txt:#f2ece0;--muted:#8e8b84;--danger:#ff8080;
@@ -3137,7 +3123,7 @@ export function viewLogin(error?: string, siteKey = "", email = ""): string {
   .visual-foot{position:relative;z-index:2;display:flex;gap:28px;color:var(--muted);font-size:11px;letter-spacing:.12em}
   .visual-foot b{display:block;color:var(--txt);font-family:var(--serif);font-size:24px;letter-spacing:0;font-weight:500;margin-bottom:2px}
 
-  /* 右侧登录区 */
+  /* 右侧登录 / 验证区 */
   .panel{position:relative;display:flex;align-items:center;justify-content:center;padding:48px 32px;background:
     radial-gradient(700px 420px at 78% 8%,rgba(227,183,103,.07),transparent 65%),var(--ink-2)}
   .panel::after{content:"";position:absolute;inset:24px;border:1px solid rgba(227,183,103,.10);pointer-events:none}
@@ -3162,16 +3148,35 @@ export function viewLogin(error?: string, siteKey = "", email = ""): string {
     font-size:11px;padding:4px;letter-spacing:.08em;font-family:var(--sans)}
   .toggle:hover{color:var(--gold)}
 
-  .turnstile-box{display:flex;align-items:center;border:1px solid rgba(242,236,224,.12);
-    background:rgba(255,255,255,.025);padding:10px 12px;margin-bottom:22px;border-radius:4px;overflow:hidden}
-  .turnstile-box .cf-turnstile{min-height:65px}
+  /* 前导验证框 */
+  .verify-frame{position:relative;overflow:hidden;border:1px solid rgba(242,236,224,.14);border-radius:6px;
+    background:linear-gradient(155deg,rgba(227,183,103,.09),rgba(255,255,255,.015) 55%);
+    padding:16px 18px 18px;margin-bottom:14px}
+  .verify-frame::before{content:"";position:absolute;left:0;top:0;width:42px;height:1px;background:var(--gold)}
+  .verify-frame::after{content:"";position:absolute;left:0;top:0;width:1px;height:42px;background:var(--gold)}
+  .verify-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;
+    font-size:9px;letter-spacing:.22em;color:var(--muted);text-transform:uppercase}
+  .verify-head b{font-weight:500;color:var(--gold);letter-spacing:.2em}
+  .turnstile-host{display:flex;align-items:center;justify-content:center;min-height:72px}
+  .verify-loading{font-size:11px;letter-spacing:.14em;color:#6f7279;animation:pulse 1.6s ease-in-out infinite}
+  @keyframes pulse{50%{opacity:.45}}
+  .verify-status{display:flex;align-items:center;gap:8px;margin:0 0 22px;font-size:11px;line-height:1.6;
+    letter-spacing:.04em;color:var(--muted)}
+  .verify-status::before{content:"";flex:none;width:6px;height:6px;border-radius:50%;background:var(--gold);
+    box-shadow:0 0 8px rgba(227,183,103,.7)}
+  .verify-status.ok{color:#9fd9b8}
+  .verify-status.ok::before{background:#5fbf8f;box-shadow:0 0 8px #5fbf8f}
+  .verify-status.err{color:var(--danger)}
+  .verify-status.err::before{background:var(--danger);box-shadow:none}
+  .verify-box .sub{margin-bottom:26px}
 
   .submit{width:100%;border:1px solid var(--gold);border-radius:3px;cursor:pointer;padding:15px 16px;
     background:linear-gradient(100deg,#d9a955,#f3d597 55%,#d9a955);color:#1b1307;
     font-family:var(--sans);font-weight:600;font-size:14px;letter-spacing:.26em;
-    display:flex;align-items:center;justify-content:center;gap:12px;transition:transform .2s,filter .2s}
+    display:flex;align-items:center;justify-content:center;gap:12px;transition:transform .2s,filter .2s,opacity .2s}
   .submit:hover{filter:brightness(1.07);transform:translateY(-1px)}
   .submit:focus-visible{outline:2px solid var(--gold-2);outline-offset:3px}
+  .submit[disabled]{opacity:.42;cursor:not-allowed;filter:none;transform:none}
   .submit span{letter-spacing:0;font-size:16px;font-weight:400}
 
   .foot{margin-top:30px;padding-top:22px;border-top:1px solid rgba(242,236,224,.08);font-size:12px;
@@ -3194,11 +3199,11 @@ export function viewLogin(error?: string, siteKey = "", email = ""): string {
   @media(prefers-reduced-motion:reduce){
     *{animation:none!important;transition:none!important}
   }
-</style>
-</head>
-<body>
-<div class="stage">
-  <section class="visual">
+`;
+
+/** 登录 / 前导验证共用左侧品牌区。 */
+function authVisual(): string {
+  return `  <section class="visual">
     <div class="beam"></div><div class="beam b2"></div>
     <div class="brand">
       <span class="logo">發</span>
@@ -3220,10 +3225,36 @@ export function viewLogin(error?: string, siteKey = "", email = ""): string {
       <div><b>多租户</b>数据隔离</div>
       <div><b>全链路</b>运行审计</div>
     </div>
-  </section>
+  </section>`;
+}
 
+/** 独立认证页外壳（不套后台导航）。 */
+function authPage(title: string, panel: string, script: string): string {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#07090c">
+<title>${e(title)}</title>
+<style>${AUTH_CSS}</style>
+</head>
+<body>
+<div class="stage">
+${authVisual()}
   <section class="panel">
-    <div class="form-box">
+${panel}
+  </section>
+</div>
+<script>${script}</script>
+</body>
+</html>`;
+}
+
+export function viewLogin(error?: string, email = ""): string {
+  const alert = error ? `<div class="alert" role="alert">${e(error)}</div>` : "";
+  const panel = `    <div class="form-box">
       <div class="eyebrow">Access Portal</div>
       <h2>欢迎回来</h2>
       <p class="sub">登录分发后台，继续管理你的剧集与主页。</p>
@@ -3240,7 +3271,6 @@ export function viewLogin(error?: string, siteKey = "", email = ""): string {
             placeholder="请输入登录密码" required>
           <button class="toggle" type="button" id="togglePwd" aria-label="显示或隐藏密码">显示</button>
         </div>
-        ${turnstile}
         <button class="submit" type="submit">登 录 <span>→</span></button>
       </form>
 
@@ -3249,11 +3279,8 @@ export function viewLogin(error?: string, siteKey = "", email = ""): string {
         <a href="/register">使用邀请码注册 →</a>
       </div>
       <div class="secure"><i></i> 连接已加密 · 数据按账号完全隔离</div>
-    </div>
-  </section>
-</div>
-<script>
-  var pwd = document.getElementById('password');
+    </div>`;
+  const script = `  var pwd = document.getElementById('password');
   var toggle = document.getElementById('togglePwd');
   toggle.addEventListener('click', function () {
     var shown = pwd.type === 'text';
@@ -3261,10 +3288,97 @@ export function viewLogin(error?: string, siteKey = "", email = ""): string {
     toggle.textContent = shown ? '显示' : '隐藏';
     toggle.setAttribute('aria-label', shown ? '显示或隐藏密码' : '隐藏密码');
     pwd.focus();
-  });
-</script>
-</body>
-</html>`;
+  });`;
+  return authPage("登录 · fastdrama", panel, script);
+}
+
+/** 前导安全验证页：通过后写入短期凭证并跳转登录页。 */
+export function viewVerify(error?: string, siteKey = ""): string {
+  const key = siteKey.trim();
+  if (!key) return viewLogin(error);
+  const alert = error ? `<div class="alert" role="alert">${e(error)}</div>` : "";
+  const panel = `    <div class="form-box verify-box">
+      <div class="eyebrow">Security Check</div>
+      <h2>安全验证</h2>
+      <p class="sub">完成人机验证后，将自动进入登录页面。</p>
+      ${alert}
+      <form method="post" action="/verify" id="verifyForm">
+        <input type="hidden" name="cf-turnstile-response" id="cf-turnstile-response">
+        <div class="verify-frame">
+          <div class="verify-head"><span>Cloudflare Turnstile</span><b>Human Check</b></div>
+          <div class="turnstile-host" id="turnstile-host">
+            <span class="verify-loading" id="verifyLoading">正在加载安全验证…</span>
+          </div>
+        </div>
+        <div class="verify-status" id="verifyStatus" role="status">等待完成上方安全验证</div>
+        <button class="submit" type="submit" id="verifySubmit" disabled>进入登录 <span>→</span></button>
+      </form>
+      <div class="secure"><i></i> 由 Cloudflare 提供安全验证 · 不读取登录信息</div>
+    </div>`;
+  const script = `  (function () {
+    var siteKey = ${JSON.stringify(key)};
+    var form = document.getElementById('verifyForm');
+    var tokenInput = document.getElementById('cf-turnstile-response');
+    var submit = document.getElementById('verifySubmit');
+    var status = document.getElementById('verifyStatus');
+    var loading = document.getElementById('verifyLoading');
+    var widgetId = null;
+    function setStatus(text, cls) {
+      status.textContent = text;
+      status.className = 'verify-status' + (cls ? ' ' + cls : '');
+    }
+    function onSuccess(token) {
+      tokenInput.value = token || '';
+      submit.disabled = false;
+      setStatus('验证通过，正在进入登录…', 'ok');
+      window.setTimeout(function () { form.submit(); }, 280);
+    }
+    function onError() {
+      tokenInput.value = '';
+      submit.disabled = true;
+      setStatus('验证失败，请稍后重试或刷新页面', 'err');
+    }
+    function onExpired() {
+      tokenInput.value = '';
+      submit.disabled = true;
+      setStatus('验证已过期，请重新完成验证', 'err');
+      if (window.turnstile && widgetId !== null) window.turnstile.reset(widgetId);
+    }
+    function renderWidget() {
+      if (!window.turnstile) return;
+      if (loading) loading.style.display = 'none';
+      try {
+        widgetId = window.turnstile.render('#turnstile-host', {
+          sitekey: siteKey,
+          theme: 'dark',
+          language: 'zh-cn',
+          callback: onSuccess,
+          'error-callback': onError,
+          'expired-callback': onExpired,
+          'timeout-callback': onExpired
+        });
+      } catch (err) {
+        onError();
+      }
+    }
+    var script = document.createElement('script');
+    script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+    script.async = true;
+    script.defer = true;
+    script.onload = renderWidget;
+    script.onerror = function () {
+      if (loading) loading.style.display = 'none';
+      setStatus('安全验证加载失败，请检查网络后刷新重试', 'err');
+    };
+    document.head.appendChild(script);
+    form.addEventListener('submit', function (ev) {
+      if (!tokenInput.value) {
+        ev.preventDefault();
+        setStatus('请先完成上方安全验证', 'err');
+      }
+    });
+  })();`;
+  return authPage("安全验证 · fastdrama", panel, script);
 }
 
 export function viewRegister(

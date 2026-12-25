@@ -55,10 +55,13 @@ import {
 import {
   ClientCred,
   User,
+  clearHumanClearance,
   clearSessionCookie,
   cookieUser,
   createSession,
   ensureBootstrapUser,
+  grantHumanClearance,
+  hasHumanClearance,
   hashPassword,
   randomInviteCode,
   randomToken,
@@ -131,6 +134,7 @@ import {
   viewCloudPcs,
   viewLogin,
   viewLogs,
+  viewVerify,
   viewManual,
   viewPageJobs,
   viewQueue,
@@ -488,6 +492,7 @@ app.use("*", async (c, next) => {
   const path = new URL(c.req.url).pathname;
   if (
     path === "/login" ||
+    path === "/verify" ||
     path === "/register" ||
     path === "/healthz" ||
     path === "/download" ||
@@ -5361,14 +5366,47 @@ async function verifyTurnstile(c: Ctx, token: string): Promise<boolean> {
   }
 }
 
-app.get("/login", (c) => c.html(viewLogin(undefined, turnstileSiteKey(c.env))));
+/** Turnstile 是否真正启用：站点 Key 与服务端密钥成对配置才算启用。 */
+const turnstileEnabled = (env: Env): boolean =>
+  Boolean(turnstileSiteKey(env) && (env.TURNSTILE_SECRET_KEY ?? "").trim());
+
+// 前导人机验证：验证通过写入短期签名 Cookie，再进入登录页
+app.get("/verify", async (c) => {
+  if (!turnstileEnabled(c.env) || (await hasHumanClearance(c))) {
+    return c.redirect("/login", 303);
+  }
+  return c.html(viewVerify(undefined, turnstileSiteKey(c.env)));
+});
+
+app.post("/verify", async (c) => {
+  if (!turnstileEnabled(c.env) || (await hasHumanClearance(c))) {
+    return c.redirect("/login", 303);
+  }
+  const f = await formReader(c);
+  const siteKey = turnstileSiteKey(c.env);
+  if (!(await verifyTurnstile(c, f("cf-turnstile-response")))) {
+    return c.html(viewVerify("人机验证失败，请重试", siteKey), 403);
+  }
+  await grantHumanClearance(c);
+  return c.redirect("/login", 303);
+});
+
+app.get("/login", async (c) => {
+  if (turnstileEnabled(c.env) && !(await hasHumanClearance(c))) {
+    return c.redirect("/verify", 303);
+  }
+  return c.html(viewLogin());
+});
 
 app.post("/login", async (c) => {
   const f = await formReader(c);
-  const siteKey = turnstileSiteKey(c.env);
   const postedEmail = f("email").trim();
-  if (!(await verifyTurnstile(c, f("cf-turnstile-response")))) {
-    return c.html(viewLogin("人机验证失败，请重试", siteKey, postedEmail), 403);
+  if (turnstileEnabled(c.env) && !(await hasHumanClearance(c))) {
+    // 未走前导验证页时，兼容随表单提交有效 Turnstile token 的直接提交
+    if (!(await verifyTurnstile(c, f("cf-turnstile-response")))) {
+      return c.redirect("/verify", 303);
+    }
+    await grantHumanClearance(c);
   }
   const email = postedEmail.toLowerCase();
   const password = f("password");
@@ -5376,9 +5414,10 @@ app.post("/login", async (c) => {
     .bind(email)
     .first<User & { password_hash: string }>();
   if (!user || user.status !== "active" || !(await verifyPassword(password, user.password_hash))) {
-    return c.html(viewLogin("邮箱或密码不正确", siteKey, postedEmail), 401);
+    return c.html(viewLogin("邮箱或密码不正确", postedEmail), 401);
   }
   setSessionCookie(c, await createSession(user.id, c.env));
+  clearHumanClearance(c);
   if (user.role === "finance") return c.redirect("/admin/subscriptions", 303);
   if (user.role === "admin") return c.redirect("/admin/data", 303);
   return c.redirect("/", 303);
@@ -5471,6 +5510,7 @@ app.post("/register", async (c) => {
 
 app.post("/logout", (c) => {
   clearSessionCookie(c);
+  clearHumanClearance(c);
   return c.redirect("/login", 303);
 });
 

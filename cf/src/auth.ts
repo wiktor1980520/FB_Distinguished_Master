@@ -149,6 +149,41 @@ export function clearSessionCookie(c: Context): void {
   deleteCookie(c, SESSION_COOKIE, { path: "/" });
 }
 
+/** 登录前导人机验证通过凭证：签名 Cookie，30 分钟内有效，仅用于放行登录页。 */
+const HUMAN_COOKIE = "wp_human";
+const HUMAN_TTL = 30 * 60 * 1000;
+
+export async function grantHumanClearance(c: Context): Promise<void> {
+  const env = c.env as unknown as AuthEnv;
+  const payload = `human.${Date.now() + HUMAN_TTL}`;
+  const token = `${payload}.${await sign(secretOf(env), payload)}`;
+  const secure = new URL(c.req.url).protocol === "https:";
+  setCookie(c, HUMAN_COOKIE, token, {
+    path: "/",
+    httpOnly: true,
+    sameSite: "Lax",
+    secure,
+  });
+}
+
+export async function hasHumanClearance(c: Context): Promise<boolean> {
+  const value = getCookie(c, HUMAN_COOKIE);
+  if (!value) return false;
+  const idx = value.lastIndexOf(".");
+  if (idx <= 0) return false;
+  const payload = value.slice(0, idx);
+  const sig = value.slice(idx + 1);
+  const env = c.env as unknown as AuthEnv;
+  if ((await sign(secretOf(env), payload)) !== sig) return false;
+  const [tag, expText] = payload.split(".");
+  const exp = Number(expText);
+  return tag === "human" && Number.isFinite(exp) && exp > Date.now();
+}
+
+export function clearHumanClearance(c: Context): void {
+  deleteCookie(c, HUMAN_COOKIE, { path: "/" });
+}
+
 /** 当前登录用户（面板 Cookie）。 */
 export async function cookieUser(c: Context): Promise<User | null> {
   const uid = await readSession(getCookie(c, SESSION_COOKIE), c.env as unknown as AuthEnv);
