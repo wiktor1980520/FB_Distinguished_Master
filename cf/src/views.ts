@@ -2011,15 +2011,18 @@ export async function viewEpisodes(env: Env, origin: string, user: User): Promis
       const parts = videoCountFor(ep);
       const lang = ep.language || detectLanguage(ep.title, ep.promo_copy ?? "");
       const offline = ep.status === "offline";
+      const missingCover = !offline && ep.status === "active" && !String(ep.cover_file || "").trim();
       const owned = ep.user_id === user.id || uploadedByMe.has(Number(ep.id));
       const blockedByScope = !offline && ep.status === "active" && !allowShared && !owned;
       const scopeMark = offline
         ? ""
-        : blockedByScope
-          ? ' <span class="tag" style="color:var(--red);border-color:var(--red)">当前范围不可发</span>'
-          : owned
-            ? ' <span class="tag" style="color:var(--green);border-color:var(--green)">我的上传</span>'
-            : "";
+        : missingCover
+          ? ' <span class="tag" style="color:var(--red);border-color:var(--red)">缺封面不可发</span>'
+          : blockedByScope
+            ? ' <span class="tag" style="color:var(--red);border-color:var(--red)">当前范围不可发</span>'
+            : owned
+              ? ' <span class="tag" style="color:var(--green);border-color:var(--green)">我的上传</span>'
+              : "";
       const hit = hitData.match(ep.title);
       const hitMark = hit
         ? `<span class="hitmark" title="${e(
@@ -2047,7 +2050,7 @@ export async function viewEpisodes(env: Env, origin: string, user: User): Promis
   const body = `
 <h1>选剧与素材（全平台共享剧库）</h1>
 <div class="sub">全平台共用一份剧集资料与 R2 素材；每个用户使用自己的王牌推广链接，短链按「主页 × 剧」自动生成。无流量且入库超过 3 个月的剧会自动移入历史剧回收站，由管理员处理。</div>
-<div class="sub">当前发布范围：<b>${allowShared ? "共享剧集 + 我上传的剧集" : "仅我上传的剧集（共享剧不参与排期）"}</b>，可在 <a href="/settings#episode-scope" style="color:var(--gold)">账号设置</a> 修改。</div>
+<div class="sub">当前发布范围：<b>${allowShared ? "共享剧集 + 我上传的剧集" : "仅我上传的剧集（共享剧不参与排期）"}</b>；缺少封面的剧不会进入排期和发布，可在 <a href="/settings#episode-scope" style="color:var(--gold)">账号设置</a> 修改发布范围。</div>
 <div class="searchbar">
   <input id="epq" placeholder="搜索剧名 / 剧 ID / 上游" autocomplete="off">
   <span class="tag">共享库共 ${eps.results.length} 部剧</span>
@@ -2592,6 +2595,7 @@ export async function viewQueue(
   const allowShared = await allowSharedEpisodes(env.DB, user.id);
   const episodes = await env.DB.prepare(
     "SELECT e.id, e.title FROM episodes e WHERE e.status='active'" +
+      " AND COALESCE(e.cover_file,'')<>''" +
       " AND EXISTS (SELECT 1 FROM user_drama_links ul WHERE ul.episode_id=e.id AND ul.user_id=?" +
       "   AND COALESCE(ul.promo_url,'')<>'')" +
       episodeScopeSql("e") +
@@ -4442,6 +4446,7 @@ export async function viewAccountPlans(env: Env, user: User, note = ""): Promise
   const episodes = await db
     .prepare(
       "SELECT e.id, e.title, e.external_id FROM episodes e WHERE e.status='active'" +
+        " AND COALESCE(e.cover_file,'')<>''" +
         " AND EXISTS (SELECT 1 FROM user_drama_links ul WHERE ul.episode_id=e.id AND ul.user_id=?" +
         "   AND COALESCE(ul.promo_url,'')<>'')" +
         episodeScopeSql("e") +

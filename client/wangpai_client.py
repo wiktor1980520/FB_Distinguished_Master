@@ -35,6 +35,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
@@ -78,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-25.60"
+CLIENT_VERSION = "2026-12-25.61"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
@@ -168,6 +169,11 @@ UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 )
+# 封面首帧合成：Playwright 自带 ffmpeg 不支持 MP4/H.264，首次使用时从服务端下载完整版
+FULL_FFMPEG_TOOL_DIR = BASE_DIR / ".state" / "tools"
+FULL_FFMPEG_PATH = FULL_FFMPEG_TOOL_DIR / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+FFMPEG_TOOL_URL = f"{DEFAULT_BASE}/download/tools/ffmpeg-win64.zip"
+COVER_FIRST_FRAME_SECONDS = 0.5
 MEDIA_EXT = (".mp4", ".mov", ".m4v", ".webm", ".m3u8", ".jpg", ".jpeg", ".png", ".webp")
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp")
 VIDEO_EXT = (".mp4", ".mov", ".m4v", ".webm")
@@ -398,6 +404,247 @@ def make_reel_cover_with_ep_label(cover_path: Path, part: int,
         return target
     except Exception:
         return None
+
+
+def make_reel_lead_image(cover_path: Path, part: int,
+                         out_path: Path | None = None,
+                         size: tuple[int, int] = (1080, 1920)) -> Path | None:
+    """把封面 + EPxx 标识排成统一 9:16 首帧图：模糊放大背景 + 居中封面卡片。"""
+    try:
+        from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
+    except Exception:
+        return None
+    src = Path(cover_path)
+    if not src.is_file():
+        return None
+    num = max(1, int(part))
+    target = Path(out_path) if out_path else src.parent / f"reel_lead_ep{num:02d}.jpg"
+    try:
+        if target.is_file() and target.stat().st_size >= 1024 and target.stat().st_mtime >= src.stat().st_mtime:
+            return target
+    except OSError:
+        pass
+    try:
+        labelled = make_reel_cover_with_ep_label(src, num)
+        fg_path = Path(labelled) if labelled and Path(labelled).is_file() else src
+        with Image.open(src) as raw:
+            raw_img = raw.convert("RGB")
+        try:
+            with Image.open(fg_path) as fg_src:
+                fg_img = fg_src.convert("RGB")
+        except Exception:
+            fg_img = raw_img
+        W, H = int(size[0]), int(size[1])
+        resample = getattr(Image, "Resampling", Image).LANCZOS
+        bg = ImageOps.fit(raw_img, (W, H), method=resample)
+        bg = bg.filter(ImageFilter.GaussianBlur(radius=max(16, W // 42)))
+        bg = ImageEnhance.Brightness(bg).enhance(0.52)
+        canvas = bg.convert("RGBA")
+        fg = ImageOps.contain(fg_img, (int(W * 0.90), int(H * 0.78)), method=resample)
+        x = (W - fg.width) // 2
+        y = (H - fg.height) // 2
+        radius = max(18, int(W * 0.026))
+        shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        sd = ImageDraw.Draw(shadow)
+        pad = max(8, int(W * 0.014))
+        sd.rounded_rectangle(
+            [x - pad, y + pad, x + fg.width + pad, y + fg.height + pad * 2],
+            radius=radius,
+            fill=(0, 0, 0, 170),
+        )
+        shadow = shadow.filter(ImageFilter.GaussianBlur(radius=max(10, W // 70)))
+        canvas = Image.alpha_composite(canvas, shadow)
+        mask = Image.new("L", (fg.width, fg.height), 0)
+        ImageDraw.Draw(mask).rounded_rectangle(
+            [0, 0, fg.width - 1, fg.height - 1], radius=radius, fill=255
+        )
+        canvas.paste(fg, (x, y), mask)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f"{target.stem}.part{target.suffix}")
+        canvas.convert("RGB").save(tmp, "JPEG", quality=92, optimize=True)
+        tmp.replace(target)
+        return target
+    except Exception:
+        return None
+
+
+_FFMPEG_SUPPORT_CACHE: dict = {}
+_FFMPEG_DOWNLOAD_LOCK = threading.Lock()
+
+
+def _ffmpeg_supports_mp4(exe: str) -> bool:
+    if not exe or not Path(exe).is_file():
+        return False
+    if exe in _FFMPEG_SUPPORT_CACHE:
+        return bool(_FFMPEG_SUPPORT_CACHE[exe])
+    ok = False
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        r1 = subprocess.run(
+            [exe, "-hide_banner", "-encoders"],
+            capture_output=True, text=True, timeout=12, creationflags=flags,
+        )
+        r2 = subprocess.run(
+            [exe, "-hide_banner", "-formats"],
+            capture_output=True, text=True, timeout=12, creationflags=flags,
+        )
+        enc = (r1.stdout or "") + (r1.stderr or "")
+        fmt = (r2.stdout or "") + (r2.stderr or "")
+        ok = ("libx264" in enc) and ("mp4" in fmt)
+    except Exception:
+        ok = False
+    _FFMPEG_SUPPORT_CACHE[exe] = ok
+    return ok
+
+
+def _find_full_ffmpeg_sync() -> str | None:
+    candidates = []
+    env_exe = os.environ.get("WANGPAI_FFMPEG", "").strip() or os.environ.get("FFMPEG_BINARY", "").strip()
+    if env_exe:
+        candidates.append(env_exe)
+    candidates.append(str(FULL_FFMPEG_PATH))
+    system = shutil.which("ffmpeg")
+    if system:
+        candidates.append(system)
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        for cand in sorted((Path(local) / "ms-playwright").glob("ffmpeg-*/ffmpeg-win64.exe"), reverse=True):
+            candidates.append(str(cand))
+    seen = set()
+    for exe in candidates:
+        if not exe or exe in seen:
+            continue
+        seen.add(exe)
+        if _ffmpeg_supports_mp4(exe):
+            return exe
+    return None
+
+
+def ensure_full_ffmpeg(log=None) -> str | None:
+    """获取支持 MP4/H.264 的完整 ffmpeg；没有时从服务端下载一次到本机 .state/tools。"""
+    exe = _find_full_ffmpeg_sync()
+    if exe:
+        return exe
+    if os.name != "nt":
+        return None
+    with _FFMPEG_DOWNLOAD_LOCK:
+        exe = _find_full_ffmpeg_sync()
+        if exe:
+            return exe
+        zip_tmp = FULL_FFMPEG_TOOL_DIR / "ffmpeg-win64.zip.part"
+        exe_tmp = FULL_FFMPEG_PATH.with_name(f"{FULL_FFMPEG_PATH.stem}.part{FULL_FFMPEG_PATH.suffix}")
+        try:
+            FULL_FFMPEG_TOOL_DIR.mkdir(parents=True, exist_ok=True)
+            if log:
+                log("[首帧] 首次使用，正在下载视频处理组件 ffmpeg（约 39MB，仅需一次）…")
+            req = urllib.request.Request(FFMPEG_TOOL_URL, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=300) as resp, open(zip_tmp, "wb") as fh:
+                shutil.copyfileobj(resp, fh)
+            if zip_tmp.stat().st_size < 1024 * 1024:
+                raise RuntimeError("下载的视频处理组件过小")
+            with zipfile.ZipFile(zip_tmp) as zf:
+                names = [n for n in zf.namelist() if n.lower().endswith(".exe")]
+                if not names:
+                    raise RuntimeError("压缩包内没有 ffmpeg.exe")
+                with zf.open(names[0]) as src, open(exe_tmp, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+            exe_tmp.replace(FULL_FFMPEG_PATH)
+            try:
+                zip_tmp.unlink()
+            except OSError:
+                pass
+            if not _ffmpeg_supports_mp4(str(FULL_FFMPEG_PATH)):
+                raise RuntimeError("视频处理组件不支持 MP4/H.264")
+            if log:
+                log("[首帧] 视频处理组件已就绪")
+            return str(FULL_FFMPEG_PATH)
+        except Exception as exc:
+            if log:
+                log(f"[首帧] 下载视频处理组件失败：{exc}")
+            for p in (zip_tmp, exe_tmp):
+                try:
+                    p.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            return None
+
+
+def probe_video_size(ffmpeg: str, video: Path) -> tuple[int, int]:
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    r = subprocess.run(
+        [ffmpeg, "-hide_banner", "-i", str(video)],
+        capture_output=True, text=True, timeout=30, creationflags=flags,
+    )
+    text = (r.stderr or "") + "\n" + (r.stdout or "")
+    m = re.search(r"Video:.*?\b(\d{2,5})x(\d{2,5})\b", text)
+    if not m:
+        raise RuntimeError("无法识别视频分辨率")
+    w, h = int(m.group(1)), int(m.group(2))
+    return max(2, w - (w % 2)), max(2, h - (h % 2))
+
+
+def prepend_cover_first_frame(video_path: Path, lead_image: Path,
+                              out_path: Path | None = None, log=None) -> Path:
+    """在每集视频开头合成封面+剧集号图片作为首帧（约0.5秒），让 FB 展示统一封面。"""
+    video = Path(video_path)
+    cover = Path(lead_image)
+    if not video.is_file():
+        raise RuntimeError("视频文件不存在")
+    if not cover.is_file():
+        raise RuntimeError("首帧封面图不存在")
+    out = Path(out_path) if out_path else video.with_name(f"{video.stem}_lead.mp4")
+    try:
+        if out.is_file() and out.stat().st_size >= 1024:
+            if out.stat().st_mtime >= max(video.stat().st_mtime, cover.stat().st_mtime):
+                return out
+    except OSError:
+        pass
+    ffmpeg = ensure_full_ffmpeg(log)
+    if not ffmpeg:
+        raise RuntimeError("视频处理组件不可用，无法合成封面首帧")
+    w, h = probe_video_size(ffmpeg, video)
+    tmp = out.with_name(f"{out.stem}.part{out.suffix}")
+    filter_complex = (
+        f"[1:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
+        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[main];"
+        f"[0:v]scale={w}:{h},setsar=1,fps=30,format=yuv420p[lead];"
+        "[lead][main]concat=n=2:v=1:a=0[v]"
+    )
+    cmd = [
+        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+        "-loop", "1", "-framerate", "30", "-t", str(COVER_FIRST_FRAME_SECONDS), "-i", str(cover),
+        "-i", str(video),
+        "-filter_complex", filter_complex,
+        "-map", "[v]", "-map", "1:a?",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+        "-c:a", "copy", "-movflags", "+faststart", str(tmp),
+    ]
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    if log:
+        log(f"[首帧] 正在合成封面首帧：{video.name}（{human_size(video.stat().st_size)}）…")
+    t0 = time.time()
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=600, creationflags=flags)
+    except Exception as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise RuntimeError(f"首帧合成失败：{exc}")
+    if res.returncode != 0 or not tmp.is_file() or tmp.stat().st_size < 1024:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        err_lines = [x for x in (res.stderr or res.stdout or "").splitlines() if x.strip()]
+        raise RuntimeError(f"首帧合成失败：{(err_lines[-1] if err_lines else '未知错误')[:160]}")
+    tmp.replace(out)
+    if log:
+        log(
+            f"[首帧] 已生成封面首帧视频：{out.name}"
+            f"（{human_size(out.stat().st_size)}，耗时 {time.time() - t0:.1f}s）"
+        )
+    return out
 
 
 def now_text() -> str:
@@ -12138,23 +12385,26 @@ class App:
         videos: list = []
         video_map: dict = {}
         for p in posts:
+            part = max(1, int(p.get("part") or 1))
             try:
                 video = self._agent_download_video(p)
                 if not video:
                     raise RuntimeError("未返回视频文件")
+                try:
+                    cp = self._agent_prepare_reel_cover(p, part)
+                except Exception as exc:
+                    cp = None
+                    self.log(f"[批量] EP{part:02d} 封面准备失败：{exc}")
+                if not cp:
+                    fail_all(f"第 {part} 集缺少封面素材，已取消批量发布")
+                    return False
+                p["cover_path"] = str(cp)
+                video = self._agent_prepare_cover_first_frame(p, part, video, cp)
                 videos.append(video)
                 video_map[int(p.get("id") or 0)] = video
             except Exception as exc:
-                fail_all(f"视频下载失败：{exc}")
+                fail_all(f"第 {part} 集视频/首帧封面处理失败：{exc}")
                 return False
-        for p in posts:
-            part = max(1, int(p.get("part") or 1))
-            try:
-                cp = self._agent_prepare_reel_cover(p, part)
-                if cp:
-                    p["cover_path"] = str(cp)
-            except Exception as exc:
-                self.log(f"[批量] EP{part:02d} 封面准备失败（沿用默认帧）：{exc}")
 
         with sync_playwright() as pw:
             try:
@@ -12265,12 +12515,23 @@ class App:
             "account_name": job.get("account_name") or "",
         }
         ep_no = int(post["part"])
-        try:
-            cover_path = self._agent_prepare_reel_cover(job, ep_no)
-            if cover_path:
-                post["cover_path"] = str(cover_path)
-        except Exception as exc:
-            self.log(f"[封面] 准备 Reel 封面失败（不影响发布）：{exc}")
+        if video is not None:
+            try:
+                cover_path = self._agent_prepare_reel_cover(job, ep_no)
+            except Exception as exc:
+                cover_path = None
+                self.log(f"[封面] 准备 Reel 封面失败：{exc}")
+            if not cover_path:
+                self._agent_report(job, token, False, error="该剧缺少封面素材，已跳过发布")
+                self.log(f"[工作流] 任务 {job.get('id')} 跳过：缺少封面素材")
+                return False
+            post["cover_path"] = str(cover_path)
+            try:
+                video = self._agent_prepare_cover_first_frame(job, ep_no, video, cover_path)
+            except Exception as exc:
+                self._agent_report(job, token, False, error=f"封面首帧处理失败：{exc}")
+                self.log(f"[工作流] 任务 {job.get('id')} 封面首帧处理失败：{exc}")
+                return False
         post_url = ""
         with sync_playwright() as p:
             try:
@@ -16076,7 +16337,25 @@ class App:
                                     if cp:
                                         post["cover_path"] = str(cp)
                                 except Exception as exc:
-                                    self.log(f"[封面] 准备 Reel 封面失败（不影响发布）：{exc}")
+                                    self.log(f"[封面] 准备 Reel 封面失败：{exc}")
+                            if not post.get("cover_path"):
+                                self.log(
+                                    f"[FB] 跳过：{post.get('ep_title', '')} EP{ep_no:02d}"
+                                    "（缺少封面素材，不发布）"
+                                )
+                                mark_local_post(int(post["id"]), "failed", "缺少封面素材，不发布")
+                                continue
+                            try:
+                                video = self._agent_prepare_cover_first_frame(
+                                    {"ep_folder": post.get("ep_folder") or post.get("ep_external_id")},
+                                    ep_no, video, Path(str(post["cover_path"])),
+                                )
+                            except Exception as exc:
+                                self.log(
+                                    f"[FB] 第 {post['id']} 条首帧封面处理失败：{exc}"
+                                )
+                                mark_local_post(int(post["id"]), "failed", f"封面首帧处理失败：{exc}")
+                                continue
                             self._last_reel_url = ""
                             self._fb_post_reel(page, post, video)
                             if self._last_reel_url:
@@ -16750,10 +17029,10 @@ class App:
         return None
 
     def _agent_prepare_reel_cover(self, job: dict, part: int) -> Path | None:
-        """下载剧集封面并叠加 EPxx 标识，返回可上传的封面路径；失败不阻断发布。"""
+        """下载剧集封面并叠加 EPxx 标识；缺失封面返回 None，由调用方放弃发布。"""
         cover = self._agent_download_cover(job)
         if not cover:
-            self.log(f"[封面] 第 {part} 集未找到封面素材，沿用 Facebook 默认帧")
+            self.log(f"[封面] 第 {part} 集缺少封面素材，取消发布")
             return None
         out = make_reel_cover_with_ep_label(cover, part)
         if out is not None and out.is_file():
@@ -16764,6 +17043,15 @@ class App:
             return out
         self.log("[封面] 生成 EP 标识封面失败，改用原始封面（无标识）")
         return cover
+
+    def _agent_prepare_cover_first_frame(self, job: dict, part: int,
+                                         video: Path, cover_path: Path) -> Path:
+        """把封面+EP 号图片排成 9:16 首帧图并合成到视频开头，返回新视频路径。"""
+        lead_img = make_reel_lead_image(Path(cover_path), part)
+        if lead_img is None or not Path(lead_img).is_file():
+            self.log(f"[首帧] EP{max(1, int(part)):02d} 生成 9:16 首帧封面失败，改用原始封面")
+            lead_img = Path(cover_path)
+        return prepend_cover_first_frame(Path(video), Path(lead_img), log=self.log)
 
     def _cover_find_control(self, page, pattern: str, exclude: str = "",
                             scope: str = "", popup_only: bool = False) -> dict | None:

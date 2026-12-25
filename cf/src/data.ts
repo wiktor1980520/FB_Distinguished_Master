@@ -957,6 +957,7 @@ export async function generatePost(
     .bind(plan.user_id, plan.account_id)
     .first<Account>();
   if (!episode || !account) return 0;
+  if (!String(episode.cover_file ?? "").trim()) return 0;
   if (!(await canUserPublishEpisode(db, plan.user_id, episode))) return 0;
 
   const promo = await ensureLink(db, account, episode, "episode", origin);
@@ -1123,12 +1124,16 @@ export async function publishPost(
     .first<Post>();
   if (!post || post.status === "published") return false;
 
-  // 已下线的剧不再发布（含手动发布）
+  // 已下线的剧、缺少封面的剧不再发布（含手动发布）
   const episodeStatus = await db
-    .prepare("SELECT status FROM episodes WHERE id=?")
+    .prepare("SELECT status, COALESCE(cover_file,'') AS cover_file FROM episodes WHERE id=?")
     .bind(post.episode_id)
-    .first<{ status: string }>();
+    .first<{ status: string; cover_file: string }>();
   if (episodeStatus?.status === "offline") return false;
+  if (!String(episodeStatus?.cover_file ?? "").trim()) {
+    await markPostFailed(db, postId, userId, "该剧缺少封面素材，已禁止发布");
+    return false;
+  }
   if (!(await canUserPublishEpisodeId(db, userId, post.episode_id))) {
     await markPostFailed(db, postId, userId, "当前账号已设置为仅发布自己上传的剧集，已拦截该共享剧任务");
     return false;
@@ -1802,6 +1807,7 @@ export function policyScheduleSignature(policy: PublishPolicy): string {
     policy.new_account_daily,
     "age-ladder-v1",
     "stagger-30-60-v1",
+    "cover-required-v1",
   ]);
 }
 
@@ -2085,6 +2091,36 @@ export async function trimExcessAutoPlans(
   return removed;
 }
 
+/** 清理缺少封面的剧对应的未发布任务，避免缺失封面的剧继续占用队列。 */
+async function purgeNoCoverPendingTasks(db: D1Database, userId: number): Promise<number> {
+  const row = await db
+    .prepare(
+      "SELECT COUNT(*) AS c FROM posts WHERE user_id=? AND status IN ('draft','failed','processing')" +
+        " AND episode_id IN (SELECT id FROM episodes WHERE COALESCE(cover_file,'')='')",
+    )
+    .bind(userId)
+    .first<{ c: number }>();
+  const removed = Number(row?.c ?? 0);
+  if (removed > 0) {
+    await db
+      .prepare(
+        "DELETE FROM posts WHERE user_id=? AND status IN ('draft','failed','processing')" +
+          " AND episode_id IN (SELECT id FROM episodes WHERE COALESCE(cover_file,'')='')",
+      )
+      .bind(userId)
+      .run();
+  }
+  await db
+    .prepare(
+      "DELETE FROM plans WHERE user_id=? AND status<>'published'" +
+        " AND episode_id IN (SELECT id FROM episodes WHERE COALESCE(cover_file,'')='')" +
+        " AND id NOT IN (SELECT plan_id FROM posts)",
+    )
+    .bind(userId)
+    .run();
+  return removed;
+}
+
 /**
  * 每 2 小时执行一次的策略同步：策略签名变化或现有计划偏离策略时，按当前策略重排未来待发布计划。
  * 计划数量仍由每日自动排期按阶段生成，这里只调整时间分布。
@@ -2108,12 +2144,14 @@ export async function syncPolicySchedule(
   } else if (await pendingPlansDifferFromPolicy(db, userId, policy)) {
     reason = "计划偏离策略";
   }
+  const noCoverRemoved = await purgeNoCoverPendingTasks(db, userId);
+  if (!reason && noCoverRemoved > 0) reason = "清理缺少封面的待发任务";
   if (!reason) {
     await db.prepare("UPDATE policy_sync SET checked_at=? WHERE user_id=?").bind(now, userId).run();
     return { changed: false, moved: 0, added: 0, trimmed: 0, reason: "" };
   }
   // 先清理超额旧草稿，再按最新策略补足今天剩余 + 次日条数，最后统一重排并错峰
-  const trimmed = await trimExcessAutoPlans(db, userId, policy);
+  const trimmed = (await trimExcessAutoPlans(db, userId, policy)) + noCoverRemoved;
   const added = await topUpPlanQuotas(db, bucket, origin, userId, policy);
   const res = await reschedulePendingPlans(db, userId, policy);
   await db
@@ -2174,6 +2212,7 @@ async function loadAutoPlanContent(
   const episodes = await db
     .prepare(
       "SELECT e.* FROM episodes e WHERE e.status='active'" +
+        " AND COALESCE(e.cover_file,'')<>''" +
         " AND EXISTS (SELECT 1 FROM user_drama_links ul WHERE ul.episode_id=e.id AND ul.user_id=?" +
         "   AND COALESCE(ul.promo_url,'')<>'')" +
         episodeScopeSql("e") +
@@ -2563,6 +2602,7 @@ export async function generatePlanPosts(
         const episodes = await db
           .prepare(
             "SELECT e.* FROM episodes e WHERE e.status='active'" +
+              " AND COALESCE(e.cover_file,'')<>''" +
               " AND EXISTS (SELECT 1 FROM user_drama_links ul WHERE ul.episode_id=e.id AND ul.user_id=?" +
               "   AND COALESCE(ul.promo_url,'')<>'')" +
               episodeScopeSql("e") +
@@ -2752,6 +2792,7 @@ export async function computeMaterialGaps(
   const episodes = await db
     .prepare(
       "SELECT e.* FROM episodes e WHERE e.status='active'" +
+        " AND COALESCE(e.cover_file,'')<>''" +
         " AND EXISTS (SELECT 1 FROM user_drama_links ul WHERE ul.episode_id=e.id AND ul.user_id=?" +
         "   AND COALESCE(ul.promo_url,'')<>'')" +
         episodeScopeSql("e") +
@@ -2911,7 +2952,8 @@ export async function computeAutoSelectPlan(
   const todayEps = await db
     .prepare(
       "SELECT language, title, COALESCE(promo_copy,'') AS promo_copy, COALESCE(copy_template,'') AS copy_template" +
-        " FROM episodes WHERE substr(created_at,1,10)=? AND status<>'recycled'",
+        " FROM episodes WHERE substr(created_at,1,10)=? AND status<>'recycled'" +
+        " AND COALESCE(cover_file,'')<>''",
     )
     .bind(today)
     .all<{ language: string | null; title: string; promo_copy: string; copy_template: string }>();

@@ -982,7 +982,7 @@ app.get("/api/posts/pending", async (c) => {
       " a.name AS account_name, a.page_url AS account_page_url" +
       " FROM posts p JOIN plans pl ON p.plan_id=pl.id JOIN episodes e ON p.episode_id=e.id" +
       " JOIN accounts a ON p.account_id=a.id" +
-      " WHERE p.user_id=? AND p.status IN ('draft','failed')" +
+      " WHERE p.user_id=? AND p.status IN ('draft','failed') AND COALESCE(e.cover_file,'')<>''" +
       episodeScopeSql("e") +
       " ORDER BY pl.scheduled_at, p.part",
   )
@@ -2934,6 +2934,7 @@ app.get("/api/agent/jobs", async (c) => {
           " LEFT JOIN account_plans ap ON ap.account_id=a.id AND ap.user_id=p.user_id" +
           " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
           " WHERE p.user_id=? AND a.machine=? AND a.status='active' AND e.status='active'" +
+          " AND COALESCE(e.cover_file,'')<>''" +
           " AND a.platform='facebook' AND p.status='draft'" +
           " AND (a.paused_until='' OR a.paused_until<=?)" +
           " AND NOT EXISTS (SELECT 1 FROM posts lk WHERE lk.user_id=p.user_id AND lk.account_id=p.account_id" +
@@ -3097,7 +3098,7 @@ app.get("/api/agent/jobs", async (c) => {
         " LEFT JOIN account_plans ap ON ap.account_id=a.id AND ap.user_id=p.user_id" +
         " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
         " WHERE p.user_id=? AND a.machine=? AND a.status='active'" +
-        " AND e.status='active'" +
+        " AND e.status='active' AND COALESCE(e.cover_file,'')<>''" +
         " AND a.platform='facebook'" +
         " AND (p.status='draft' OR (p.status IN ('failed','processing') AND p.lease_until<?))" +
         " AND pl.scheduled_at<=?" +
@@ -3182,7 +3183,8 @@ app.get("/api/agent/jobs", async (c) => {
         "SELECT MIN(pl.scheduled_at) AS next_at FROM posts p JOIN plans pl ON pl.id=p.plan_id" +
           " JOIN accounts a ON a.id=p.account_id JOIN episodes e ON e.id=p.episode_id" +
           " WHERE p.user_id=? AND a.machine=? AND a.status='active' AND a.platform='facebook'" +
-          " AND e.status='active' AND p.status='draft' AND pl.scheduled_at>?" +
+          " AND e.status='active' AND COALESCE(e.cover_file,'')<>''" +
+          " AND p.status='draft' AND pl.scheduled_at>?" +
           episodeScopeSql("e"),
       )
       .bind(user.id, machine, now, allowShared ? 1 : 0, user.id, user.id)
@@ -3569,11 +3571,13 @@ app.get("/api/agent/shared-library", async (c) => {
     const full = await db.prepare("SELECT * FROM episodes WHERE id=?").bind(ep.id).first<Episode>();
     const files = full ? await episodeVideoFiles(c.env.ASSETS, full) : [];
     const owned = Number(ep.owned || 0) === 1;
+    const hasCover = Boolean(String(ep.cover_file || "").trim());
     const episode = {
       ...ep,
       has_my_link: Number(ep.has_my_link || 0),
       owned,
-      publishable: ep.status === "active" && (allowShared || owned),
+      has_cover: hasCover,
+      publishable: ep.status === "active" && hasCover && (allowShared || owned),
       // 不向其他用户暴露别人的王牌链接
       my_promo_url: Number(ep.has_my_link || 0) ? ep.my_promo_url : "",
       my_app_url: Number(ep.has_my_link || 0) ? ep.my_app_url : "",
@@ -3598,11 +3602,13 @@ app.get("/api/agent/shared-library", async (c) => {
     }>();
   const episodes = rows.results.map((r) => {
     const owned = Number(r.owned || 0) === 1;
+    const hasCover = Boolean(String(r.cover_file || "").trim());
     return {
       ...r,
       has_my_link: Number(r.has_my_link || 0),
       owned,
-      publishable: r.status === "active" && (allowShared || owned),
+      has_cover: hasCover,
+      publishable: r.status === "active" && hasCover && (allowShared || owned),
       language: normalizeLanguage(r.language) || detectLanguage(r.title, ""),
       // 不向其他用户暴露别人的王牌链接
       my_promo_url: r.has_my_link ? r.my_promo_url : "",
@@ -4420,6 +4426,19 @@ app.get("/download/wangpai-pull.exe", (c) =>
 app.get("/download/wangpai-hitlist.exe", (c) =>
   exeResponse(c, "downloads/wangpai-hitlist.exe", "wangpai-hitlist.exe"),
 );
+// 发布程序视频首帧封面处理组件（完整 ffmpeg，含 H.264/MP4 支持）
+app.get("/download/tools/ffmpeg-win64.zip", async (c) => {
+  const obj = await c.env.ASSETS.get("downloads/tools/ffmpeg-win64.zip");
+  if (!obj) return c.text("视频处理组件尚未上传", 404);
+  return new Response(obj.body, {
+    headers: {
+      "Content-Type": "application/zip",
+      "Content-Length": String(obj.size),
+      "Content-Disposition": 'attachment; filename="ffmpeg-win64.zip"',
+      "Cache-Control": "public, max-age=86400",
+    },
+  });
+});
 // 精简模式：小型启动器、共享运行环境安装包、程序更新包与更新清单（R2: downloads/thin/*）
 app.get("/download/thin/:name", async (c) => {
   const name = c.req.param("name");
@@ -5398,7 +5417,8 @@ app.get("/settings", async (c) => {
       "   WHERE ue.user_id=? AND ue.episode_id=e.id) THEN 1 ELSE 0 END) AS own" +
       " FROM episodes e WHERE e.status='active'" +
       " AND EXISTS (SELECT 1 FROM user_drama_links ul WHERE ul.episode_id=e.id AND ul.user_id=?" +
-      "   AND COALESCE(ul.promo_url,'')<>'')",
+      "   AND COALESCE(ul.promo_url,'')<>'')" +
+      " AND COALESCE(e.cover_file,'')<>''",
   )
     .bind(user.id, user.id, user.id)
     .first<{ total: number; own: number }>();
@@ -6543,7 +6563,8 @@ app.post("/plans/add", async (c) => {
   const episode = await db
     .prepare(
       "SELECT e.id FROM episodes e JOIN user_drama_links ul ON ul.episode_id=e.id AND ul.user_id=?" +
-        " WHERE e.id=? AND e.status='active' AND COALESCE(ul.promo_url,'')<>''" +
+        " WHERE e.id=? AND e.status='active' AND COALESCE(e.cover_file,'')<>''" +
+        " AND COALESCE(ul.promo_url,'')<>''" +
         episodeScopeSql("e"),
     )
     .bind(user.id, eid, allowShared ? 1 : 0, user.id, user.id)

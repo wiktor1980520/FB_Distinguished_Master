@@ -237,6 +237,7 @@ export async function generateAiPlans(
       "SELECT e.id, e.title, e.language, e.series_name, COALESCE(NULLIF(e.copy_template,''), e.promo_copy) AS promo_copy," +
         " (SELECT COUNT(*) FROM clicks k JOIN links l ON k.link_id=l.id WHERE l.episode_id=e.id) AS clicks" +
         " FROM episodes e WHERE e.status='active'" +
+        " AND COALESCE(e.cover_file,'')<>''" +
         " AND EXISTS (SELECT 1 FROM user_drama_links ul WHERE ul.episode_id=e.id AND ul.user_id=?" +
         "   AND COALESCE(ul.promo_url,'')<>'')" +
         episodeScopeSql("e") +
