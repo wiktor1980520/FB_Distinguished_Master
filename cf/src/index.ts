@@ -592,7 +592,7 @@ async function applyEpisodeMeta(
       .prepare(
         "INSERT INTO episodes(user_id,external_id,title,publisher_id,upstream,language,share_rate,cover_file,video_file," +
           "promo_url,app_url,promo_copy,copy_template,asset_prefix,series_name,note,created_at)" +
-          " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
       )
       .bind(
         userId,
