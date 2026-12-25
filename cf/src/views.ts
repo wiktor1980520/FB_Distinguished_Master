@@ -2820,52 +2820,54 @@ export function viewDownload(user?: User | null): string {
   const body = `
 <div class="hero">
   <div>
-    <div class="eyebrow">CLIENT DOWNLOAD</div>
+    <div class="eyebrow">CLIENT DOWNLOAD · 精简运行环境版 v2026-12-24.50</div>
     <h1>桌面客户端下载</h1>
-    <div class="sub">选剧与发布已拆成两个独立程序：选剧程序装在中心机器，发布程序装在云电脑。</div>
+    <div class="sub">选剧程序与发布程序已拆分为独立程序：选剧装在中心机器，发布装在云电脑。共享运行环境每台机器只安装一次，后续程序更新只下载约 195KB。</div>
   </div>
 </div>
 <div class="card" style="border-color:var(--gold)">
-  <div class="eyebrow" style="color:var(--gold)">推荐 · 只下载 exe，不需要安装 Python</div>
-  <h2>一键下载客户端</h2>
-  <p class="muted">下载 <span class="mono">install_env.bat</span> 后双击运行：自动下载最新的发布程序与选剧程序 exe（不下载任何源码），并生成桌面快捷方式。</p>
+  <div class="eyebrow" style="color:var(--gold)">第一步 · 每台机器只需安装一次</div>
+  <h2>共享运行环境安装包（63.5MB）</h2>
+  <p class="muted">运行 <span class="mono">wangpai-runtime-setup.exe</span>，默认安装到 <span class="mono">D:\\wangpai-runtime</span>（D 盘不可用时自动改到 <span class="mono">%LOCALAPPDATA%\\wangpai-runtime</span>）。安装包已包含 Python、tkinter、Playwright 驱动与 Pillow，机器上不需要单独安装 Python。</p>
   <ul class="bullets">
-    <li>客户端只分发 exe，不再提供 py 源码；首次启动会自动准备 Playwright 浏览器。</li>
-    <li>安装完成后桌面会出现「王牌发布程序」「王牌选剧程序」两个快捷方式，双击即可启动。</li>
-    <li>默认安装到 <span class="mono">%LOCALAPPDATA%\\WangpaiClient</span>；想换目录可以在命令行执行 <span class="mono">install_env.bat "D:\\wangpai"</span>。</li>
-    <li>要从旧版本迁移：把旧 exe 目录里的 <span class="mono">.state</span> 文件夹和 <span class="mono">config.json</span> 复制到安装目录后再启动，即可沿用 FB 登录态与机器配置。</li>
-    <li>客户端内点「检查更新」会下载新版 exe 并由新版程序自动替换重启，不再弹出 cmd 窗口。</li>
+    <li>同一版本重复运行会自动跳过，不会重复安装。</li>
+    <li>如果把它和启动器放在同一个运营目录，启动器找不到运行环境时会自动调用它安装。</li>
   </ul>
-  <div class="actions"><a class="btn primary" href="/download/install_env.bat">下载 install_env.bat</a></div>
+  <div class="actions"><a class="btn primary" href="/download/thin/wangpai-runtime-setup.exe">下载 wangpai-runtime-setup.exe</a></div>
 </div>
 <div class="grid2">
   <div class="card">
-    <h2>选剧程序</h2>
-    <p class="muted">登录上游王牌智媒，拉取剧集、封面与 1–3 集视频，并自动上传服务端素材库。</p>
-    <p class="muted">建议只部署 1 台中心机器。</p>
-    <a class="btn primary" href="/download/wangpai-pull.exe">下载 wangpai-pull.exe</a>
+    <div class="eyebrow">第二步 · 选剧机器（5.7MB）</div>
+    <h2>选剧启动器 wangpai-pull.exe</h2>
+    <p class="muted">放到原来的选剧运营目录，覆盖旧的 <span class="mono">wangpai-pull.exe</span>；原来的 <span class="mono">.state</span>、<span class="mono">downloads</span>、<span class="mono">local_dramas</span>、<span class="mono">config.json</span> 保留不动。</p>
+    <p class="muted">首次启动自动下载约 195KB 的最新程序脚本，保留「同步我的王牌链接」和共享剧库同步能力。</p>
+    <a class="btn primary" href="/download/thin/wangpai-pull.exe">下载 wangpai-pull.exe</a>
   </div>
   <div class="card">
-    <h2>发布程序</h2>
-    <p class="muted">本地视频库、FB 主页管理、发布计划、自动领取服务端任务并发布。</p>
-    <p class="muted">发布策略与防封号规则由服务端统一下发，状态上报常开，运行日志先上传后清屏。</p>
-    <a class="btn primary" href="/download/wangpai-publish.exe">下载 wangpai-publish.exe</a>
-  </div>
-  <div class="card">
-    <h2>爆款参考采集器（已内置到选剧程序）</h2>
-    <p class="muted">新版选剧程序已内置爆款参考同步：在「爆款参考」区域点一次「登录并同步」后，每 30 分钟自动采集并上传。</p>
-    <p class="muted">独立版仅作为应急备用工具，正常无需单独运行。</p>
-    <a class="btn" href="/download/wangpai-hitlist.exe">下载独立应急版 wangpai-hitlist.exe</a>
+    <div class="eyebrow">第二步 · 发布机器（5.7MB）</div>
+    <h2>发布启动器 wangpai-publish.exe</h2>
+    <p class="muted">放到原来的发布运营目录，覆盖旧的 <span class="mono">wangpai-publish.exe</span>；原有数据目录、FB 登录态和机器配置全部保留。</p>
+    <p class="muted">首次启动自动下载约 195KB 的最新程序脚本，支持共享剧库、各自王牌链接与 EP 标识封面。</p>
+    <a class="btn primary" href="/download/thin/wangpai-publish.exe">下载 wangpai-publish.exe</a>
   </div>
 </div>
-<div class="card">
-  <h3>安装说明</h3>
+<div class="card" style="border-color:var(--gold)">
+  <h2>操作指导（每台机器只需做一次）</h2>
   <ul class="bullets">
-    <li>推荐使用上方的一键安装脚本；下方两个 exe 是单文件版，放在各自机器上运行即可，首次启动会自动准备 Playwright 浏览器。</li>
-    <li>选剧程序填写服务器地址与 API Token，拉取完成后在「上传状态」确认全部成功。</li>
-    <li>发布程序填写服务器地址、API Token 与机器名，登录 FB 主页后点「同步账号并绑定本机」。</li>
-    <li>每台机器首次启动会用主 Token 自动注册一个独立机器 Token，并在设置页记录最近 IP；机器名重复会被拒绝，请按 PC-01、PC-02 区分。</li>
-    <li>旧版单程序客户端升级后会自动变成发布程序；选剧程序请在本页单独下载。</li>
+    <li><b>第 1 步：</b>下载并运行 <span class="mono">wangpai-runtime-setup.exe</span>，看到“运行环境安装完成”即可，默认装到 <span class="mono">D:\\wangpai-runtime</span>。</li>
+    <li><b>第 2 步：</b>下载对应角色的启动器（<span class="mono">wangpai-pull.exe</span> 或 <span class="mono">wangpai-publish.exe</span>），放到原运营目录替换旧 exe；如果启动器和运行环境安装包在同一目录，也可以直接双击启动器，它会自动调用安装程序。</li>
+    <li><b>第 3 步：</b>双击新启动器，首次会自动下载最新程序脚本（约 195KB）并打开程序，标题栏版本应为 <span class="mono">2026-12-24.50</span>。</li>
+    <li><b>之后：</b>程序内「检查更新」/自动更新只下载约 195KB 的 app zip，通过启动器重启，不再下载 75MB 的完整 exe。</li>
+  </ul>
+  <p class="muted">旧版完整 exe（v2026-12-24.49）不会自动迁移到精简模式，需要按上述步骤手动替换一次；数据目录保持原处即可。只有 Python/浏览器驱动等运行环境变化时才需要重新运行运行环境安装包。</p>
+</div>
+<div class="card">
+  <h3>补充说明</h3>
+  <ul class="bullets">
+    <li>选剧机器请登录当前用户的王牌智媒账号，并在「素材拉取 → 自动选剧」点「同步我的王牌链接」补齐本人链接。</li>
+    <li>发布机器首次启动会自动准备或沿用 Playwright 浏览器（优先程序目录 <span class="mono">.state\\ms-playwright</span>，兼容旧的 <span class="mono">%LOCALAPPDATA%\\ms-playwright</span>）。</li>
+    <li>每台机器首次运行会用主 Token 注册独立机器 Token；机器名请按 PC-01、PC-02 区分，避免重复。</li>
+    <li>独立爆款采集器仅作应急备用：<a href="/download/wangpai-hitlist.exe">下载 wangpai-hitlist.exe</a>（新版选剧程序已内置爆款参考同步）。</li>
   </ul>
 </div>
 `;
