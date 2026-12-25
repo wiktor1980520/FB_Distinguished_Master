@@ -77,7 +77,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-25.55"
+CLIENT_VERSION = "2026-12-25.56"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -7853,7 +7853,7 @@ class App:
                 if not self._status_sync_error_logged:
                     self._status_sync_error_logged = True
                     self.log(f"[账号] 状态同步失败（不影响发布）：{exc}")
-            time.sleep(60)
+            time.sleep(900)
 
     def _sync_accounts_to_server(self, rows: list | None = None) -> tuple[int, int]:
         """把本地主页登记到服务端并绑定本机；返回（提交数, 服务端绑定数）。"""
