@@ -77,7 +77,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-25.57"
+CLIENT_VERSION = "2026-12-25.58"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -1409,13 +1409,14 @@ def load_config() -> dict:
         "instance_id": "",
         "client_token": "",
         "client_token_machine": "",
-        "auto_select_enabled": True,
+        # 选剧程序默认只用于更新链接：不自动选剧、不自动拉取爆款，需要时在界面手动开启
+        "auto_select_enabled": False,
         "auto_select_dynamic": True,
         "auto_select_daily": 10,
         "auto_select_cps_min": 50,
         "auto_select_exclude": "DramaBox,GoodShort",
         "auto_select_interval_min": 30,
-        "auto_hitlist_enabled": True,
+        "auto_hitlist_enabled": False,
         "hitlist_interval_min": 30,
         "agent_slots": 3,
         "agent_headless": True,
@@ -5598,6 +5599,8 @@ class App:
         self.role = APP_ROLE
         self.root = root
         self.cfg = load_config()
+        if self.role == "pull":
+            self._apply_pull_quiet_defaults()
         self.q: queue.Queue = queue.Queue()
         self.busy = False
         self.login_event = threading.Event()
@@ -5682,6 +5685,22 @@ class App:
             threading.Thread(target=self._report_loop, daemon=True).start()
         # 两种角色都同步服务端账号状态（停用/待人工处理等），保证「FB 主页」列表显示准确
         threading.Thread(target=self._status_sync_loop, daemon=True).start()
+
+    def _apply_pull_quiet_defaults(self) -> None:
+        """选剧程序默认只做更新链接：旧版本配置若未迁移到本默认，则关闭自动选剧与爆款自动拉取。"""
+        try:
+            rev = int(self.cfg.get("pull_quiet_defaults_rev") or 0)
+        except Exception:
+            rev = 0
+        if rev >= 57:
+            return
+        self.cfg["auto_select_enabled"] = False
+        self.cfg["auto_hitlist_enabled"] = False
+        self.cfg["pull_quiet_defaults_rev"] = 57
+        try:
+            save_config(self.cfg)
+        except Exception:
+            pass
 
     def _migrate_browser_envs_startup(self) -> None:
         """升级后首次启动：给旧 FB 账号补全局 env_id，冻结旧指纹并把 aN 目录迁移到 browser_envs。"""
@@ -5843,11 +5862,11 @@ class App:
         self.dramas_text.pack(fill="x", padx=8, pady=6)
         self.dramas_text.insert("1.0", self.cfg.get("dramas", "462421"))
 
-        auto = ttk.LabelFrame(tab, text="自动选剧（无需人工确认，自动拉取并上传）")
+        auto = ttk.LabelFrame(tab, text="自动选剧（默认关闭，需要时勾选启用；常规只需更新王牌链接）")
         auto.pack(fill="x", padx=8, pady=4)
         auto_row = ttk.Frame(auto)
         auto_row.pack(fill="x", padx=8, pady=(6, 2))
-        self.auto_enabled_var = tk.BooleanVar(value=bool(self.cfg.get("auto_select_enabled", True)))
+        self.auto_enabled_var = tk.BooleanVar(value=bool(self.cfg.get("auto_select_enabled", False)))
         ttk.Checkbutton(auto_row, text="启用自动选剧", variable=self.auto_enabled_var).pack(
             side="left", padx=(0, 10)
         )
@@ -5895,13 +5914,13 @@ class App:
         )
 
         hitlist = ttk.LabelFrame(
-            tab, text="爆款参考（王牌官方爆款短剧列表；选剧时优先命中爆款的剧）"
+            tab, text="爆款参考（默认不自动拉取；需要时手动同步即可）"
         )
         hitlist.pack(fill="x", padx=8, pady=4)
         hit_row = ttk.Frame(hitlist)
         hit_row.pack(fill="x", padx=8, pady=(6, 2))
         self.hitlist_enabled_var = tk.BooleanVar(
-            value=bool(self.cfg.get("auto_hitlist_enabled", True))
+            value=bool(self.cfg.get("auto_hitlist_enabled", False))
         )
         ttk.Checkbutton(
             hit_row, text="每 30 分钟自动同步", variable=self.hitlist_enabled_var
@@ -17843,7 +17862,7 @@ class App:
             try:
                 interval_min = max(5, int(float(self.cfg.get("hitlist_interval_min") or 30)))
                 if (
-                    bool(self.cfg.get("auto_hitlist_enabled", True))
+                    bool(self.cfg.get("auto_hitlist_enabled", False))
                     and time.time() - last_try >= interval_min * 60
                 ):
                     last_try = time.time()
@@ -17987,7 +18006,7 @@ class App:
     def _auto_select_trigger(self) -> None:
         if self.role != "pull" or self.busy:
             return
-        if not bool(self.cfg.get("auto_select_enabled", True)):
+        if not bool(self.cfg.get("auto_select_enabled", False)):
             return
         self._run("自动选剧", lambda: self._auto_select_worker(manual=False), save=False)
 
@@ -17995,7 +18014,7 @@ class App:
         time.sleep(15)
         while True:
             try:
-                if bool(self.cfg.get("auto_select_enabled", True)):
+                if bool(self.cfg.get("auto_select_enabled", False)):
                     self.ui(self._auto_select_trigger)
             except Exception as exc:
                 self.log(f"[自动选剧] 调度异常：{exc}")
