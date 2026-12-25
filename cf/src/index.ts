@@ -112,6 +112,7 @@ import {
   viewAccountCredentials,
   viewAccountPlans,
   viewImportAccounts,
+  viewAdminData,
   viewAudit,
   viewDashboard,
   viewDownload,
@@ -501,8 +502,24 @@ app.use("*", async (c, next) => {
   const user = await cookieUser(c);
   if (!user) return c.redirect("/login", 303);
   c.set("user", user);
+  // 财务角色只开放订阅收款确认/开通、财务审计与自身设置页
+  if (user.role === "finance") {
+    const allowed =
+      path.startsWith("/admin/subscriptions") ||
+      path.startsWith("/audit") ||
+      path.startsWith("/settings") ||
+      path === "/download" ||
+      path === "/logout";
+    if (!allowed) return c.redirect("/admin/subscriptions", 303);
+  }
   await next();
 });
+
+const isAdmin = (c: Ctx) => c.get("user").role === "admin";
+const canFinance = (c: Ctx) => {
+  const role = c.get("user").role;
+  return role === "admin" || role === "finance";
+};
 
 /**
  * API 鉴权：用户主 Token（注册机器、素材上传）或机器 Token（发布/上报）。
@@ -4604,8 +4621,16 @@ app.get("/l/:code", async (c) => {
 // ---------------------------------------------------------------- 页面
 app.get("/", async (c) => {
   const user = c.get("user");
+  if (user.role === "admin") return c.redirect("/admin/data", 303);
+  if (user.role === "finance") return c.redirect("/admin/subscriptions", 303);
   await checkOfflineAlerts(c.env, user.id);
   return c.html(await viewDashboard(c.env, user));
+});
+
+/** 管理员全部数据总览（只读跨租户）。 */
+app.get("/admin/data", async (c) => {
+  if (!isAdmin(c)) return c.redirect("/", 303);
+  return c.html(await viewAdminData(c.env, c.get("user"), new URL(c.req.url).searchParams));
 });
 
 app.get("/accounts", async (c) =>
@@ -5353,6 +5378,8 @@ app.post("/login", async (c) => {
     return c.html(viewLogin("邮箱或密码不正确", siteKey), 401);
   }
   setSessionCookie(c, await createSession(user.id, c.env));
+  if (user.role === "finance") return c.redirect("/admin/subscriptions", 303);
+  if (user.role === "admin") return c.redirect("/admin/data", 303);
   return c.redirect("/", 303);
 });
 
@@ -5721,8 +5748,6 @@ app.post("/settings/password", async (c) => {
   return c.redirect("/settings", 303);
 });
 
-const isAdmin = (c: Ctx) => c.get("user").role === "admin";
-
 app.get("/admin/users", async (c) => {
   if (!isAdmin(c)) return c.redirect("/", 303);
   const rows = await c.env.DB.prepare(
@@ -5732,7 +5757,7 @@ app.get("/admin/users", async (c) => {
       " AND o.end_at>datetime('now','+8 hours')) AS has_active_sub" +
       " FROM users u ORDER BY u.id",
   ).all<User & { has_active_sub?: number }>();
-  return c.html(viewUsers(rows.results, c.get("user"), c.env.INVITE_CODE ?? ""));
+  return c.html(viewUsers(rows.results, c.get("user"), c.env.INVITE_CODE ?? "", c.req.query("msg") ?? ""));
 });
 
 app.post("/admin/users", async (c) => {
@@ -5740,13 +5765,13 @@ app.post("/admin/users", async (c) => {
   const f = await formReader(c);
   const email = f("email").trim().toLowerCase();
   const password = f("password");
-  if (!email || password.length < 8) return c.redirect("/admin/users", 303);
+  if (!email || password.length < 8) return c.redirect(backWithMsg("/admin/users", "邮箱或密码不符合要求"), 303);
   const exists = await c.env.DB.prepare("SELECT id FROM users WHERE email=?")
     .bind(email)
     .first<{ id: number }>();
-  if (exists) return c.redirect("/admin/users", 303);
+  if (exists) return c.redirect(backWithMsg("/admin/users", "该邮箱已存在"), 303);
   const roleRaw = f("role").trim();
-  const role = roleRaw === "admin" ? "admin" : roleRaw === "agent" ? "agent" : "user";
+  const role = ["admin", "agent", "finance"].includes(roleRaw) ? roleRaw : "user";
   const created = await c.env.DB.prepare(
     "INSERT INTO users(email,name,role,password_hash,api_token,status,created_at) VALUES(?,?,?,?,?,?,?)",
   )
@@ -5760,8 +5785,30 @@ app.post("/admin/users", async (c) => {
       nowTs(),
     )
     .run();
-  await assignInviteCode(c.env.DB, Number(created.meta.last_row_id));
-  return c.redirect("/admin/users", 303);
+  const newId = Number(created.meta.last_row_id);
+  await assignInviteCode(c.env.DB, newId);
+  await audit(c, "admin_user_create", `user:${newId}`, `${email} role=${role}`);
+  return c.redirect(backWithMsg("/admin/users", "用户已创建"), 303);
+});
+
+app.post("/admin/users/:id/role", async (c) => {
+  if (!isAdmin(c)) return c.redirect("/", 303);
+  const id = Number(c.req.param("id"));
+  const f = await formReader(c);
+  const role = f("role").trim();
+  if (!["user", "agent", "finance", "admin"].includes(role)) {
+    return c.redirect(backWithMsg("/admin/users", "无效角色"), 303);
+  }
+  if (id === c.get("user").id) {
+    return c.redirect(backWithMsg("/admin/users", "不能修改当前登录账号的角色"), 303);
+  }
+  const row = await c.env.DB.prepare("SELECT id,email,role FROM users WHERE id=?")
+    .bind(id)
+    .first<{ id: number; email: string; role: string }>();
+  if (!row) return c.redirect(backWithMsg("/admin/users", "用户不存在"), 303);
+  await c.env.DB.prepare("UPDATE users SET role=? WHERE id=?").bind(role, id).run();
+  await audit(c, "admin_user_role", `user:${id}`, `${row.email}: ${row.role} → ${role}`);
+  return c.redirect(backWithMsg("/admin/users", `已调整 ${row.email} 的角色为 ${role}`), 303);
 });
 
 app.post("/admin/users/:id/toggle", async (c) => {
@@ -5771,9 +5818,11 @@ app.post("/admin/users/:id/toggle", async (c) => {
     .bind(id)
     .first<{ status: string }>();
   if (row && id !== c.get("user").id) {
+    const next = row.status === "active" ? "inactive" : "active";
     await c.env.DB.prepare("UPDATE users SET status=? WHERE id=?")
-      .bind(row.status === "active" ? "inactive" : "active", id)
+      .bind(next, id)
       .run();
+    await audit(c, "admin_user_toggle", `user:${id}`, `${row.status} → ${next}`);
   }
   return c.redirect("/admin/users", 303);
 });
@@ -5787,6 +5836,7 @@ app.post("/admin/users/:id/password", async (c) => {
   await c.env.DB.prepare("UPDATE users SET password_hash=? WHERE id=?")
     .bind(await hashPassword(password), id)
     .run();
+  await audit(c, "admin_user_password", `user:${id}`, "管理员重置用户密码");
   return c.redirect("/admin/users", 303);
 });
 
@@ -6021,18 +6071,25 @@ app.post("/agent/authorize", async (c) => {
 });
 
 app.get("/admin/subscriptions", async (c) => {
-  if (!isAdmin(c)) return c.redirect("/", 303);
+  if (!canFinance(c)) return c.redirect("/", 303);
   const orders = await c.env.DB.prepare(
     "SELECT o.*, u.email AS user_email, u.name AS user_name, ag.email AS agent_email" +
       " FROM subscription_orders o LEFT JOIN users u ON u.id=o.user_id" +
       " LEFT JOIN users ag ON ag.id=o.agent_id" +
       " ORDER BY CASE o.status WHEN 'pending' THEN 0 ELSE 1 END, o.id DESC LIMIT 100",
   ).all<OrderWithUser>();
+  const pendingCount = orders.results.filter((o) => o.status === "pending").length;
+  await audit(
+    c,
+    "finance_orders_view",
+    "subscription_orders",
+    `role=${c.get("user").role} total=${orders.results.length} pending=${pendingCount}`,
+  );
   return c.html(viewAdminSubscriptions(orders.results, c.get("user"), c.req.query("msg") ?? ""));
 });
 
 app.post("/admin/subscriptions/:id/confirm", async (c) => {
-  if (!isAdmin(c)) return c.redirect("/", 303);
+  if (!canFinance(c)) return c.redirect("/", 303);
   const id = Number(c.req.param("id"));
   const f = await formReader(c);
   const note = clipText(f("admin_note"), 200);
@@ -6045,18 +6102,29 @@ app.post("/admin/subscriptions/:id/confirm", async (c) => {
   }
   const now = nowTs();
   const endAt = tsPlusMonths(row.months);
-  await c.env.DB.prepare(
+  const upd = await c.env.DB.prepare(
     "UPDATE subscription_orders SET status='active', admin_note=?, confirmed_at=?, confirmed_by=?," +
       " start_at=?, end_at=? WHERE id=? AND status='pending'",
   )
     .bind(note, now, c.get("user").id, now, endAt, id)
     .run();
-  await audit(c, "subscription_confirm", `order:${row.order_no}`, `user:${row.user_id} total=${row.total_amount}`);
+  if (!upd.meta.changes) {
+    return c.redirect(backWithMsg("/admin/subscriptions", "订单状态已变化，请刷新重试"), 303);
+  }
+  await audit(
+    c,
+    "finance_order_confirm",
+    `order:${row.order_no}`,
+    `role=${c.get("user").role}; user_id=${row.user_id}; amount=${row.total_amount}; months=${row.months};` +
+      ` machines=${row.machines}; cloud_pcs=${row.cloud_pcs}; status=pending->active; start=${now}; end=${endAt}; note=${note}`,
+  );
   return c.redirect(
     backWithMsg(
       "/admin/subscriptions",
       row.cloud_pcs > 0
-        ? "已确认收款并授权生效；该订单含云电脑，请到「云电脑」页登记 IP / 账号 / 密码"
+        ? isAdmin(c)
+          ? "已确认收款并授权生效；该订单含云电脑，请到「云电脑」页登记 IP / 账号 / 密码"
+          : "已确认收款并授权生效；该订单含云电脑，请联系管理员登记 IP / 账号 / 密码"
         : "已确认收款并授权生效",
     ),
     303,
@@ -6064,16 +6132,33 @@ app.post("/admin/subscriptions/:id/confirm", async (c) => {
 });
 
 app.post("/admin/subscriptions/:id/reject", async (c) => {
-  if (!isAdmin(c)) return c.redirect("/", 303);
+  if (!canFinance(c)) return c.redirect("/", 303);
   const id = Number(c.req.param("id"));
   const f = await formReader(c);
   const note = clipText(f("admin_note"), 200);
-  await c.env.DB.prepare(
+  const row = await c.env.DB.prepare("SELECT * FROM subscription_orders WHERE id=?")
+    .bind(id)
+    .first<SubscriptionOrderRow>();
+  if (!row) return c.redirect(backWithMsg("/admin/subscriptions", "订单不存在"), 303);
+  if (row.status !== "pending") {
+    return c.redirect(backWithMsg("/admin/subscriptions", "该订单不是待确认状态"), 303);
+  }
+  const upd = await c.env.DB.prepare(
     "UPDATE subscription_orders SET status='rejected', admin_note=?, confirmed_at=?, confirmed_by=?" +
       " WHERE id=? AND status='pending'",
   )
     .bind(note, nowTs(), c.get("user").id, id)
     .run();
+  if (!upd.meta.changes) {
+    return c.redirect(backWithMsg("/admin/subscriptions", "订单状态已变化，请刷新重试"), 303);
+  }
+  await audit(
+    c,
+    "finance_order_reject",
+    `order:${row.order_no}`,
+    `role=${c.get("user").role}; user_id=${row.user_id}; amount=${row.total_amount}; months=${row.months};` +
+      ` status=pending->rejected; note=${note}`,
+  );
   return c.redirect(backWithMsg("/admin/subscriptions", "已拒绝该订单"), 303);
 });
 

@@ -463,30 +463,47 @@ export function humanSize(n: number): string {
 }
 
 export function page(title: string, active: string, body: string, user?: User | null): string {
-  const nav = NAV.map(
-    ([href, label]) =>
-      `<a class="navlink${href === active ? " active" : ""}" href="${href}">${label}</a>`,
-  ).join("");
-  const roleLinks =
-    user && user.role === "admin"
-      ? '<a class="navlink" href="/admin/users">用户</a>' +
-        '<a class="navlink" href="/admin/subscriptions">订阅订单</a>' +
-        '<a class="navlink" href="/admin/agents">代理商</a>' +
-        '<a class="navlink" href="/admin/cloud-pcs">云电脑</a>' +
+  const isAdmin = user?.role === "admin";
+  const isFinance = user?.role === "finance";
+  const nav = isFinance
+    ? ""
+    : NAV.map(
+        ([href, label]) =>
+          `<a class="navlink${href === active ? " active" : ""}" href="${href}">${label}</a>`,
+      ).join("");
+  const roleLinks = isAdmin
+      ? `<a class="navlink${active === "/admin/data" ? " active" : ""}" href="/admin/data">全部数据</a>` +
+        `<a class="navlink${active === "/admin/users" ? " active" : ""}" href="/admin/users">用户</a>` +
+        `<a class="navlink${active === "/admin/subscriptions" ? " active" : ""}" href="/admin/subscriptions">订阅订单</a>` +
+        `<a class="navlink${active === "/admin/agents" ? " active" : ""}" href="/admin/agents">代理商</a>` +
+        `<a class="navlink${active === "/admin/cloud-pcs" ? " active" : ""}" href="/admin/cloud-pcs">云电脑</a>` +
+        `<a class="navlink${active === "/audit" ? " active" : ""}" href="/audit">操作审计</a>` +
         `<a class="navlink${active === "/recycle-bin" ? " active" : ""}" href="/recycle-bin">回收站</a>`
-      : user && user.role === "agent"
-        ? '<a class="navlink" href="/agent">代理中心</a>'
-        : "";
+      : isFinance
+        ? `<a class="navlink${active === "/admin/subscriptions" ? " active" : ""}" href="/admin/subscriptions">订阅订单</a>` +
+          `<a class="navlink${active === "/audit" ? " active" : ""}" href="/audit">财务审计</a>`
+        : user && user.role === "agent"
+          ? '<a class="navlink" href="/agent">代理中心</a>'
+          : "";
   const account = user
     ? `<div class="acct"><span class="tag">${e(user.name || user.email)}</span>` +
       `<a class="navlink" href="/download">客户端下载</a>` +
-      `<a class="navlink${active === "/subscription" ? " active" : ""}" href="/subscription">订阅授权</a>` +
-      `<a class="navlink${active === "/cloud-pcs" ? " active" : ""}" href="/cloud-pcs">我的云电脑</a>` +
+      (isFinance
+        ? ""
+        : `<a class="navlink${active === "/subscription" ? " active" : ""}" href="/subscription">订阅授权</a>` +
+          `<a class="navlink${active === "/cloud-pcs" ? " active" : ""}" href="/cloud-pcs">我的云电脑</a>`) +
       `<a class="navlink${active === "/settings" ? " active" : ""}" href="/settings">设置</a>` +
       roleLinks +
       '<form method="post" action="/logout" style="display:inline">' +
       '<button class="btn sm" type="submit">退出</button></form></div>'
     : "";
+  const adminHint =
+    isAdmin && active !== "/admin/data" && active !== "/audit" && !active.startsWith("/admin/")
+      ? `<div class="card" style="padding:10px 14px;border-color:#4a3a1c;background:#1a1710;margin-bottom:14px">` +
+        `管理员账号：当前页面仅展示本人名下数据；` +
+        `<a href="/admin/data" style="color:var(--gold);font-weight:600">前往「全部数据」查看所有租户</a>。` +
+        `</div>`
+      : "";
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -502,6 +519,7 @@ export function page(title: string, active: string, body: string, user?: User | 
   ${account}
 </header>
 <main${active === "/" ? ' class="dash-main"' : ""}>
+${adminHint}
 ${body}
 </main>
 <script>${JS}</script>
@@ -3116,6 +3134,7 @@ export function viewRegister(
 /** 用户身份展示：新注册为普通用户，有生效订阅后显示为订阅用户。 */
 function userRoleLabel(role: string, hasActiveSub = false): string {
   if (role === "admin") return "管理员";
+  if (role === "finance") return "财务";
   if (role === "agent") return "代理商";
   return hasActiveSub ? "订阅用户" : "普通用户";
 }
@@ -3330,20 +3349,42 @@ export function viewUsers(
   users: Array<User & { has_active_sub?: number }>,
   me: User,
   inviteCode = "",
+  msg = "",
 ): string {
+  const roleBadge = (u: User & { has_active_sub?: number }): string =>
+    u.role === "admin"
+      ? '<span class="badge published">管理员</span>'
+      : u.role === "finance"
+        ? '<span class="badge draft">财务</span>'
+        : u.role === "agent"
+          ? '<span class="badge draft">代理商</span>'
+          : u.has_active_sub
+            ? '<span class="badge published">订阅用户</span>'
+            : '<span class="badge planned">普通用户</span>';
+  const roleSelect = (u: User, current: string): string =>
+    `<form method="post" action="/admin/users/${u.id}/role" style="display:inline">` +
+    '<select name="role" style="width:96px;display:inline-block">' +
+    [
+      ["user", "普通用户"],
+      ["agent", "代理商"],
+      ["finance", "财务"],
+      ["admin", "管理员"],
+    ]
+      .map(
+        ([val, label]) =>
+          `<option value="${val}"${current === val ? " selected" : ""}>${label}</option>`,
+      )
+      .join("") +
+    "</select> " +
+    '<button class="btn sm" type="submit">保存</button></form>';
   const rows = users
     .map(
       (u) =>
         `<tr><td>${u.id}</td><td><strong>${e(u.name || "-")}</strong>` +
         `<div class="muted mono">${e(u.email)}</div>` +
         `<div class="muted" style="font-size:12px">联系人：${e(u.contact_name || "-")} · 电话：${e(u.contact_phone || "-")} · 联系邮箱：${e(u.contact_email || "-")}</div></td>` +
-        `<td>${u.role === "admin"
-          ? '<span class="badge published">管理员</span>'
-          : u.role === "agent"
-            ? '<span class="badge draft">代理商</span>'
-            : u.has_active_sub
-              ? '<span class="badge published">订阅用户</span>'
-              : '<span class="badge planned">普通用户</span>'}</td>` +
+        `<td>${roleBadge(u)}</td>` +
+        `<td>${u.id === me.id ? '<span class="tag">当前账号</span>' : roleSelect(u, u.role)}</td>` +
         `<td class="mono muted">${e(u.api_token.slice(0, 8))}…${e(u.api_token.slice(-4))}</td>` +
         `<td>${u.status === "active" ? '<span class="badge published">启用</span>' : '<span class="badge failed">停用</span>'}</td>` +
         `<td>${u.id === me.id ? '<span class="tag">当前账号</span>' :
@@ -3356,10 +3397,11 @@ export function viewUsers(
     .join("");
   const body = `
 <h1>用户管理</h1>
-<div class="sub">新用户的数据完全独立：剧、主页、短链、计划、发布包互不可见。</div>
+<div class="sub">新用户的数据完全独立：剧、主页、短链、计划、发布包互不可见。管理员可查看全部租户数据并处理订阅订单；财务角色只能处理订阅收款确认/开通及查看财务审计。</div>
+${msg ? `<div class="card" style="border-color:#2f6f4f"><strong>${e(msg)}</strong></div>` : ""}
 <div class="card nopad">
-<table><thead><tr><th>ID</th><th>用户</th><th>角色</th><th>API Token</th><th>状态</th><th></th><th>重置密码</th></tr></thead>
-<tbody>${rows || '<tr><td colspan="7" class="muted">暂无用户。</td></tr>'}</tbody></table>
+<table><thead><tr><th>ID</th><th>用户</th><th>角色</th><th>调整角色</th><th>API Token</th><th>状态</th><th></th><th>重置密码</th></tr></thead>
+<tbody>${rows || '<tr><td colspan="8" class="muted">暂无用户。</td></tr>'}</tbody></table>
 </div>
 <div class="card">
   <h2>邀请码</h2>
@@ -3378,7 +3420,7 @@ export function viewUsers(
       <div><label>名称</label><input name="name" placeholder="运营 A"></div>
       <div><label>初始密码</label><input name="password" type="password" minlength="8" required></div>
       <div><label>角色</label><select name="role">
-        <option value="user">普通用户</option><option value="agent">代理商</option><option value="admin">管理员</option></select></div>
+        <option value="user">普通用户</option><option value="agent">代理商</option><option value="finance">财务</option><option value="admin">管理员</option></select></div>
     </div>
     <div class="actions"><button class="btn primary" type="submit">创建用户</button>
       <span class="tag">创建后把 API Token 交给对方填进客户端</span></div>
@@ -4972,15 +5014,29 @@ export async function viewAudit(
   params: URLSearchParams,
 ): Promise<string> {
   const q = (params.get("q") ?? "").trim();
-  const where = ["user_id=?"];
-  const binds: unknown[] = [user.id];
-  if (q) {
-    where.push("(action LIKE ? OR target LIKE ? OR detail LIKE ?)");
-    binds.push(`%${q}%`, `%${q}%`, `%${q}%`);
+  const where: string[] = [];
+  const binds: unknown[] = [];
+  let scopeDesc = "记录策略修改、计划模板增删改、账号计划暂停/恢复、手动发布、机器凭证管理等关键操作，最多展示最近 300 条。";
+  let title = "操作审计";
+  if (user.role === "admin") {
+    scopeDesc = "管理员视图：显示全部租户与全部操作人的审计记录（含财务收款确认/拒绝、用户管理、环境迁移等），最多展示最近 300 条。";
+  } else if (user.role === "finance") {
+    title = "财务审计";
+    where.push(
+      "(action LIKE 'finance_%' OR action LIKE 'subscription_%' OR action IN ('agent_grant','agent_authorize','cloud_pc_add','cloud_pc_delete'))",
+    );
+    scopeDesc = "财务视图：显示全部财务相关操作审计记录（收款确认、拒绝、订单、授权与云电脑登记），最多展示最近 300 条。";
+  } else {
+    where.push("user_id=?");
+    binds.push(user.id);
   }
-  const clause = where.join(" AND ");
+  if (q) {
+    where.push("(action LIKE ? OR target LIKE ? OR detail LIKE ? OR actor LIKE ?)");
+    binds.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
+  }
+  const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
   const rows = await env.DB.prepare(
-    `SELECT actor,action,target,detail,ip,created_at FROM audit_logs WHERE ${clause}` +
+    `SELECT actor,action,target,detail,ip,created_at FROM audit_logs ${clause}` +
       " ORDER BY id DESC LIMIT 300",
   )
     .bind(...binds)
@@ -5005,13 +5061,15 @@ export async function viewAudit(
       )
       .join("") || '<tr><td colspan="6" class="muted">还没有审计记录。</td></tr>';
 
+  const backHref = user.role === "finance" ? "/admin/subscriptions" : user.role === "admin" ? "/admin/data" : "/settings";
+  const backLabel = user.role === "finance" ? "返回订阅订单" : user.role === "admin" ? "返回全部数据" : "返回设置";
   const body = `
-<h1>操作审计 <a class="btn sm" href="/settings" style="margin-left:8px;vertical-align:middle">返回设置</a></h1>
-<div class="sub">记录策略修改、计划模板增删改、账号计划暂停/恢复、手动发布、机器凭证管理等关键操作，最多展示最近 300 条。</div>
+<h1>${e(title)} <a class="btn sm" href="${backHref}" style="margin-left:8px;vertical-align:middle">${backLabel}</a></h1>
+<div class="sub">${e(scopeDesc)}</div>
 <div class="card">
   <form method="get" action="/audit">
     <div class="formrow">
-      <div style="grid-column:1/4"><label>关键词</label><input name="q" value="${e(q)}" placeholder="发布 / 模板 / 账号名"></div>
+      <div style="grid-column:1/4"><label>关键词</label><input name="q" value="${e(q)}" placeholder="动作 / 订单号 / 操作人 / 详情"></div>
     </div>
     <div class="actions"><button class="btn primary" type="submit">查询</button>
       <a class="btn" href="/audit">重置</a></div>
@@ -5021,5 +5079,361 @@ export async function viewAudit(
   <table><thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>对象</th><th>详情</th><th>IP</th></tr></thead>
   <tbody>${trs}</tbody></table>
 </div>`;
-  return page("操作审计", "/settings", body, user);
+  return page(title, "/audit", body, user);
+}
+
+// ---------------------------------------------------------------- 管理员全部数据
+export async function viewAdminData(
+  env: Env,
+  me: User,
+  params: URLSearchParams,
+): Promise<string> {
+  const db = env.DB;
+  const tRaw = Number(params.get("tenant") && params.get("tenant") !== "all" ? params.get("tenant") : 0);
+  const tenantId = Number.isFinite(tRaw) && tRaw > 0 ? Math.floor(tRaw) : 0;
+  const tenantBinds = (): Array<string | number> => (tenantId ? [tenantId] : []);
+  const cutoff = new Date(Date.now() - 10 * 60000).toISOString();
+
+  const summary =
+    (await db
+      .prepare(
+        "SELECT" +
+          " (SELECT COUNT(*) FROM users) AS users," +
+          " (SELECT COUNT(*) FROM users WHERE status='active') AS active_users," +
+          " (SELECT COUNT(*) FROM accounts) AS accounts," +
+          " (SELECT COUNT(*) FROM accounts WHERE status='active') AS active_accounts," +
+          " (SELECT COUNT(*) FROM episodes) AS episodes," +
+          " (SELECT COUNT(*) FROM episodes WHERE status='active') AS active_episodes," +
+          " (SELECT COUNT(*) FROM clients) AS clients," +
+          " (SELECT COUNT(*) FROM client_status WHERE updated_at>=?) AS clients_online," +
+          " (SELECT COUNT(*) FROM posts WHERE status='published') AS published_posts," +
+          " (SELECT COUNT(*) FROM posts WHERE status IN ('draft','processing')) AS pending_posts," +
+          " (SELECT COUNT(*) FROM subscription_orders WHERE status='pending') AS pending_orders," +
+          " (SELECT COALESCE(SUM(total_amount),0) FROM subscription_orders WHERE status='active') AS active_amount",
+      )
+      .bind(cutoff)
+      .first<Record<string, number | null>>()) ?? {};
+  const n = (key: string): number => Number(summary[key] ?? 0);
+
+  const tenants = await db
+    .prepare("SELECT id,email,name,role,status FROM users ORDER BY id")
+    .all<{ id: number; email: string; name: string; role: string; status: string }>();
+
+  const userRows = await db
+    .prepare(
+      "SELECT u.id,u.email,u.name,u.role,u.status," +
+        " (SELECT COUNT(*) FROM accounts a WHERE a.user_id=u.id) AS accounts," +
+        " (SELECT COUNT(*) FROM episodes e WHERE e.user_id=u.id) AS episodes," +
+        " (SELECT COUNT(*) FROM clients c WHERE c.user_id=u.id) AS clients," +
+        " (SELECT COUNT(*) FROM posts p WHERE p.user_id=u.id AND p.status='published') AS published," +
+        " (SELECT o.end_at FROM subscription_orders o WHERE o.user_id=u.id AND o.status='active'" +
+        "   ORDER BY o.end_at DESC LIMIT 1) AS sub_end" +
+        " FROM users u ORDER BY u.id",
+    )
+    .all<{
+      id: number;
+      email: string;
+      name: string;
+      role: string;
+      status: string;
+      accounts: number;
+      episodes: number;
+      clients: number;
+      published: number;
+      sub_end: string | null;
+    }>();
+
+  let accountsSql =
+    "SELECT a.id,a.user_id,a.platform,a.name,a.handle,a.page_url,a.status,a.machine," +
+    " a.assigned_machine,a.language,a.created_at,u.email AS user_email" +
+    " FROM accounts a LEFT JOIN users u ON u.id=a.user_id";
+  if (tenantId) accountsSql += " WHERE a.user_id=?";
+  accountsSql += " ORDER BY a.id DESC LIMIT 300";
+  const accounts = await db
+    .prepare(accountsSql)
+    .bind(...tenantBinds())
+    .all<{
+      id: number;
+      user_id: number;
+      platform: string;
+      name: string;
+      handle: string | null;
+      page_url: string | null;
+      status: string;
+      machine: string | null;
+      assigned_machine: string | null;
+      language: string | null;
+      created_at: string;
+      user_email: string | null;
+    }>();
+
+  let episodesSql =
+    "SELECT e.id,e.user_id,e.external_id,e.title,e.language,e.cover_file,e.status," +
+    " COALESCE(e.lead_merged,0) AS lead_merged,e.created_at,u.email AS user_email" +
+    " FROM episodes e LEFT JOIN users u ON u.id=e.user_id";
+  if (tenantId) episodesSql += " WHERE e.user_id=?";
+  episodesSql += " ORDER BY e.id DESC LIMIT 200";
+  const episodes = await db
+    .prepare(episodesSql)
+    .bind(...tenantBinds())
+    .all<{
+      id: number;
+      user_id: number;
+      external_id: string | null;
+      title: string;
+      language: string | null;
+      cover_file: string | null;
+      status: string;
+      lead_merged: number;
+      created_at: string;
+      user_email: string | null;
+    }>();
+
+  let clientsSql =
+    "SELECT c.id,c.user_id,c.machine,c.last_ip,c.last_seen_at,c.pc_type,c.pc_info," +
+    " cs.role AS client_role, cs.version AS version, cs.updated_at AS status_updated_at," +
+    " u.email AS user_email" +
+    " FROM clients c LEFT JOIN users u ON u.id=c.user_id" +
+    " LEFT JOIN client_status cs ON cs.client_id=c.id";
+  if (tenantId) clientsSql += " WHERE c.user_id=?";
+  clientsSql += " ORDER BY c.last_seen_at DESC LIMIT 200";
+  const clients = await db
+    .prepare(clientsSql)
+    .bind(...tenantBinds())
+    .all<{
+      id: number;
+      user_id: number;
+      machine: string;
+      last_ip: string;
+      last_seen_at: string;
+      pc_type: string | null;
+      pc_info: string | null;
+      client_role: string | null;
+      version: string | null;
+      status_updated_at: string | null;
+      user_email: string | null;
+    }>();
+
+  let postsSql =
+    "SELECT p.user_id,u.email AS user_email,COUNT(*) AS total," +
+    " SUM(CASE WHEN p.status='published' THEN 1 ELSE 0 END) AS published," +
+    " SUM(CASE WHEN p.status='draft' THEN 1 ELSE 0 END) AS draft," +
+    " SUM(CASE WHEN p.status='processing' THEN 1 ELSE 0 END) AS processing," +
+    " SUM(CASE WHEN p.status='failed' THEN 1 ELSE 0 END) AS failed" +
+    " FROM posts p LEFT JOIN users u ON u.id=p.user_id";
+  if (tenantId) postsSql += " WHERE p.user_id=?";
+  postsSql += " GROUP BY p.user_id,u.email ORDER BY total DESC LIMIT 100";
+  const postSummary = await db
+    .prepare(postsSql)
+    .bind(...tenantBinds())
+    .all<{
+      user_id: number;
+      user_email: string | null;
+      total: number;
+      published: number;
+      draft: number;
+      processing: number;
+      failed: number;
+    }>();
+
+  let ordersSql =
+    "SELECT o.id,o.order_no,o.user_id,o.machines,o.cloud_pcs,o.months,o.total_amount," +
+    " o.status,o.created_at,o.end_at,o.confirmed_by,u.email AS user_email" +
+    " FROM subscription_orders o LEFT JOIN users u ON u.id=o.user_id";
+  if (tenantId) ordersSql += " WHERE o.user_id=?";
+  ordersSql += " ORDER BY o.id DESC LIMIT 100";
+  const orders = await db
+    .prepare(ordersSql)
+    .bind(...tenantBinds())
+    .all<{
+      id: number;
+      order_no: string;
+      user_id: number;
+      machines: number;
+      cloud_pcs: number;
+      months: number;
+      total_amount: number;
+      status: string;
+      created_at: string;
+      end_at: string;
+      confirmed_by: number;
+      user_email: string | null;
+    }>();
+
+  let auditSql =
+    "SELECT actor,action,target,detail,ip,created_at FROM audit_logs";
+  if (tenantId) auditSql += " WHERE user_id=?";
+  auditSql += " ORDER BY id DESC LIMIT 50";
+  const audits = await db
+    .prepare(auditSql)
+    .bind(...tenantBinds())
+    .all<{
+      actor: string;
+      action: string;
+      target: string;
+      detail: string;
+      ip: string;
+      created_at: string;
+    }>();
+
+  const now = nowTs();
+  const tenantOptions =
+    '<option value="all">全部租户</option>' +
+    tenants.results
+      .map(
+        (t) =>
+          `<option value="${t.id}"${tenantId === t.id ? " selected" : ""}>#${t.id} ${e(t.email)}${t.role !== "user" ? `（${e(userRoleLabel(t.role))}）` : ""}</option>`,
+      )
+      .join("");
+
+  const userTrs =
+    userRows.results
+      .map(
+        (u) =>
+          `<tr><td>${u.id}</td><td><strong>${e(u.name || "-")}</strong><div class="muted mono">${e(u.email)}</div></td>` +
+          `<td>${e(userRoleLabel(u.role))}</td>` +
+          `<td>${u.status === "active" ? '<span class="badge published">启用</span>' : '<span class="badge failed">停用</span>'}</td>` +
+          `<td>${Number(u.accounts) || 0}</td><td>${Number(u.episodes) || 0}</td><td>${Number(u.clients) || 0}</td>` +
+          `<td>${Number(u.published) || 0}</td><td class="mono">${e(u.sub_end ? u.sub_end.slice(0, 19) : "-")}</td></tr>`,
+      )
+      .join("") || '<tr><td colspan="9" class="muted">暂无用户。</td></tr>';
+
+  const accountTrs =
+    accounts.results
+      .map(
+        (a) =>
+          `<tr><td class="mono">#${a.id}</td>` +
+          `<td>${e(a.user_email || `#${a.user_id}`)}<div class="muted">uid ${a.user_id}</div></td>` +
+          `<td>${e(a.platform === "facebook_profile" ? "个人主页" : "公共主页")}</td>` +
+          `<td><strong>${e(a.name || "-")}</strong><div class="muted mono" style="font-size:11px">${e(a.page_url || "")}</div></td>` +
+          `<td>${e(a.status || "-")}</td>` +
+          `<td class="mono">${e((a.platform === "facebook_profile" ? a.assigned_machine || a.machine : a.machine) || "-")}</td>` +
+          `<td>${e(a.language || "-")}</td><td class="mono">${e(fmtOrDash(a.created_at))}</td></tr>`,
+      )
+      .join("") || '<tr><td colspan="8" class="muted">暂无主页账号。</td></tr>';
+
+  const episodeTrs =
+    episodes.results
+      .map(
+        (ep) =>
+          `<tr><td class="mono">#${ep.id}</td>` +
+          `<td>${e(ep.user_email || `#${ep.user_id}`)}</td>` +
+          `<td class="mono">${e(ep.external_id || "-")}</td>` +
+          `<td><strong>${e(ep.title || "-")}</strong><div class="muted">${e(ep.language || "未分类")}</div></td>` +
+          `<td>${ep.cover_file ? '<span class="badge published">有封面</span>' : '<span class="badge failed">缺封面</span>'}` +
+          ` ${Number(ep.lead_merged) ? '<span class="badge published">首帧已合并</span>' : '<span class="badge planned">未合并</span>'}</td>` +
+          `<td>${e(ep.status || "-")}</td><td class="mono">${e(fmtOrDash(ep.created_at))}</td></tr>`,
+      )
+      .join("") || '<tr><td colspan="7" class="muted">暂无剧集。</td></tr>';
+
+  const clientTrs =
+    clients.results
+      .map(
+        (c) =>
+          `<tr><td class="mono">#${c.id}</td>` +
+          `<td>${e(c.user_email || `#${c.user_id}`)}</td>` +
+          `<td class="mono">${e(c.machine)}</td>` +
+          `<td>${e(c.client_role || "-")} ${e(c.version || "")}</td>` +
+          `<td>${e(pcTypeLabel(c.pc_type))}<div class="muted" style="font-size:11px">${e(c.pc_info || "-")}</div></td>` +
+          `<td class="mono">${e(c.last_ip || "-")}</td>` +
+          `<td class="mono">${e(fmtOrDash(c.last_seen_at))}</td></tr>`,
+      )
+      .join("") || '<tr><td colspan="7" class="muted">暂无客户端机器。</td></tr>';
+
+  const postTrs =
+    postSummary.results
+      .map(
+        (p) =>
+          `<tr><td>${e(p.user_email || `#${p.user_id}`)}</td>` +
+          `<td>${Number(p.total) || 0}</td><td>${Number(p.published) || 0}</td>` +
+          `<td>${Number(p.draft) || 0}</td><td>${Number(p.processing) || 0}</td>` +
+          `<td>${Number(p.failed) || 0}</td></tr>`,
+      )
+      .join("") || '<tr><td colspan="6" class="muted">暂无发布任务。</td></tr>';
+
+  const orderTrs =
+    orders.results
+      .map(
+        (o) =>
+          `<tr><td class="mono">${e(o.order_no)}</td><td>${e(o.user_email || `#${o.user_id}`)}</td>` +
+          `<td>${o.machines} 台 / ${o.cloud_pcs} 云电脑 / ${o.months} 月</td>` +
+          `<td><strong>${moneyText(o.total_amount)}</strong></td>` +
+          `<td>${orderStatusLabel(displayOrderStatus(o, now))}</td>` +
+          `<td class="mono">${e(o.end_at ? o.end_at.slice(0, 10) : "-")}</td>` +
+          `<td class="mono">${e(fmtOrDash(o.created_at))}</td></tr>`,
+      )
+      .join("") || '<tr><td colspan="7" class="muted">暂无订阅订单。</td></tr>';
+
+  const auditTrs =
+    audits.results
+      .map(
+        (r) =>
+          `<tr><td class="mono">${e(fmtOrDash(r.created_at.replace("T", " ").slice(0, 19)))}</td>` +
+          `<td>${e(r.actor || "-")}</td><td><strong>${e(r.action)}</strong></td>` +
+          `<td class="mono">${e(r.target || "-")}</td><td class="muted">${e(r.detail || "-")}</td></tr>`,
+      )
+      .join("") || '<tr><td colspan="5" class="muted">暂无审计记录。</td></tr>';
+
+  const scopeLabel = tenantId ? `租户 #${tenantId}` : "全部租户";
+  const body = `
+<h1>全部数据</h1>
+<div class="sub">管理员全局视图：查看所有租户的用户、主页、剧集、客户端机器、发布任务、订阅订单与审计日志。当前范围：<b>${e(scopeLabel)}</b>。本页为只读聚览，具体操作请进入对应的管理页面。</div>
+<div class="card">
+  <form method="get" action="/admin/data">
+    <div class="formrow">
+      <div><label>租户范围</label><select name="tenant">${tenantOptions}</select></div>
+    </div>
+    <div class="actions"><button class="btn primary" type="submit">筛选</button>
+      <a class="btn" href="/admin/data">查看全部</a>
+      <a class="btn" href="/admin/users">用户管理</a>
+      <a class="btn" href="/admin/subscriptions">订阅订单</a>
+      <a class="btn" href="/audit">操作审计</a></div>
+  </form>
+</div>
+<div class="kpis">
+  <div class="kpi"><div class="label">用户</div><div class="val">${n("users")}</div><div class="hint">启用 ${n("active_users")} 个</div></div>
+  <div class="kpi gold"><div class="label">主页账号</div><div class="val">${n("active_accounts")}</div><div class="hint">共 ${n("accounts")} 个</div></div>
+  <div class="kpi green"><div class="label">剧集</div><div class="val">${n("active_episodes")}</div><div class="hint">共 ${n("episodes")} 部</div></div>
+  <div class="kpi"><div class="label">客户端机器</div><div class="val">${n("clients_online")}</div><div class="hint">10 分钟内在线 / 共 ${n("clients")} 台</div></div>
+  <div class="kpi"><div class="label">已发布帖子</div><div class="val">${n("published_posts")}</div><div class="hint">待发/进行中 ${n("pending_posts")} 条</div></div>
+  <div class="kpi gold"><div class="label">待确认订单</div><div class="val">${n("pending_orders")}</div><div class="hint"><a href="/admin/subscriptions" style="color:var(--gold)">去处理 →</a></div></div>
+  <div class="kpi green"><div class="label">生效订阅金额</div><div class="val">${e(moneyText(n("active_amount")))}</div><div class="hint">已确认收款订单合计</div></div>
+  <div class="kpi"><div class="label">审计记录</div><div class="val">${audits.results.length}</div><div class="hint"><a href="/audit" style="color:var(--gold)">查看全部 →</a></div></div>
+</div>
+<div class="card nopad">
+  <h2 style="padding:12px 12px 0">租户汇总</h2>
+  <table><thead><tr><th>ID</th><th>用户</th><th>角色</th><th>状态</th><th>主页</th><th>剧集</th><th>机器</th><th>已发布</th><th>订阅到期</th></tr></thead>
+  <tbody>${userTrs}</tbody></table>
+</div>
+<div class="card nopad">
+  <h2 style="padding:12px 12px 0">全部主页账号（最多 300 条）</h2>
+  <table><thead><tr><th>ID</th><th>归属用户</th><th>平台</th><th>名称 / 链接</th><th>状态</th><th>机器</th><th>语言</th><th>创建时间</th></tr></thead>
+  <tbody>${accountTrs}</tbody></table>
+</div>
+<div class="card nopad">
+  <h2 style="padding:12px 12px 0">全部剧集（最多 200 条）</h2>
+  <table><thead><tr><th>ID</th><th>归属用户</th><th>外部 ID</th><th>标题 / 语言</th><th>素材状态</th><th>状态</th><th>创建时间</th></tr></thead>
+  <tbody>${episodeTrs}</tbody></table>
+</div>
+<div class="card nopad">
+  <h2 style="padding:12px 12px 0">全部客户端机器（最多 200 台）</h2>
+  <table><thead><tr><th>ID</th><th>归属用户</th><th>机器名</th><th>程序 / 版本</th><th>电脑类型 / 配置</th><th>最近 IP</th><th>最近在线</th></tr></thead>
+  <tbody>${clientTrs}</tbody></table>
+</div>
+<div class="card nopad">
+  <h2 style="padding:12px 12px 0">发布任务汇总</h2>
+  <table><thead><tr><th>归属用户</th><th>总任务</th><th>已发布</th><th>待发布</th><th>进行中</th><th>失败</th></tr></thead>
+  <tbody>${postTrs}</tbody></table>
+</div>
+<div class="card nopad">
+  <h2 style="padding:12px 12px 0">全部订阅订单（最近 100 条）</h2>
+  <table><thead><tr><th>订单号</th><th>客户</th><th>授权内容</th><th>金额</th><th>状态</th><th>到期</th><th>创建时间</th></tr></thead>
+  <tbody>${orderTrs}</tbody></table>
+</div>
+<div class="card nopad">
+  <h2 style="padding:12px 12px 0">最近审计日志（最近 50 条）</h2>
+  <table><thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>对象</th><th>详情</th></tr></thead>
+  <tbody>${auditTrs}</tbody></table>
+</div>`;
+  return page("全部数据", "/admin/data", body, me);
 }
