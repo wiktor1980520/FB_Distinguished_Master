@@ -251,8 +251,8 @@ if (location.hash === '#package') {
   var zoom = parseFloat(localStorage.getItem(ZKEY) || '1');
   if (LEVELS.indexOf(zoom) < 0) zoom = 1;
   var on = localStorage.getItem(KEY) !== '0';
-  var total = 180;
-  var left = 180;
+  var total = 600;
+  var left = 600;
   function bar() { return document.querySelector('[data-autorefresh]'); }
   function applyZoom() {
     var m = document.querySelector('main');
@@ -301,7 +301,7 @@ if (location.hash === '#package') {
   function bind() {
     var b = bar();
     if (!b) return;
-    total = parseInt(b.getAttribute('data-autorefresh'), 10) || 180;
+    total = parseInt(b.getAttribute('data-autorefresh'), 10) || 600;
     var toggle = b.querySelector('[data-af-toggle]');
     var fsBtn = b.querySelector('[data-fs]');
     if (toggle) toggle.onclick = function () {
@@ -788,8 +788,8 @@ main.dash-main [style*="font-size:12px"]{font-size:15px!important}
 <div class="dash-top">
   <h1>运营看板</h1>
   <div class="sub">多剧分发 · 短链按「主页 × 剧」归因 · 数值颜色：白=常规 金=待处理 绿=正常 红=异常</div>
-  <div class="livebar" data-autorefresh="180">
-    <span class="tag" data-af-label>180 秒后自动刷新</span>
+  <div class="livebar" data-autorefresh="600">
+    <span class="tag" data-af-label>600 秒后自动刷新</span>
     <button class="btn sm" type="button" data-af-toggle>暂停刷新</button>
     <button class="btn sm" type="button" data-fs>全屏查看</button>
     <span style="display:inline-flex;gap:6px;align-items:center">
@@ -3754,7 +3754,7 @@ export function viewManual(user: User): string {
       <ul>
         <li>短链使用 <span class="mono">/l/&lt;code&gt;</span> 形式，访问后 302 跳转并记录地区、城市、节点、User-Agent 与来源页。</li>
         <li>看板核心指标：今日点击、累计点击、已发布内容、发布计划概览（待生成/已生成/待发布/已发布/失败）与在线客户端；并分账号、分剧集展示发布量与点击。</li>
-        <li>看板支持 180 秒自动刷新（可暂停）、全屏查看与字号缩放；账号/待发/今日已发/失败由服务端统计，版本与在线状态来自客户端上报。</li>
+        <li>看板支持 600 秒（10 分钟）自动刷新（可暂停）、全屏查看与字号缩放；账号/待发/今日已发/失败由服务端统计，版本与在线状态来自客户端上报。</li>
         <li>短链按「主页 × 剧」归因，是判断素材质量与账号效率的主要依据。</li>
         <li>投放时建议把短链放在主页简介、置顶评论与视频描述中，保持每条内容对应正确短链。</li>
       </ul>
