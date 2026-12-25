@@ -77,7 +77,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-25.51"
+CLIENT_VERSION = "2026-12-25.52"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -4429,6 +4429,12 @@ _FB_UI_NOISE_NAME_RE = re.compile(
     r"通知設定|通知设置|searched notifications|notification settings",
     re.I,
 )
+# FB 临时限制/风控拦截页标题，不能当主页名称，也不能覆盖已有真实名称
+_FB_BLOCKED_NAME_RE = re.compile(
+    r"temporarily\s+blocked|going\s+too\s+fast|misusing\s+this\s+feature|"
+    r"暂时.{0,4}(?:封锁|封禁|屏蔽|限制)|臨時限制|临时限制",
+    re.I,
+)
 
 
 def _is_bogus_fb_name(name: str) -> bool:
@@ -4444,6 +4450,8 @@ def _is_bogus_fb_name(name: str) -> bool:
     if _FB_UI_HEADING_RE.match(text):
         return True
     if _FB_UI_NOISE_NAME_RE.search(text):
+        return True
+    if _FB_BLOCKED_NAME_RE.search(text):
         return True
     return text in BOGUS_FB_NAMES or text.startswith("管理") or text.endswith("專頁")
 
@@ -10443,6 +10451,11 @@ class App:
         except Exception as exc:
             raise RuntimeError(f"打开主页资料页失败：{exc}")
         page.wait_for_timeout(2200)
+        block_problem = self._fb_block_problem(page)
+        if block_problem:
+            raise RuntimeError(
+                f"FB 主页被临时限制（Temporarily Blocked）：{block_problem[:100]}"
+            )
         if self._fb_auth_problem(page):
             raise RuntimeError("主页登录失效，无法打开 Meta Business Suite")
         self._mbs_accept_cookies(page)
@@ -10579,6 +10592,11 @@ class App:
                 continue
             page.wait_for_timeout(2600)
             self._mbs_dismiss_overlays(page)
+            block_problem = self._fb_block_problem(page)
+            if block_problem:
+                raise RuntimeError(
+                    f"FB 主页被临时限制（Temporarily Blocked）：{block_problem[:100]}"
+                )
             try:
                 body = page.inner_text("body") or ""
             except Exception:
@@ -11338,6 +11356,8 @@ class App:
             try:
                 opened = self._mbs_open_composer(ctx, mbs_page, asset_id, log)
             except Exception as exc:
+                if "被临时限制" in str(exc):
+                    raise
                 log(f"[批量] 已缓存的 MBS 资产 ID 不可用，重新解析：{exc}")
                 opened = False
         if not opened:
@@ -15939,6 +15959,29 @@ class App:
                 continue
         return dialog_has_page()
 
+    def _fb_block_problem(self, page) -> str:
+        """识别 Facebook 主页/个人号被临时限制的拦截页（You're Temporarily Blocked）。"""
+        try:
+            text = re.sub(r"\s+", " ", page.inner_text("body") or "").strip()
+        except Exception:
+            text = ""
+        low = text.lower()
+        markers = (
+            "temporarily blocked",
+            "you're temporarily blocked",
+            "you’re temporarily blocked",
+            "going too fast",
+            "misusing this feature",
+            "你已被暫時封鎖",
+            "你已被暂时封锁",
+            "暂时被屏蔽",
+            "暂时被封禁",
+            "临时限制",
+        )
+        if any(m in low for m in markers):
+            return text[:140]
+        return ""
+
     def _fb_auth_problem(self, page) -> str:
         """识别浏览器环境是否掉登录/被风控跳转到登录或扫码验证页。"""
         try:
@@ -17252,6 +17295,12 @@ class App:
         page.goto(fb_english_url(target), wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(2500)
 
+        block_problem = self._fb_block_problem(page)
+        if block_problem:
+            self.log(f"[FB] 检测到主页被临时限制：{block_problem[:90]}")
+            raise RuntimeError(
+                f"FB 主页被临时限制（Temporarily Blocked）：{block_problem[:100]}"
+            )
         composer = self._wait_composer(page, 20000)
         if composer is None:
             # 绝不改发到 facebook.com 首页：那里是个人号身份，会发错账号
@@ -17261,6 +17310,11 @@ class App:
             except Exception:
                 pass
             self.log(f"[FB] 未找到主页发布框 · 页面文案样本：{sample}")
+            block_problem = self._fb_block_problem(page)
+            if block_problem:
+                raise RuntimeError(
+                    f"FB 主页被临时限制（Temporarily Blocked）：{block_problem[:100]}"
+                )
             auth_problem = self._fb_auth_problem(page)
             if auth_problem:
                 raise RuntimeError(

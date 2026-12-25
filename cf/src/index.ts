@@ -471,6 +471,8 @@ const FB_TITLE_BADGE = /^\s*\(\d+\+?\)\s*/;
 const FB_GENERIC_NAME = /^facebook(\s*[-–—|｜].*)?$/i;
 // 顶部导航/无障碍通知文案（如 Unread notifications on other profiles）不能当主页名称
 const FB_UI_NOISE_NAME = /^(?:unread\s+|new\s+|other\s+)?notifications?\b|notifications?\s+on\s+other\s+profiles|未讀通知|未读通知|新通知|通知設定|通知设置/i;
+// FB 临时限制/风控拦截页的标题，绝不能当主页名称或覆盖已有真实名称
+const FB_BLOCKED_NAME_RE = /temporarily\s+blocked|going\s+too\s+fast|misusing\s+this\s+feature|暂时.{0,4}(?:封锁|封禁|屏蔽|限制)|臨時限制|临时限制/i;
 const FB_AVATAR_SUFFIX = /\s*(?:(?:的)|['’]s)?\s*(?:大頭貼照|大頭貼|頭像|头像|相片|個人大頭貼|profile picture|profile photo)\s*$/i;
 /** 头像/相册类链接不是公共主页，登记时直接跳过。 */
 const FB_AVATAR_URL = /\/photos?\/|photo\.php|[?&]sk=photos?\b|\/media\/|\/picture\//i;
@@ -501,6 +503,7 @@ function cleanFbAccountName(raw: string): string {
     FB_BOGUS_NAMES.has(low) ||
     FB_GENERIC_NAME.test(text) ||
     FB_UI_NOISE_NAME.test(text) ||
+    FB_BLOCKED_NAME_RE.test(text) ||
     isPlaceholderPageName(text) ||
     text.startsWith("管理") ||
     text.endsWith("專頁")
@@ -990,7 +993,7 @@ app.post("/api/accounts/upsert", async (c) => {
     const existingName = (existing.name ?? "").trim();
     const existingHasRealName = Boolean(cleanFbAccountName(existingName));
     const keepExistingName =
-      (!name && Boolean(existingName)) ||
+      (!name && existingHasRealName) ||
       (platform === "facebook_profile" && existing.platform !== "facebook_profile" && existingHasRealName);
     const nextName = keepExistingName ? existingName : (name || existingName);
     await db
@@ -1304,6 +1307,10 @@ const AUTH_ERROR_KINDS = new Set([
   "manual",
 ]);
 const isAuthFailureText = (text: string): boolean => Boolean(text) && AUTH_FAIL_RE.test(text);
+// 发布时命中 FB 临时限制/风控提示：与登录失效一样转人工处理，停止继续下发任务
+const BLOCK_FAIL_RE =
+  /temporarily\s+blocked|going\s+too\s+fast|misusing\s+this\s+feature|被临时限制|临时限制|暂时.{0,4}(?:封锁|封禁|屏蔽|限制)|风控限制/i;
+const isBlockFailureText = (text: string): boolean => Boolean(text) && BLOCK_FAIL_RE.test(text);
 
 /**
  * 客户端领取服务端导入的 FB 账号：只取分配给本机或未分配的待下发账号，
@@ -2577,20 +2584,32 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
     .prepare("UPDATE posts SET status='failed', error=?, lease_until=? WHERE user_id=? AND id=?")
     .bind(message, tsPlusMinutes(15), user.id, id)
     .run();
-  if (post && isAuthFailureText(message)) {
-    // 发布时检测到登录失效/风控验证：账号转待人工处理，停止继续下发任务
+  const authFailed = Boolean(post) && isAuthFailureText(message);
+  const blockFailed = Boolean(post) && isBlockFailureText(message);
+  if (post && (authFailed || blockFailed)) {
+    // 发布时检测到登录失效/风控限制：账号转待人工处理，停止继续下发任务
+    const note = blockFailed
+      ? "FB 主页被临时限制/风控拦截，需人工处理"
+      : "发布时检测到登录异常，需人工处理";
     await db
       .prepare(
-        "UPDATE accounts SET status='manual', last_error=?, manual_note=? WHERE user_id=? AND id=?",
+        "UPDATE accounts SET status='manual', last_error=?, manual_note=?, paused_until=''" +
+          " WHERE user_id=? AND id=?",
       )
-      .bind(message, "发布时检测到登录异常，需人工处理", user.id, post.account_id)
+      .bind(message, note, user.id, post.account_id)
       .run();
-    await audit(c, "account_manual", `account:${post.account_id}`, message);
+    await audit(
+      c,
+      blockFailed ? "account_blocked" : "account_manual",
+      `account:${post.account_id}`,
+      message,
+    );
     await sendAlert(
       c.env,
       user.id,
       "fail",
-      `【账号待人工处理】账号 #${post.account_id} 发布失败并检测到登录异常：${message}`,
+      `【${blockFailed ? "主页被临时限制" : "账号待人工处理"}】账号 #${post.account_id}` +
+        ` 发布失败并检测到${blockFailed ? " FB 临时限制/风控" : "登录异常"}：${message}`,
     );
     return c.json({ ok: true, manual: true });
   }
