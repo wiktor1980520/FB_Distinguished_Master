@@ -848,17 +848,26 @@ app.get("/api/assets/stat", async (c) => {
  */
 app.get("/api/assets/lead-pending", async (c) => {
   const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 10) || 10, 50));
+  // 兼容旧数据：lead_merged=1 且没有任何逐文件标记的剧集视为整剧已处理（早期的整剧标记）
   const rows = await c.env.DB.prepare(
     "SELECT * FROM episodes e WHERE e.status='active' AND COALESCE(e.cover_file,'')<>''" +
-      " AND COALESCE(e.lead_merged,0)=0 ORDER BY e.id DESC LIMIT ?",
-  )
-    .bind(limit)
-    .all<Episode>();
+      " AND (COALESCE(e.lead_merged,0)=0 OR EXISTS (SELECT 1 FROM episode_lead_files m WHERE m.episode_id=e.id))" +
+      " ORDER BY e.id DESC",
+  ).all<Episode>();
   const origin = originOf(c);
   const items: Array<Record<string, unknown>> = [];
   for (const ep of rows.results) {
     const files = await episodeVideoFiles(c.env.ASSETS, ep);
     if (!files.length) continue;
+    const marks = await c.env.DB.prepare(
+      "SELECT file_name FROM episode_lead_files WHERE episode_id=?",
+    )
+      .bind(ep.id)
+      .all<{ file_name: string }>();
+    const marked = new Set(marks.results.map((m) => m.file_name));
+    if (marked.size === 0 && Number((ep as unknown as { lead_merged?: number }).lead_merged || 0) === 1) continue;
+    const unmarked = files.filter((f) => !marked.has(f));
+    if (!unmarked.length) continue;
     const prefix = episodeAssetPrefix(ep);
     items.push({
       id: ep.id,
@@ -866,12 +875,13 @@ app.get("/api/assets/lead-pending", async (c) => {
       title: ep.title,
       cover_file: ep.cover_file,
       cover_url: assetPublicUrl(origin, prefix, ep.cover_file || ""),
-      videos: files.map((name) => ({
+      videos: unmarked.map((name) => ({
         name,
         url: assetPublicUrl(origin, prefix, name),
         part: Number(/\d+/.exec(name)?.[0] ?? 0) || 1,
       })),
     });
+    if (items.length >= limit) break;
   }
   return c.json({ ok: true, items });
 });
@@ -958,6 +968,12 @@ app.post("/api/assets/upload", async (c) => {
     }
   }
   if (leadMerged && ep && isVideo(name)) {
+    await c.env.DB.prepare(
+      "INSERT INTO episode_lead_files(episode_id,file_name,merged_at) VALUES(?,?,?)" +
+        " ON CONFLICT(episode_id,file_name) DO UPDATE SET merged_at=excluded.merged_at",
+    )
+      .bind(ep.id, name, nowTs())
+      .run();
     await c.env.DB.prepare("UPDATE episodes SET lead_merged=1 WHERE id=?").bind(ep.id).run();
     updated = true;
   }
