@@ -843,6 +843,40 @@ app.get("/api/assets/stat", async (c) => {
 });
 
 /**
+ * 历史剧集首帧补合并队列：返回有封面、尚未合并封面首帧的活跃剧集及其视频地址。
+ * 客户端拉取后本地合并首帧并重新上传（上传接口带 lead=1 标记完成）。
+ */
+app.get("/api/assets/lead-pending", async (c) => {
+  const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 10) || 10, 50));
+  const rows = await c.env.DB.prepare(
+    "SELECT * FROM episodes e WHERE e.status='active' AND COALESCE(e.cover_file,'')<>''" +
+      " AND COALESCE(e.lead_merged,0)=0 ORDER BY e.id DESC LIMIT ?",
+  )
+    .bind(limit)
+    .all<Episode>();
+  const origin = originOf(c);
+  const items: Array<Record<string, unknown>> = [];
+  for (const ep of rows.results) {
+    const files = await episodeVideoFiles(c.env.ASSETS, ep);
+    if (!files.length) continue;
+    const prefix = episodeAssetPrefix(ep);
+    items.push({
+      id: ep.id,
+      external_id: ep.external_id,
+      title: ep.title,
+      cover_file: ep.cover_file,
+      cover_url: assetPublicUrl(origin, prefix, ep.cover_file || ""),
+      videos: files.map((name) => ({
+        name,
+        url: assetPublicUrl(origin, prefix, name),
+        part: Number(/\d+/.exec(name)?.[0] ?? 0) || 1,
+      })),
+    });
+  }
+  return c.json({ ok: true, items });
+});
+
+/**
  * 桌面客户端上传单个素材：原始字节 + 查询参数。
  * POST /api/assets/upload?drama=462421&name=cover.jpg&primary=1&title=..&upstream=..&share=57.6&promo=..
  * Header: X-Api-Token（兼容 X-Upload-Token）
@@ -855,6 +889,7 @@ app.post("/api/assets/upload", async (c) => {
   const name = (c.req.query("name") ?? "").trim();
   const primary = c.req.query("primary") === "1";
   const reuse = c.req.query("reuse") === "1";
+  const leadMerged = c.req.query("lead") === "1";
   if (!drama || !name) return c.json({ error: "缺少 drama 或 name 参数" }, 400);
   if (/[\\/]/.test(name) || name.includes("..") || /[\\/]/.test(drama) || drama.includes("..")) {
     return c.json({ error: "文件名或剧 ID 非法" }, 400);
@@ -921,6 +956,10 @@ app.post("/api/assets/upload", async (c) => {
       await db.prepare("UPDATE episodes SET video_file=? WHERE id=?").bind(name, ep.id).run();
       updated = true;
     }
+  }
+  if (leadMerged && ep && isVideo(name)) {
+    await c.env.DB.prepare("UPDATE episodes SET lead_merged=1 WHERE id=?").bind(ep.id).run();
+    updated = true;
   }
 
   return c.json({

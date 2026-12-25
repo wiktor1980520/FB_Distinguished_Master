@@ -79,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-25.61"
+CLIENT_VERSION = "2026-12-25.62"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
@@ -409,9 +409,9 @@ def make_reel_cover_with_ep_label(cover_path: Path, part: int,
 def make_reel_lead_image(cover_path: Path, part: int,
                          out_path: Path | None = None,
                          size: tuple[int, int] = (1080, 1920)) -> Path | None:
-    """把封面 + EPxx 标识排成统一 9:16 首帧图：模糊放大背景 + 居中封面卡片。"""
+    """封面居中裁切铺满 9:16 全屏，重绘 EPxx 标识到安全区（无模糊、无黑边）。"""
     try:
-        from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
+        from PIL import Image, ImageDraw, ImageOps
     except Exception:
         return None
     src = Path(cover_path)
@@ -425,43 +425,57 @@ def make_reel_lead_image(cover_path: Path, part: int,
     except OSError:
         pass
     try:
-        labelled = make_reel_cover_with_ep_label(src, num)
-        fg_path = Path(labelled) if labelled and Path(labelled).is_file() else src
         with Image.open(src) as raw:
             raw_img = raw.convert("RGB")
-        try:
-            with Image.open(fg_path) as fg_src:
-                fg_img = fg_src.convert("RGB")
-        except Exception:
-            fg_img = raw_img
         W, H = int(size[0]), int(size[1])
         resample = getattr(Image, "Resampling", Image).LANCZOS
-        bg = ImageOps.fit(raw_img, (W, H), method=resample)
-        bg = bg.filter(ImageFilter.GaussianBlur(radius=max(16, W // 42)))
-        bg = ImageEnhance.Brightness(bg).enhance(0.52)
-        canvas = bg.convert("RGBA")
-        fg = ImageOps.contain(fg_img, (int(W * 0.90), int(H * 0.78)), method=resample)
-        x = (W - fg.width) // 2
-        y = (H - fg.height) // 2
-        radius = max(18, int(W * 0.026))
-        shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        sd = ImageDraw.Draw(shadow)
-        pad = max(8, int(W * 0.014))
-        sd.rounded_rectangle(
-            [x - pad, y + pad, x + fg.width + pad, y + fg.height + pad * 2],
+        # 3:4 封面居中裁切铺满 9:16 全屏，不留黑边、不做模糊
+        canvas = ImageOps.fit(raw_img, (W, H), method=resample, centering=(0.5, 0.5)).convert("RGBA")
+        label = f"EP{num:02d}"
+        font_size = max(28, int(min(W, H) * 0.085))
+        font = _reel_cover_font(font_size)
+        if font is None:
+            return None
+        probe = ImageDraw.Draw(canvas)
+        bbox = probe.textbbox((0, 0), label, font=font)
+        tw, th = max(1, bbox[2] - bbox[0]), max(1, bbox[3] - bbox[1])
+        pad_x = max(12, int(font_size * 0.36))
+        pad_y = max(10, int(font_size * 0.2))
+        badge_w = tw + pad_x * 2
+        badge_h = th + pad_y * 2
+        # 竖版 9:16 在 Reels 主页宫格会裁成中间正方形，标识放在正方形左上安全区
+        safe_top = max(0, (H - W) // 2) if H > W else 0
+        x = max(12, int(W * 0.045))
+        y = safe_top + max(10, int(W * 0.025))
+        if y + badge_h > H - 12:
+            y = max(12, H - badge_h - max(12, int(H * 0.04)))
+        radius = max(8, int(font_size * 0.34))
+        layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(layer)
+        border = max(2, int(font_size * 0.045))
+        draw.rounded_rectangle(
+            [x, y, x + badge_w, y + badge_h],
             radius=radius,
-            fill=(0, 0, 0, 170),
+            fill=(8, 10, 16, 214),
+            outline=(255, 255, 255, 235),
+            width=border,
         )
-        shadow = shadow.filter(ImageFilter.GaussianBlur(radius=max(10, W // 70)))
-        canvas = Image.alpha_composite(canvas, shadow)
-        mask = Image.new("L", (fg.width, fg.height), 0)
-        ImageDraw.Draw(mask).rounded_rectangle(
-            [0, 0, fg.width - 1, fg.height - 1], radius=radius, fill=255
+        accent_w = max(4, int(font_size * 0.11))
+        draw.rounded_rectangle(
+            [x + border, y + border, x + border + accent_w, y + badge_h - border],
+            radius=max(2, accent_w // 2),
+            fill=(255, 196, 46, 235),
         )
-        canvas.paste(fg, (x, y), mask)
+        draw.text(
+            (x + pad_x - bbox[0] + accent_w // 2, y + pad_y - bbox[1]),
+            label,
+            font=font,
+            fill=(255, 255, 255, 255),
+        )
+        out = Image.alpha_composite(canvas, layer).convert("RGB")
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f"{target.stem}.part{target.suffix}")
-        canvas.convert("RGB").save(tmp, "JPEG", quality=92, optimize=True)
+        out.save(tmp, "JPEG", quality=93, optimize=True)
         tmp.replace(target)
         return target
     except Exception:
@@ -616,7 +630,7 @@ def prepend_cover_first_frame(video_path: Path, lead_image: Path,
         "-i", str(video),
         "-filter_complex", filter_complex,
         "-map", "[v]", "-map", "1:a?",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
         "-c:a", "copy", "-movflags", "+faststart", str(tmp),
     ]
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -7002,15 +7016,22 @@ class App:
             return False
 
     def _upload_file(self, drama: str, path: Path, kind: str, sort: int,
-                     meta: dict, with_meta: bool) -> tuple[bool, str]:
+                     meta: dict, with_meta: bool,
+                     upload_name: str | None = None,
+                     extra_params: dict | None = None) -> tuple[bool, str]:
+        server_name = upload_name or path.name
         size = path.stat().st_size
         if size > 95 * 1024 * 1024:
             return False, "文件超过 95MB，请手动压缩后上传"
         self._last_upload_reused = False
         primary = "1" if (kind == "image" or sort == 1) else "0"
-        params = {"drama": drama, "name": path.name, "primary": primary}
+        params = {"drama": drama, "name": server_name, "primary": primary}
         if kind == "episode" and sort > 0:
             params["part"] = str(sort)
+        if extra_params:
+            for key, val in extra_params.items():
+                if val not in (None, ""):
+                    params[str(key)] = str(val)
         if with_meta:
             for key in ("title", "upstream", "language", "share", "promo", "app", "copy"):
                 if meta.get(key) not in (None, ""):
@@ -7021,9 +7042,9 @@ class App:
             ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
             ".webp": "image/webp", ".mp4": "video/mp4", ".mov": "video/quicktime",
             ".webm": "video/webm",
-        }.get(path.suffix.lower(), "application/octet-stream")
+        }.get(Path(server_name).suffix.lower(), "application/octet-stream")
         # 服务端已有同名同大小文件时只补元数据，不再重复传输（省上行带宽）
-        reuse = self._asset_exists(drama, path.name, size)
+        reuse = self._asset_exists(drama, server_name, size)
         data = None if reuse else path.read_bytes()
         last = ""
         for attempt in range(3):
@@ -7115,6 +7136,13 @@ class App:
             return False
         meta = self._episode_upload_meta(drama)
         items.sort(key=lambda x: (0 if x["kind"] == "image" else 1, int(x.get("sort") or 0)))
+        cover_path = None
+        for it in items:
+            if it["kind"] == "image" or Path(it["name"]).suffix.lower() in IMAGE_EXT:
+                if cover_path is None or "cover" in it["name"].lower():
+                    cover_path = it["path"]
+                    if "cover" in it["name"].lower():
+                        break
         all_ok = True
         first_uploaded = False
         for item in items:
@@ -7125,13 +7153,39 @@ class App:
             )
             if rec.get("status") == "成功" and not force:
                 continue
+            upload_path = item["path"]
+            upload_name = item["name"]
+            extra_params: dict = {}
+            is_video = item["kind"] == "episode" or Path(item["name"]).suffix.lower() in VIDEO_EXT
+            if is_video:
+                part = int(item.get("sort") or 0) or 1
+                if cover_path and Path(cover_path).is_file():
+                    rec["status"] = "合并首帧"
+                    rec["error"] = ""
+                    self.ui(self.refresh_upload_tab)
+                    try:
+                        upload_path = self._merge_upload_lead_video(
+                            drama, part, Path(item["path"]), Path(cover_path)
+                        )
+                        upload_name = item["name"]
+                        extra_params["lead"] = "1"
+                    except Exception as exc:
+                        rec["status"] = "失败"
+                        rec["error"] = f"首帧合并失败：{str(exc)[:120]}"
+                        all_ok = False
+                        self.log(f"[{drama}] {item['name']} 首帧合并失败：{exc}")
+                        self.ui(self.refresh_upload_tab)
+                        continue
+                else:
+                    self.log(f"[{drama}] {item['name']} 缺少封面，跳过首帧合并（该剧不会排期发布）")
             rec["status"] = "上传中"
             rec["error"] = ""
             self.ui(self.refresh_upload_tab)
             try:
                 ok, err = self._upload_file(
-                    drama, item["path"], item["kind"], int(item.get("sort") or 0),
+                    drama, upload_path, item["kind"], int(item.get("sort") or 0),
                     meta, with_meta=not first_uploaded,
+                    upload_name=upload_name, extra_params=extra_params,
                 )
             except Exception as exc:
                 ok, err = False, str(exc)[:160]
@@ -7139,10 +7193,12 @@ class App:
             rec["error"] = "" if ok else err
             if ok:
                 first_uploaded = True
+                upload_size = upload_path.stat().st_size if upload_path.is_file() else item["size"]
+                rec["size"] = upload_size
                 if getattr(self, "_last_upload_reused", False):
                     self.log(f"[{drama}] 服务端已有 {item['name']}，跳过重复上传")
                 else:
-                    self.log(f"[{drama}] 已上传 {item['name']}（{human_size(item['size'])}）")
+                    self.log(f"[{drama}] 已上传 {item['name']}（{human_size(upload_size)}）")
             else:
                 all_ok = False
                 self.log(f"[{drama}] 上传失败 {item['name']}：{err}")
@@ -12399,7 +12455,6 @@ class App:
                     fail_all(f"第 {part} 集缺少封面素材，已取消批量发布")
                     return False
                 p["cover_path"] = str(cp)
-                video = self._agent_prepare_cover_first_frame(p, part, video, cp)
                 videos.append(video)
                 video_map[int(p.get("id") or 0)] = video
             except Exception as exc:
@@ -12526,12 +12581,6 @@ class App:
                 self.log(f"[工作流] 任务 {job.get('id')} 跳过：缺少封面素材")
                 return False
             post["cover_path"] = str(cover_path)
-            try:
-                video = self._agent_prepare_cover_first_frame(job, ep_no, video, cover_path)
-            except Exception as exc:
-                self._agent_report(job, token, False, error=f"封面首帧处理失败：{exc}")
-                self.log(f"[工作流] 任务 {job.get('id')} 封面首帧处理失败：{exc}")
-                return False
         post_url = ""
         with sync_playwright() as p:
             try:
@@ -16345,17 +16394,6 @@ class App:
                                 )
                                 mark_local_post(int(post["id"]), "failed", "缺少封面素材，不发布")
                                 continue
-                            try:
-                                video = self._agent_prepare_cover_first_frame(
-                                    {"ep_folder": post.get("ep_folder") or post.get("ep_external_id")},
-                                    ep_no, video, Path(str(post["cover_path"])),
-                                )
-                            except Exception as exc:
-                                self.log(
-                                    f"[FB] 第 {post['id']} 条首帧封面处理失败：{exc}"
-                                )
-                                mark_local_post(int(post["id"]), "failed", f"封面首帧处理失败：{exc}")
-                                continue
                             self._last_reel_url = ""
                             self._fb_post_reel(page, post, video)
                             if self._last_reel_url:
@@ -17044,14 +17082,20 @@ class App:
         self.log("[封面] 生成 EP 标识封面失败，改用原始封面（无标识）")
         return cover
 
-    def _agent_prepare_cover_first_frame(self, job: dict, part: int,
-                                         video: Path, cover_path: Path) -> Path:
-        """把封面+EP 号图片排成 9:16 首帧图并合成到视频开头，返回新视频路径。"""
-        lead_img = make_reel_lead_image(Path(cover_path), part)
+    def _merge_upload_lead_video(self, drama: str, part: int,
+                                 video: Path, cover: Path) -> Path:
+        """上传前把封面+EP 号合成到视频首帧，结果缓存到 .state/lead_cache。"""
+        num = max(1, int(part))
+        cache_dir = BASE_DIR / ".state" / "lead_cache" / drama
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        lead_img = make_reel_lead_image(Path(cover), num, out_path=cache_dir / f"ep{num:02d}_lead.jpg")
         if lead_img is None or not Path(lead_img).is_file():
-            self.log(f"[首帧] EP{max(1, int(part)):02d} 生成 9:16 首帧封面失败，改用原始封面")
-            lead_img = Path(cover_path)
-        return prepend_cover_first_frame(Path(video), Path(lead_img), log=self.log)
+            raise RuntimeError("生成 9:16 封面首帧图失败")
+        return prepend_cover_first_frame(
+            Path(video), Path(lead_img),
+            out_path=cache_dir / f"{Path(video).stem}_lead{Path(video).suffix}",
+            log=self.log,
+        )
 
     def _cover_find_control(self, page, pattern: str, exclude: str = "",
                             scope: str = "", popup_only: bool = False) -> dict | None:
