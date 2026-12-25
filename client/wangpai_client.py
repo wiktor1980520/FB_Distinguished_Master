@@ -77,7 +77,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-25.54"
+CLIENT_VERSION = "2026-12-25.55"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -114,8 +114,19 @@ ACCOUNT_STATUS_LABELS = {
     "active": "正常",
     "invalid": "不可用",
     "pending": "待校验",
+    "provisioning": "下发中",
+    "manual": "待人工处理",
+    "disabled": "已停用",
+    "inactive": "已停用",
     "login_required": "登录失效",
     "checkpoint": "需验证",
+}
+# 服务端账号状态：停用/待人工处理等由服务端优先下发，覆盖本机列表显示
+_SERVER_ACCOUNT_STATUSES = {
+    "active", "pending", "provisioning", "manual", "disabled", "inactive",
+}
+_SERVER_MANAGED_ACCOUNT_STATUSES = {
+    "pending", "provisioning", "manual", "disabled", "inactive",
 }
 POST_STATUS_LABELS = {
     "draft": "待发布",
@@ -3164,11 +3175,18 @@ def upsert_account_local(platform: str, name: str, page_url: str = "",
                 new_name = old_name
             if not new_name:
                 new_name = old_name
+            # 服务端下发的停用/待人工处理状态不能在本地重新登记时被改回正常
+            existing_status = str(row["status"] or "").strip()
+            next_status = (
+                existing_status
+                if existing_status in _SERVER_MANAGED_ACCOUNT_STATUSES
+                else "active"
+            )
             conn.execute(
-                "UPDATE accounts SET name=?, handle=?, page_url=?, external_id=?, status='active'"
+                "UPDATE accounts SET name=?, handle=?, page_url=?, external_id=?, status=?"
                 " WHERE id=?",
                 (new_name, handle or row["handle"], page_url or row["page_url"],
-                 external_id or row["external_id"], row["id"]),
+                 external_id or row["external_id"], next_status, row["id"]),
             )
             action, acct_id = "updated", row["id"]
         else:
@@ -5609,6 +5627,7 @@ class App:
         self._provision_running = False
         self._deletions_next_at = 0.0
         self._deletions_running = False
+        self._status_sync_error_logged = False
         self._video_download_lock = threading.Lock()
         self._local_db_lock = threading.Lock()
         self._profile_clone_lock = threading.Lock()
@@ -5661,6 +5680,8 @@ class App:
             threading.Thread(target=self._local_import_loop, daemon=True).start()
             # 选剧程序也定期上报状态，后台「运行日志」按需拉取日志时才能收到请求
             threading.Thread(target=self._report_loop, daemon=True).start()
+        # 两种角色都同步服务端账号状态（停用/待人工处理等），保证「FB 主页」列表显示准确
+        threading.Thread(target=self._status_sync_loop, daemon=True).start()
 
     def _migrate_browser_envs_startup(self) -> None:
         """升级后首次启动：给旧 FB 账号补全局 env_id，冻结旧指纹并把 aN 目录迁移到 browser_envs。"""
@@ -6012,7 +6033,7 @@ class App:
             bar, text="打开环境目录", command=self.open_account_env
         )
         self.btn_account_env.pack(side="left", padx=4)
-        self.btn_account_refresh = ttk.Button(bar, text="刷新", command=self.refresh_accounts)
+        self.btn_account_refresh = ttk.Button(bar, text="刷新", command=self.refresh_accounts_with_server)
         self.btn_account_refresh.pack(side="left", padx=4)
         ttk.Label(
             bar,
@@ -6025,7 +6046,7 @@ class App:
             ("env", "浏览器环境", 110, False, "center"),
             ("platform", "类型", 100, False, "center"),
             ("url", "主页地址", 280, True, "w"),
-            ("status", "状态", 80, False, "center"),
+            ("status", "状态", 96, False, "center"),
             ("checked", "最后检查", 130, False, "center"),
         ])
         self.account_tree.bind("<Double-1>", lambda _e: self.open_selected_account())
@@ -7702,6 +7723,138 @@ class App:
         self.log(f"[工作流] 自动执行已{'开启' if self._agent_enabled else '关闭'}")
         self._update_agent_status()
 
+    @staticmethod
+    def _merge_server_account_status(local_status: str, server_status: str) -> str:
+        """服务端状态优先；服务端恢复 active 时保留本机检查出的登录失效/不可用等状态。"""
+        local_status = str(local_status or "").strip()
+        server_status = str(server_status or "").strip().lower()
+        if server_status not in _SERVER_ACCOUNT_STATUSES:
+            return local_status
+        if server_status == "active":
+            return "active" if local_status in _SERVER_MANAGED_ACCOUNT_STATUSES else local_status
+        return server_status
+
+    @staticmethod
+    def _server_account_note(account: dict) -> str:
+        parts = []
+        for key in ("manual_note", "last_error"):
+            text = str(account.get(key) or "").strip()
+            if text and text not in parts:
+                parts.append(text)
+        return "；".join(parts)
+
+    def _apply_server_account_status(
+        self, local_id: int, local_status: str, server_account: dict,
+        display_name: str = "", page_url: str = "",
+    ) -> bool:
+        """把单个服务端账号状态写回本地并记日志；返回是否发生变更。"""
+        if not local_id or not isinstance(server_account, dict):
+            return False
+        server_status = str(server_account.get("status") or "").strip().lower()
+        target = self._merge_server_account_status(local_status, server_status)
+        if not target or target == local_status:
+            return False
+        note = "" if target == "active" else (
+            self._server_account_note(server_account) or ACCOUNT_STATUS_LABELS.get(target, target)
+        )
+        set_account_status(local_id, target, note)
+        label = ACCOUNT_STATUS_LABELS.get(target, target)
+        name = account_display_name(
+            display_name or str(server_account.get("name") or ""),
+            page_url or str(server_account.get("page_url") or ""),
+        )
+        shown_note = note if len(note) <= 80 else note[:80] + "…"
+        self.log(f"[账号] 状态同步：{name} → {label}" + (f"（{shown_note}）" if shown_note else ""))
+        return True
+
+    def _sync_account_statuses_from_server(self) -> int:
+        """拉取服务端账号状态并同步到本地列表（停用/待人工处理等以服务端为准）。"""
+        cfg = self.cfg or {}
+        if (
+            not str(cfg.get("api_token") or "").strip()
+            and not str(cfg.get("client_token") or "").strip()
+        ):
+            return 0
+        token = self._client_token()
+        res = self._api_request("GET", "/api/agent/account-statuses", token=token, timeout=10)
+        items = res.get("accounts") if isinstance(res, dict) else None
+        if not isinstance(items, list):
+            return 0
+        by_id: dict[int, dict] = {}
+        by_url: dict[tuple[bool, str], dict] = {}
+        by_ext: dict[str, dict] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            sid = int(item.get("id") or 0)
+            status = str(item.get("status") or "").strip().lower()
+            if not sid or status not in _SERVER_ACCOUNT_STATUSES:
+                continue
+            by_id[sid] = item
+            platform = str(item.get("platform") or "")
+            is_profile = platform == "facebook_profile"
+            url = normalize_fb_url(str(item.get("page_url") or "")).lower()
+            if url:
+                by_url[(is_profile, url)] = item
+            ext = str(item.get("external_id") or "").strip()
+            if ext and is_profile:
+                by_ext[ext] = item
+        changed = 0
+        for row in list_accounts_local():
+            platform = str(row.get("platform") or "")
+            if platform not in ("facebook", "facebook_page", "facebook_profile"):
+                continue
+            local_status = str(row.get("status") or "").strip()
+            if local_status == "ignored":
+                continue
+            item = None
+            sid = int(row.get("server_account_id") or 0)
+            if sid:
+                item = by_id.get(sid)
+            is_profile = platform == "facebook_profile"
+            if item is None:
+                url = normalize_fb_url(str(row.get("page_url") or "")).lower()
+                if url:
+                    item = by_url.get((is_profile, url))
+            if item is None and is_profile:
+                ext = str(row.get("external_id") or "").strip()
+                if ext:
+                    item = by_ext.get(ext)
+            if item is None:
+                continue
+            if self._apply_server_account_status(
+                int(row.get("id") or 0),
+                local_status,
+                item,
+                str(row.get("name") or ""),
+                str(row.get("page_url") or ""),
+            ):
+                changed += 1
+        if changed:
+            self.ui(self.refresh_accounts)
+        return changed
+
+    def _sync_statuses_async(self) -> None:
+        def task() -> None:
+            try:
+                self._sync_account_statuses_from_server()
+            except Exception as exc:
+                self.log(f"[账号] 状态同步失败：{exc}")
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _status_sync_loop(self) -> None:
+        time.sleep(3)
+        while True:
+            try:
+                self._sync_account_statuses_from_server()
+                self._status_sync_error_logged = False
+            except Exception as exc:
+                if not self._status_sync_error_logged:
+                    self._status_sync_error_logged = True
+                    self.log(f"[账号] 状态同步失败（不影响发布）：{exc}")
+            time.sleep(60)
+
     def _sync_accounts_to_server(self, rows: list | None = None) -> tuple[int, int]:
         """把本地主页登记到服务端并绑定本机；返回（提交数, 服务端绑定数）。"""
         token = self._client_token()
@@ -7798,6 +7951,14 @@ class App:
                 server_env = (resp or {}).get("env")
                 server_id = int(server_account.get("id") or 0) or None
                 acct_id = int(acct_full.get("id") or 0)
+                if acct_id:
+                    self._apply_server_account_status(
+                        acct_id,
+                        str(acct_full.get("status") or ""),
+                        server_account,
+                        str(acct.get("name") or ""),
+                        url,
+                    )
                 if isinstance(server_env, dict) and server_env.get("env_id") and acct_id:
                     # 以服务端环境为准（若服务端已有同账号环境，本地会切换到该全局 env_id）
                     adopt_server_env(
@@ -11954,6 +12115,11 @@ class App:
                 ACCOUNT_STATUS_LABELS.get(row["status"], row["status"]),
                 row["last_checked"] or "",
             ))
+
+    def refresh_accounts_with_server(self) -> None:
+        """手动刷新：先立即重绘本地列表，再后台拉取服务端状态。"""
+        self.refresh_accounts()
+        self._sync_statuses_async()
 
     def _selected_account_rows(self) -> list:
         return [self.account_rows[int(iid)] for iid in self.account_tree.selection()]

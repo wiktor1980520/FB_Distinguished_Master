@@ -1837,6 +1837,31 @@ app.post("/api/agent/accounts/recover", async (c) => {
   return c.json({ ok: true, account_id: cred.account_id });
 });
 
+/** 客户端拉取服务端账号状态（停用/待人工处理等），用于本地列表同步显示。 */
+app.get("/api/agent/account-statuses", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请使用机器凭证访问" }, 401);
+  await touchClient(c, client);
+  const rows = await c.env.DB.prepare(
+    "SELECT id, platform, name, status, page_url, external_id," +
+      " COALESCE(last_error,'') AS last_error, COALESCE(manual_note,'') AS manual_note" +
+      " FROM accounts WHERE user_id=? ORDER BY id",
+  )
+    .bind(user.id)
+    .all<{
+      id: number;
+      platform: string;
+      name: string;
+      status: string;
+      page_url: string;
+      external_id: string;
+      last_error: string;
+      manual_note: string;
+    }>();
+  return c.json({ accounts: rows.results });
+});
+
 /** 客户端拉取服务端已删除账号的删除指令（按机器维度的确认游标增量返回）。 */
 app.get("/api/agent/deletions", async (c) => {
   const user = c.get("user");
