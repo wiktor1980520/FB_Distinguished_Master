@@ -79,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-25.62"
+CLIENT_VERSION = "2026-12-25.63"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
@@ -432,21 +432,21 @@ def make_reel_lead_image(cover_path: Path, part: int,
         # 3:4 封面居中裁切铺满 9:16 全屏，不留黑边、不做模糊
         canvas = ImageOps.fit(raw_img, (W, H), method=resample, centering=(0.5, 0.5)).convert("RGBA")
         label = f"EP{num:02d}"
-        font_size = max(28, int(min(W, H) * 0.085))
+        font_size = max(24, int(min(W, H) * 0.075))
         font = _reel_cover_font(font_size)
         if font is None:
             return None
         probe = ImageDraw.Draw(canvas)
         bbox = probe.textbbox((0, 0), label, font=font)
         tw, th = max(1, bbox[2] - bbox[0]), max(1, bbox[3] - bbox[1])
-        pad_x = max(12, int(font_size * 0.36))
-        pad_y = max(10, int(font_size * 0.2))
+        pad_x = max(8, int(font_size * 0.28))
+        pad_y = max(6, int(font_size * 0.16))
         badge_w = tw + pad_x * 2
         badge_h = th + pad_y * 2
         # 竖版 9:16 在 Reels 主页宫格会裁成中间正方形，标识放在正方形左上安全区
         safe_top = max(0, (H - W) // 2) if H > W else 0
-        x = max(12, int(W * 0.045))
-        y = safe_top + max(10, int(W * 0.025))
+        x = max(12, int(W * 0.03))
+        y = safe_top + max(8, int(W * 0.015))
         if y + badge_h > H - 12:
             y = max(12, H - badge_h - max(12, int(H * 0.04)))
         radius = max(8, int(font_size * 0.34))
@@ -472,6 +472,9 @@ def make_reel_lead_image(cover_path: Path, part: int,
             font=font,
             fill=(255, 255, 255, 255),
         )
+        # 整个标识整体降到 50% 不透明度，避免遮挡人物/封面内容
+        alpha = layer.getchannel("A").point(lambda a: int(a * 0.5))
+        layer.putalpha(alpha)
         out = Image.alpha_composite(canvas, layer).convert("RGB")
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f"{target.stem}.part{target.suffix}")
@@ -17088,12 +17091,12 @@ class App:
         num = max(1, int(part))
         cache_dir = BASE_DIR / ".state" / "lead_cache" / drama
         cache_dir.mkdir(parents=True, exist_ok=True)
-        lead_img = make_reel_lead_image(Path(cover), num, out_path=cache_dir / f"ep{num:02d}_lead.jpg")
+        lead_img = make_reel_lead_image(Path(cover), num, out_path=cache_dir / f"ep{num:02d}_lead_v2.jpg")
         if lead_img is None or not Path(lead_img).is_file():
             raise RuntimeError("生成 9:16 封面首帧图失败")
         return prepend_cover_first_frame(
             Path(video), Path(lead_img),
-            out_path=cache_dir / f"{Path(video).stem}_lead{Path(video).suffix}",
+            out_path=cache_dir / f"{Path(video).stem}_lead_v2{Path(video).suffix}",
             log=self.log,
         )
 
