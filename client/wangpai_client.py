@@ -77,7 +77,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-25.53"
+CLIENT_VERSION = "2026-12-25.54"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -130,32 +130,6 @@ THIN_MODE = bool(
     os.environ.get("WANGPAI_LAUNCHER", "").strip()
     or os.environ.get("WANGPAI_RUNTIME_DIR", "").strip()
 )
-
-
-def detect_runtime_version() -> str:
-    """读取共享运行环境安装时写入的 runtime.json 版本号；独立模式返回空。"""
-    if not THIN_MODE:
-        return ""
-    rt_dir = os.environ.get("WANGPAI_RUNTIME_DIR", "").strip()
-    if not rt_dir:
-        try:
-            exe = Path(sys.executable).resolve()
-            if exe.name.lower() in ("fastdrama-runtime.exe", "wangpai-runtime.exe"):
-                rt_dir = str(exe.parent)
-        except Exception:
-            rt_dir = ""
-    if rt_dir:
-        try:
-            data = json.loads((Path(rt_dir) / "runtime.json").read_text(encoding="utf-8"))
-            version = str(data.get("version") or "").strip()
-            if version:
-                return version
-        except Exception:
-            pass
-    return "未知"
-
-
-RUNTIME_VERSION = detect_runtime_version()
 UPDATE_URL = (
     f"{DEFAULT_BASE}/download/thin/version.json"
     if THIN_MODE
@@ -5656,20 +5630,13 @@ class App:
         self._hitlist_login_prompt_at = 0.0
         LOG_DIR.mkdir(parents=True, exist_ok=True)
 
-        title = f"海外短剧分发 · {ROLE_LABELS[self.role]} · v{CLIENT_VERSION}"
-        if THIN_MODE:
-            title += f" · 运行环境 {RUNTIME_VERSION}"
-        root.title(title)
+        root.title(f"海外短剧分发 · {ROLE_LABELS[self.role]} · v{CLIENT_VERSION}")
         root.geometry("960x760")
         root.minsize(860, 620)
 
         init_local_db()
         self._build_ui()
         self.log(f"{ROLE_LABELS[self.role]}版本：{CLIENT_VERSION}")
-        if THIN_MODE:
-            self.log(f"[环境] 运行环境版本：{RUNTIME_VERSION}")
-        else:
-            self.log("[环境] 独立版运行（无共享运行环境）")
         self.log(f"[环境] 运营目录：{BASE_DIR}")
         self.log(f"[环境] 浏览器目录：{PW_BROWSERS_DIR}")
         self._drain_log()
