@@ -1149,10 +1149,24 @@ app.post("/api/agent/bind", async (c) => {
     .prepare("SELECT id, page_url FROM accounts WHERE user_id=? AND platform IN ('facebook','facebook_profile')")
     .bind(user.id)
     .all<{ id: number; page_url: string | null }>();
+  // 正在跨机器迁移中的账号不允许被旧机器重新绑定
+  const migratingIds = new Set<number>();
+  const activeMig = await db
+    .prepare(
+      "SELECT account_ids FROM env_migrations WHERE user_id=?" +
+        " AND (status IN ('pending_source','ready_target')" +
+        "   OR (status='done' AND source_cleaned_at='' AND source_machine=?))",
+    )
+    .bind(user.id, machine)
+    .all<{ account_ids: string }>();
+  for (const m of activeMig.results) {
+    for (const aid of parseIdList(m.account_ids)) migratingIds.add(aid);
+  }
   const bound: number[] = [];
   for (const row of rows.results) {
     const url = normalizeProfileUrl(row.page_url ?? "").toLowerCase();
     if (!url || !wanted.has(url)) continue;
+    if (migratingIds.has(row.id)) continue;
     await db
       .prepare("UPDATE accounts SET machine=? WHERE user_id=? AND id=?")
       .bind(machine, user.id, row.id)
@@ -1160,6 +1174,387 @@ app.post("/api/agent/bind", async (c) => {
     bound.push(row.id);
   }
   return c.json({ ok: true, machine, bound: bound.length, account_ids: bound });
+});
+
+interface EnvMigrationRow {
+  id: number;
+  user_id: number;
+  source_machine: string;
+  target_machine: string;
+  account_ids: string;
+  env_ids: string;
+  status: string;
+  package_json: string;
+  package_bytes: number;
+  error: string;
+  source_cleaned_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function parseIdList(raw: string | null | undefined): number[] {
+  try {
+    const arr = JSON.parse(String(raw || "[]"));
+    if (!Array.isArray(arr)) return [];
+    return arr.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0);
+  } catch {
+    return [];
+  }
+}
+
+function parseStrList(raw: string | null | undefined): string[] {
+  try {
+    const arr = JSON.parse(String(raw || "[]"));
+    if (!Array.isArray(arr)) return [];
+    return arr.map((v) => String(v ?? "").trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+/** 迁移任务涉及的账号与浏览器环境信息（不含 Cookie 迁移包）。 */
+async function migrationAccountDetails(
+  db: D1Database,
+  userId: number,
+  accountIds: number[],
+): Promise<
+  Array<{
+    server_account_id: number;
+    env_id: string;
+    platform: string;
+    name: string;
+    handle: string;
+    page_url: string;
+    external_id: string;
+    status: string;
+    account: Record<string, unknown>;
+    env: ReturnType<typeof envPublic> | null;
+  }>
+> {
+  const out: Array<{
+    server_account_id: number;
+    env_id: string;
+    platform: string;
+    name: string;
+    handle: string;
+    page_url: string;
+    external_id: string;
+    status: string;
+    account: Record<string, unknown>;
+    env: ReturnType<typeof envPublic> | null;
+  }> = [];
+  for (const id of accountIds) {
+    const account = await db
+      .prepare(
+        "SELECT id,platform,name,handle,page_url,external_id,status,source_account_id,machine,assigned_machine" +
+          " FROM accounts WHERE user_id=? AND id=?",
+      )
+      .bind(userId, id)
+      .first<{
+        id: number;
+        platform: string;
+        name: string;
+        handle: string | null;
+        page_url: string | null;
+        external_id: string | null;
+        status: string;
+        source_account_id: number | null;
+        machine: string | null;
+        assigned_machine: string | null;
+      }>();
+    if (!account) continue;
+    const env = await db
+      .prepare(
+        "SELECT * FROM browser_envs WHERE user_id=? AND account_id=? AND status<>'retired' ORDER BY id DESC LIMIT 1",
+      )
+      .bind(userId, id)
+      .first<BrowserEnv>();
+    out.push({
+      server_account_id: account.id,
+      env_id: env?.env_id || "",
+      platform: account.platform,
+      name: account.name,
+      handle: account.handle || "",
+      page_url: account.page_url || "",
+      external_id: account.external_id || "",
+      status: account.status,
+      account: { ...account },
+      env: env ? envPublic(env) : null,
+    });
+  }
+  return out;
+}
+
+/** 客户端轮询跨机器迁移任务：源机导出、目标机导入、源机完成后清理。 */
+app.get("/api/agent/migrations", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请使用机器凭证查询迁移任务" }, 401);
+  await touchClient(c, client);
+  const machine = client.machine;
+  const db = c.env.DB;
+  const rows = await db
+    .prepare(
+      "SELECT * FROM env_migrations WHERE user_id=? AND (source_machine=? OR target_machine=?)" +
+        " AND (status IN ('pending_source','ready_target')" +
+        "   OR (status='done' AND source_machine=? AND source_cleaned_at=''))" +
+        " ORDER BY id LIMIT 20",
+    )
+    .bind(user.id, machine, machine, machine)
+    .all<EnvMigrationRow>();
+  const tasks: Array<Record<string, unknown>> = [];
+  for (const m of rows.results) {
+    let role = "";
+    if (m.status === "pending_source" && m.source_machine === machine) role = "source";
+    else if (m.status === "ready_target" && m.target_machine === machine) role = "target";
+    else if (m.status === "done" && m.source_machine === machine && !m.source_cleaned_at) role = "cleanup";
+    else continue;
+    const accountIds = parseIdList(m.account_ids);
+    const accounts =
+      role === "cleanup"
+        ? accountIds.map((id) => ({ server_account_id: id }))
+        : await migrationAccountDetails(db, user.id, accountIds);
+    tasks.push({
+      id: m.id,
+      role,
+      status: m.status,
+      source_machine: m.source_machine,
+      target_machine: m.target_machine,
+      accounts,
+      error: m.error || "",
+      created_at: m.created_at,
+    });
+  }
+  return c.json({ ok: true, machine, tasks });
+});
+
+/** 源机器上传导出的 Cookie 迁移包（仅账号登录态，指纹仍在服务端冻结）。 */
+app.post("/api/agent/migrations/:id/package", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请使用机器凭证上传迁移包" }, 401);
+  const id = Number(c.req.param("id"));
+  const db = c.env.DB;
+  const m = await db
+    .prepare("SELECT * FROM env_migrations WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<EnvMigrationRow>();
+  if (!m) return c.json({ error: "迁移任务不存在" }, 404);
+  if (m.source_machine !== client.machine) return c.json({ error: "只有源机器可以上传迁移包" }, 403);
+  if (m.status !== "pending_source") return c.json({ error: `当前状态不可上传：${m.status}` }, 409);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    accounts?: Array<{ server_account_id?: number; env_id?: string; cookies?: unknown }>;
+  };
+  const incoming = Array.isArray(body.accounts) ? body.accounts : [];
+  const accountIds = parseIdList(m.account_ids);
+  const details = await migrationAccountDetails(db, user.id, accountIds);
+  const expected = new Map(details.map((d) => [d.server_account_id, d.env_id]));
+  const packed: Array<{ server_account_id: number; env_id: string; cookies: unknown[] }> = [];
+  for (const acc of incoming) {
+    const sid = Number(acc.server_account_id || 0);
+    const envId = String(acc.env_id || "").trim();
+    const expEnv = expected.get(sid);
+    if (!expEnv || !envId || expEnv !== envId) {
+      return c.json({ error: `迁移账号 #${sid} 与环境不匹配` }, 400);
+    }
+    const cookies = Array.isArray(acc.cookies) ? acc.cookies : [];
+    if (!cookies.length) return c.json({ error: `账号 #${sid} 未导出到有效登录 Cookie` }, 400);
+    packed.push({ server_account_id: sid, env_id: envId, cookies });
+  }
+  if (packed.length !== expected.size) {
+    return c.json({ error: "导出的账号不完整，请确认源机器本地数据齐全" }, 400);
+  }
+  const raw = JSON.stringify({ version: 1, accounts: packed });
+  if (raw.length > 800_000) {
+    return c.json({ error: "迁移包超过 800KB，账号过多请分批迁移" }, 413);
+  }
+  const now = nowTs();
+  const updates = await db
+    .prepare(
+      "UPDATE env_migrations SET package_json=?, package_bytes=?, status='ready_target', error='', updated_at=?" +
+        " WHERE user_id=? AND id=? AND status='pending_source'",
+    )
+    .bind(raw, raw.length, now, user.id, id)
+    .run();
+  if (!updates.meta.changes) return c.json({ error: "迁移状态已变化，请刷新重试" }, 409);
+  // 释放源机租约并把环境归属改到目标机（账号本身仍暂停，等待目标机导入确认）
+  for (const acc of packed) {
+    await db
+      .prepare(
+        "UPDATE browser_envs SET machine_id=?, lease_machine='', lease_token='', lease_until='', updated_at=?'" +
+          " WHERE user_id=? AND env_id=?",
+      )
+      .bind(m.target_machine, now, user.id, acc.env_id)
+      .run();
+  }
+  await audit(c, "env_migration_exported", `migration:${id}`, `${m.source_machine} → ${m.target_machine}`);
+  return c.json({ ok: true, id, status: "ready_target", accounts: packed.length });
+});
+
+/** 目标机器下载迁移包（账号信息 + 冻结环境元数据 + Cookie）。 */
+app.get("/api/agent/migrations/:id/package", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请使用机器凭证下载迁移包" }, 401);
+  const id = Number(c.req.param("id"));
+  const db = c.env.DB;
+  const m = await db
+    .prepare("SELECT * FROM env_migrations WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<EnvMigrationRow>();
+  if (!m) return c.json({ error: "迁移任务不存在" }, 404);
+  if (m.target_machine !== client.machine) return c.json({ error: "只有目标机器可以下载迁移包" }, 403);
+  if (m.status !== "ready_target") return c.json({ error: `当前状态不可导入：${m.status}` }, 409);
+  let pkg: { accounts?: Array<{ server_account_id?: number; env_id?: string; cookies?: unknown[] }> } = {};
+  try {
+    pkg = JSON.parse(m.package_json || "{}");
+  } catch {
+    return c.json({ error: "迁移包损坏" }, 500);
+  }
+  const cookiesByKey = new Map<string, unknown[]>();
+  for (const acc of pkg.accounts || []) {
+    cookiesByKey.set(`${Number(acc.server_account_id || 0)}|${String(acc.env_id || "")}`, acc.cookies || []);
+  }
+  const details = await migrationAccountDetails(db, user.id, parseIdList(m.account_ids));
+  return c.json({
+    ok: true,
+    id: m.id,
+    source_machine: m.source_machine,
+    target_machine: m.target_machine,
+    accounts: details.map((d) => ({
+      ...d,
+      cookies: cookiesByKey.get(`${d.server_account_id}|${d.env_id}`) || [],
+    })),
+  });
+});
+
+/** 目标机器导入成功：切换账号归属机器、解除迁移暂停并结束任务。 */
+app.post("/api/agent/migrations/:id/target-done", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请使用机器凭证确认迁移" }, 401);
+  const id = Number(c.req.param("id"));
+  const db = c.env.DB;
+  const m = await db
+    .prepare("SELECT * FROM env_migrations WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<EnvMigrationRow>();
+  if (!m) return c.json({ error: "迁移任务不存在" }, 404);
+  if (m.target_machine !== client.machine) return c.json({ error: "只有目标机器可以确认导入" }, 403);
+  if (m.status !== "ready_target") return c.json({ error: `当前状态不可确认：${m.status}` }, 409);
+  const now = nowTs();
+  const accountIds = parseIdList(m.account_ids);
+  for (const aid of accountIds) {
+    const acc = await db
+      .prepare("SELECT id,platform FROM accounts WHERE user_id=? AND id=?")
+      .bind(user.id, aid)
+      .first<{ id: number; platform: string }>();
+    if (!acc) continue;
+    if (acc.platform === "facebook_profile") {
+      await db
+        .prepare(
+          "UPDATE accounts SET machine=?, assigned_machine=?, paused_until='', pause_reason=''" +
+            " WHERE user_id=? AND id=?",
+        )
+        .bind(m.target_machine, m.target_machine, user.id, aid)
+        .run();
+    } else {
+      await db
+        .prepare(
+          "UPDATE accounts SET machine=?, paused_until='', pause_reason='' WHERE user_id=? AND id=?",
+        )
+        .bind(m.target_machine, user.id, aid)
+        .run();
+    }
+  }
+  for (const envId of parseStrList(m.env_ids)) {
+    await db
+      .prepare(
+        "UPDATE browser_envs SET machine_id=?, status=CASE WHEN status='pending_migration' THEN 'active' ELSE status END," +
+          " lease_machine='', lease_token='', lease_until='', updated_at=?" +
+          " WHERE user_id=? AND env_id=?",
+      )
+      .bind(m.target_machine, now, user.id, envId)
+      .run();
+  }
+  await db
+    .prepare(
+      "UPDATE env_migrations SET status='done', error='', updated_at=? WHERE user_id=? AND id=?",
+    )
+    .bind(now, user.id, id)
+    .run();
+  await audit(
+    c,
+    "env_migration_done",
+    `migration:${id}`,
+    `账号 ${accountIds.map((x) => `#${x}`).join(",")} 已迁移 ${m.source_machine} → ${m.target_machine}`,
+  );
+  return c.json({ ok: true, id, status: "done" });
+});
+
+/** 迁移失败：解除迁移暂停、恢复原机器归属，保留源机本地数据。 */
+app.post("/api/agent/migrations/:id/fail", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请使用机器凭证上报迁移失败" }, 401);
+  const id = Number(c.req.param("id"));
+  const body = (await c.req.json().catch(() => ({}))) as { error?: string };
+  const db = c.env.DB;
+  const m = await db
+    .prepare("SELECT * FROM env_migrations WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<EnvMigrationRow>();
+  if (!m) return c.json({ error: "迁移任务不存在" }, 404);
+  if (client.machine !== m.source_machine && client.machine !== m.target_machine) {
+    return c.json({ error: "只有源机器或目标机器可以上报失败" }, 403);
+  }
+  if (!["pending_source", "ready_target"].includes(m.status)) {
+    return c.json({ ok: true, status: m.status });
+  }
+  const now = nowTs();
+  const error = String(body.error || "迁移失败").slice(0, 500);
+  for (const aid of parseIdList(m.account_ids)) {
+    await db
+      .prepare("UPDATE accounts SET paused_until='', pause_reason='' WHERE user_id=? AND id=?")
+      .bind(user.id, aid)
+      .run();
+  }
+  for (const envId of parseStrList(m.env_ids)) {
+    await db
+      .prepare(
+        "UPDATE browser_envs SET machine_id=?, lease_machine='', lease_token='', lease_until='', updated_at=?" +
+          " WHERE user_id=? AND env_id=?",
+      )
+      .bind(m.source_machine, now, user.id, envId)
+      .run();
+  }
+  await db
+    .prepare("UPDATE env_migrations SET status='failed', error=?, updated_at=? WHERE user_id=? AND id=?")
+    .bind(error, now, user.id, id)
+    .run();
+  await audit(c, "env_migration_failed", `migration:${id}`, error);
+  return c.json({ ok: true, id, status: "failed" });
+});
+
+/** 源机器完成本地旧环境清理后确认。 */
+app.post("/api/agent/migrations/:id/source-cleaned", async (c) => {
+  const user = c.get("user");
+  const client = c.get("client");
+  if (!client) return c.json({ error: "请使用机器凭证确认清理" }, 401);
+  const id = Number(c.req.param("id"));
+  const db = c.env.DB;
+  const m = await db
+    .prepare("SELECT * FROM env_migrations WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<EnvMigrationRow>();
+  if (!m) return c.json({ error: "迁移任务不存在" }, 404);
+  if (m.source_machine !== client.machine) return c.json({ error: "只有源机器可以确认清理" }, 403);
+  if (m.status !== "done") return c.json({ error: `当前状态不可清理：${m.status}` }, 409);
+  await db
+    .prepare("UPDATE env_migrations SET source_cleaned_at=?, updated_at=? WHERE user_id=? AND id=?")
+    .bind(nowTs(), nowTs(), user.id, id)
+    .run();
+  return c.json({ ok: true, id });
 });
 
 /** 申请或复用账号的全局浏览器环境（一账号一环境）。 */
@@ -4260,6 +4655,162 @@ app.post("/accounts/:id/assign", async (c) => {
     `/accounts?msg=${encodeURIComponent(`账号 #${id} 已${machine ? `改派到 ${machine}` : "改为自动分配"}并重新下发`)}`,
     303,
   );
+});
+
+/** 跨机器一键迁移：迁移浏览器环境（冻结指纹 + 登录态）并更新账号归属机器。 */
+app.post("/accounts/:id/migrate", async (c) => {
+  const user = c.get("user");
+  const id = Number(c.req.param("id"));
+  const f = await formReader(c);
+  const target = f("machine").trim();
+  const db = c.env.DB;
+  const account = await db
+    .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<Account>();
+  if (!account) return c.redirect(`/accounts?msg=${encodeURIComponent("账号不存在")}`, 303);
+  if (!target) return c.redirect(`/accounts?msg=${encodeURIComponent("请选择目标机器")}`, 303);
+  if (account.status !== "active") {
+    return c.redirect(`/accounts?msg=${encodeURIComponent("仅启用中的账号可以迁移")}`, 303);
+  }
+  const targetRow = await db
+    .prepare("SELECT 1 AS x FROM clients WHERE user_id=? AND machine=?")
+    .bind(user.id, target)
+    .first();
+  if (!targetRow) {
+    return c.redirect(`/accounts?msg=${encodeURIComponent(`目标机器「${target}」不存在`)}`, 303);
+  }
+  const group: Account[] = [account];
+  if (account.platform === "facebook_profile") {
+    const pages = await db
+      .prepare(
+        "SELECT * FROM accounts WHERE user_id=? AND platform='facebook' AND source_account_id=? AND status='active' ORDER BY id",
+      )
+      .bind(user.id, id)
+      .all<Account>();
+    group.push(...pages.results);
+  }
+  const envList: Array<{ accountId: number; envId: string; sourceMachine: string }> = [];
+  for (const acc of group) {
+    const env = await db
+      .prepare(
+        "SELECT * FROM browser_envs WHERE user_id=? AND account_id=? AND status<>'retired' ORDER BY id DESC LIMIT 1",
+      )
+      .bind(user.id, acc.id)
+      .first<BrowserEnv>();
+    if (!env || !env.env_id) {
+      return c.redirect(
+        `/accounts?msg=${encodeURIComponent(`账号 #${acc.id} 还没有浏览器环境，无法迁移`)}`,
+        303,
+      );
+    }
+    const sourceMachine =
+      (env.machine_id || "").trim() ||
+      (acc.platform === "facebook_profile"
+        ? (acc.assigned_machine || acc.machine || "").trim()
+        : (acc.machine || "").trim());
+    if (!sourceMachine) {
+      return c.redirect(
+        `/accounts?msg=${encodeURIComponent(`账号 #${acc.id} 未绑定源机器，无法迁移`)}`,
+        303,
+      );
+    }
+    envList.push({ accountId: acc.id, envId: env.env_id, sourceMachine });
+  }
+  const sourceMachine = envList[0].sourceMachine;
+  if (envList.some((e) => e.sourceMachine !== sourceMachine)) {
+    return c.redirect(
+      `/accounts?msg=${encodeURIComponent("整组账号分布在多台机器，请先在账号列表分别迁移或先统一机器")}`,
+      303,
+    );
+  }
+  if (target === sourceMachine) {
+    return c.redirect(`/accounts?msg=${encodeURIComponent("目标机器与源机器相同")}`, 303);
+  }
+  const activeRows = await db
+    .prepare("SELECT id, account_ids FROM env_migrations WHERE user_id=? AND status IN ('pending_source','ready_target')")
+    .bind(user.id)
+    .all<{ id: number; account_ids: string }>();
+  const busyIds = new Set<number>();
+  for (const row of activeRows.results) {
+    for (const aid of parseIdList(row.account_ids)) busyIds.add(aid);
+  }
+  const conflict = group.find((acc) => busyIds.has(acc.id));
+  if (conflict) {
+    return c.redirect(
+      `/accounts?msg=${encodeURIComponent(`账号 #${conflict.id} 已在迁移中，请等待完成或取消原任务`)}`,
+      303,
+    );
+  }
+  const now = nowTs();
+  const accountIds = group.map((acc) => acc.id);
+  const envIds = envList.map((e) => e.envId);
+  const created = await db
+    .prepare(
+      "INSERT INTO env_migrations(user_id,source_machine,target_machine,account_ids,env_ids,status,created_at,updated_at)" +
+        " VALUES(?,?,?,?,?,'pending_source',?,?)",
+    )
+    .bind(
+      user.id,
+      sourceMachine,
+      target,
+      JSON.stringify(accountIds),
+      JSON.stringify(envIds),
+      now,
+      now,
+    )
+    .run();
+  const pauseReason = `跨机器迁移中：${sourceMachine} → ${target}`;
+  for (const acc of group) {
+    await db
+      .prepare("UPDATE accounts SET paused_until=?, pause_reason=? WHERE user_id=? AND id=?")
+      .bind("9999-12-31 23:59:59", pauseReason, user.id, acc.id)
+      .run();
+  }
+  const mid = Number(created.meta.last_row_id || 0);
+  await audit(
+    c,
+    "env_migration_create",
+    `migration:${mid}`,
+    `账号 ${accountIds.map((x) => `#${x}`).join(",")}：${sourceMachine} → ${target}`,
+  );
+  return c.redirect(
+    `/accounts?msg=${encodeURIComponent(
+      `迁移任务 #${mid} 已创建：请保持源机器 ${sourceMachine} 与目标机器 ${target} 客户端在线；源机导出后目标机自动导入，期间账号暂停发布`,
+    )}`,
+    303,
+  );
+});
+
+/** 取消尚未开始导出的迁移任务。 */
+app.post("/accounts/migrations/:id/cancel", async (c) => {
+  const user = c.get("user");
+  const id = Number(c.req.param("id"));
+  const db = c.env.DB;
+  const m = await db
+    .prepare("SELECT * FROM env_migrations WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<EnvMigrationRow>();
+  if (!m) return c.redirect(`/accounts?msg=${encodeURIComponent("迁移任务不存在")}`, 303);
+  if (m.status !== "pending_source") {
+    return c.redirect(
+      `/accounts?msg=${encodeURIComponent("源机器已导出迁移包，无法取消；请等待目标机器导入")}`,
+      303,
+    );
+  }
+  const now = nowTs();
+  for (const aid of parseIdList(m.account_ids)) {
+    await db
+      .prepare("UPDATE accounts SET paused_until='', pause_reason='' WHERE user_id=? AND id=?")
+      .bind(user.id, aid)
+      .run();
+  }
+  await db
+    .prepare("UPDATE env_migrations SET status='failed', error='人工取消', updated_at=? WHERE user_id=? AND id=?")
+    .bind(now, user.id, id)
+    .run();
+  await audit(c, "env_migration_cancel", `migration:${id}`, "人工取消迁移");
+  return c.redirect(`/accounts?msg=${encodeURIComponent(`迁移任务 #${id} 已取消`)}`, 303);
 });
 
 app.get("/account-plans", async (c) => {

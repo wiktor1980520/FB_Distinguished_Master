@@ -77,7 +77,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-25.58"
+CLIENT_VERSION = "2026-12-25.59"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -5630,6 +5630,7 @@ class App:
         self._provision_running = False
         self._deletions_next_at = 0.0
         self._deletions_running = False
+        self._migration_running = False
         self._status_sync_error_logged = False
         self._video_download_lock = threading.Lock()
         self._local_db_lock = threading.Lock()
@@ -5685,6 +5686,8 @@ class App:
             threading.Thread(target=self._report_loop, daemon=True).start()
         # 两种角色都同步服务端账号状态（停用/待人工处理等），保证「FB 主页」列表显示准确
         threading.Thread(target=self._status_sync_loop, daemon=True).start()
+        # 跨机器一键迁移：后台轮询源机导出 / 目标机导入 / 完成后清理
+        threading.Thread(target=self._migrations_loop, daemon=True).start()
 
     def _apply_pull_quiet_defaults(self) -> None:
         """选剧程序默认只做更新链接：旧版本配置若未迁移到本默认，则关闭自动选剧与爆款自动拉取。"""
@@ -5699,6 +5702,329 @@ class App:
         self.cfg["pull_quiet_defaults_rev"] = 57
         try:
             save_config(self.cfg)
+        except Exception:
+            pass
+
+    def _migrations_loop(self) -> None:
+        time.sleep(8)
+        while True:
+            try:
+                self._migration_tick()
+            except Exception as exc:
+                try:
+                    self.log(f"[迁移] 后台轮询异常：{exc}")
+                except Exception:
+                    pass
+            time.sleep(10)
+
+    def _migration_tick(self) -> None:
+        """轮询并执行跨机器迁移任务：源机导出 Cookie 包，目标机导入，完成后源机清理旧环境。"""
+        cfg = load_config()
+        if not str(cfg.get("client_token") or "").strip():
+            return
+        if getattr(self, "_migration_running", False) or self.busy:
+            return
+        if self.role == "publish" and self._agent_active_slots() > 0:
+            return
+        token = self._client_token()
+        try:
+            res = self._api_request("GET", "/api/agent/migrations", token=token, timeout=15)
+        except Exception:
+            return
+        tasks = res.get("tasks") if isinstance(res, dict) else None
+        if not isinstance(tasks, list) or not tasks:
+            return
+        task = None
+        for role in ("source", "target", "cleanup"):
+            task = next((t for t in tasks if isinstance(t, dict) and t.get("role") == role), None)
+            if task:
+                break
+        if not task:
+            return
+        mid = int(task.get("id") or 0)
+        role = str(task.get("role") or "")
+        self._migration_running = True
+        self.busy = True
+        try:
+            if role == "source":
+                self._migration_export_task(task)
+            elif role == "target":
+                self._migration_import_task(task)
+            else:
+                self._migration_cleanup_task(task)
+        except Exception as exc:
+            msg = str(exc)[:400]
+            self.log(f"[迁移] 任务 #{mid}（{role}）失败：{msg}")
+            try:
+                self._api_request(
+                    "POST",
+                    f"/api/agent/migrations/{mid}/fail",
+                    {"error": msg},
+                    token=self._client_token(),
+                    timeout=15,
+                )
+            except Exception:
+                pass
+        finally:
+            self._migration_running = False
+            self.busy = False
+
+    def _migration_export_task(self, task: dict) -> None:
+        from playwright.sync_api import sync_playwright
+
+        mid = int(task.get("id") or 0)
+        accounts = task.get("accounts") or []
+        if not accounts:
+            raise RuntimeError("迁移任务没有账号")
+        local_rows = list_accounts_local()
+        packed: list[dict] = []
+        self.log(
+            f"[迁移] 任务 #{mid}：开始从本机导出 {len(accounts)} 个账号环境 "
+            f"→ {task.get('target_machine') or ''}"
+        )
+        with sync_playwright() as p:
+            for item in accounts:
+                if not isinstance(item, dict):
+                    continue
+                sid = int(item.get("server_account_id") or item.get("account_id") or 0)
+                env_id = str(item.get("env_id") or "").strip()
+                local = next(
+                    (a for a in local_rows if int(a.get("server_account_id") or 0) == sid),
+                    None,
+                )
+                if local is None:
+                    raise RuntimeError(f"本机未找到服务端账号 #{sid} 的本地记录")
+                env_dir = account_profile_path(_hydrate_account(local))
+                if not env_dir.exists():
+                    raise RuntimeError(f"账号 #{sid} 本地环境目录不存在：{env_dir.name}")
+                ctx = launch_fb_context(p, env_dir, _hydrate_account(local), headless=True)
+                try:
+                    cookies = ctx.cookies()
+                finally:
+                    ctx.close()
+                fb_cookies = [
+                    c for c in cookies
+                    if isinstance(c, dict)
+                    and ("facebook.com" in str(c.get("domain") or "")
+                         or "fb.com" in str(c.get("domain") or ""))
+                ]
+                if not fb_cookies:
+                    raise RuntimeError(
+                        f"账号 #{sid} 环境里没有检测到 Facebook 登录 Cookie，请先在本机重新登录"
+                    )
+                packed.append(
+                    {
+                        "server_account_id": sid,
+                        "env_id": env_id or env_dir.name,
+                        "cookies": cookies,
+                    }
+                )
+        if not packed:
+            raise RuntimeError("没有可导出的账号环境")
+        res = self._api_request(
+            "POST",
+            f"/api/agent/migrations/{mid}/package",
+            {"accounts": packed},
+            token=self._client_token(),
+            timeout=30,
+        )
+        if not res.get("ok"):
+            raise RuntimeError(str(res.get("error") or "上传迁移包失败"))
+        self.log(
+            f"[迁移] 任务 #{mid}：源机导出完成，已上传 {len(packed)} 个账号登录态；"
+            f"等待目标机器 {task.get('target_machine') or ''} 导入"
+        )
+
+    def _migration_import_task(self, task: dict) -> None:
+        from playwright.sync_api import sync_playwright
+
+        mid = int(task.get("id") or 0)
+        res = self._api_request(
+            "GET", f"/api/agent/migrations/{mid}/package", token=self._client_token(), timeout=30
+        )
+        accounts = res.get("accounts") or []
+        if not isinstance(accounts, list) or not accounts:
+            raise RuntimeError("迁移包为空")
+        self.log(
+            f"[迁移] 任务 #{mid}：开始从 {res.get('source_machine') or task.get('source_machine') or ''} "
+            f"导入 {len(accounts)} 个账号环境"
+        )
+        created: list[dict] = []
+        BROWSER_ENVS_DIR.mkdir(parents=True, exist_ok=True)
+        backup_root = BASE_DIR / ".state" / "browser_envs_replaced"
+        try:
+            with sync_playwright() as p:
+                for item in accounts:
+                    if not isinstance(item, dict):
+                        continue
+                    sid = int(item.get("server_account_id") or 0)
+                    env_id = str(item.get("env_id") or "").strip()
+                    cookies = item.get("cookies") or []
+                    acct_meta = item.get("account") if isinstance(item.get("account"), dict) else {}
+                    env_meta = item.get("env") if isinstance(item.get("env"), dict) else {}
+                    if not sid or not env_id or not env_meta.get("env_id"):
+                        raise RuntimeError(f"迁移包账号信息不完整 #{sid}")
+                    platform = str(acct_meta.get("platform") or item.get("platform") or "facebook")
+                    name = str(acct_meta.get("name") or item.get("name") or f"迁移账号#{sid}")
+                    handle = str(acct_meta.get("handle") or item.get("handle") or "")
+                    page_url = str(acct_meta.get("page_url") or item.get("page_url") or "")
+                    external_id = str(acct_meta.get("external_id") or item.get("external_id") or "")
+                    local_row = next(
+                        (a for a in list_accounts_local()
+                         if int(a.get("server_account_id") or 0) == sid),
+                        None,
+                    )
+                    if local_row is not None:
+                        local_id = int(local_row.get("id") or 0)
+                        conn = local_db()
+                        try:
+                            conn.execute(
+                                "UPDATE accounts SET platform=?, name=?, handle=?, page_url=?," +
+                                " external_id=?, status='active' WHERE id=?",
+                                (platform, name, handle, page_url, external_id, local_id),
+                            )
+                            conn.commit()
+                        finally:
+                            conn.close()
+                        created_local = False
+                    else:
+                        up = upsert_account_local(
+                            platform, name, page_url, handle, external_id
+                        )
+                        local_id = int(up.get("id") or 0)
+                        created_local = True
+                    env_dir = BROWSER_ENVS_DIR / env_id
+                    backup_path = ""
+                    if env_dir.exists() and any(env_dir.iterdir()):
+                        backup_root.mkdir(parents=True, exist_ok=True)
+                        backup_path = str(backup_root / f"{env_id}_{int(time.time())}")
+                        shutil.move(str(env_dir), backup_path)
+                    env_dir.mkdir(parents=True, exist_ok=True)
+                    write_env_meta(env_dir, env_meta)
+                    _save_local_account_env(
+                        local_id,
+                        env_meta,
+                        server_account_id=sid,
+                        profile_dir=_profile_dir_value(env_dir),
+                    )
+                    created.append(
+                        {
+                            "local_id": local_id,
+                            "created_local": created_local,
+                            "env_dir": str(env_dir),
+                            "backup_path": backup_path,
+                        }
+                    )
+                    acct = _hydrate_account(_load_local_account(local_id))
+                    ctx = launch_fb_context(p, env_dir, acct, headless=True)
+                    try:
+                        if cookies:
+                            try:
+                                ctx.add_cookies(cookies)
+                            except Exception:
+                                slim = []
+                                for c in cookies:
+                                    if not isinstance(c, dict):
+                                        continue
+                                    one = {
+                                        k: c.get(k)
+                                        for k in (
+                                            "name", "value", "domain", "path",
+                                            "expires", "httpOnly", "secure", "sameSite",
+                                        )
+                                        if c.get(k) is not None
+                                    }
+                                    if one.get("name") and "value" in one and one.get("domain"):
+                                        slim.append(one)
+                                if slim:
+                                    ctx.add_cookies(slim)
+                        jar = ctx.cookies("https://www.facebook.com")
+                        if not jar:
+                            raise RuntimeError(f"账号 #{sid} 登录 Cookie 写入后校验为空")
+                    finally:
+                        ctx.close()
+            done = self._api_request(
+                "POST",
+                f"/api/agent/migrations/{mid}/target-done",
+                {},
+                token=self._client_token(),
+                timeout=20,
+            )
+            if not done.get("ok"):
+                raise RuntimeError(str(done.get("error") or "确认迁移完成失败"))
+            self.log(
+                f"[迁移] 任务 #{mid}：导入完成，{len(accounts)} 个账号已归属本机 "
+                f"{self._machine_name()}"
+            )
+            try:
+                self.ui(self.refresh_all)
+            except Exception:
+                pass
+        except Exception:
+            # 目标机导入失败：回滚本次新建的本地环境，源机本地数据仍完整
+            for one in reversed(created):
+                try:
+                    env_dir = Path(one["env_dir"])
+                    if env_dir.exists():
+                        shutil.rmtree(env_dir, ignore_errors=True)
+                    if one.get("backup_path") and Path(one["backup_path"]).exists():
+                        shutil.move(one["backup_path"], str(env_dir))
+                    if one.get("created_local"):
+                        delete_account_local(int(one["local_id"]))
+                except Exception:
+                    pass
+            raise
+
+    def _migration_cleanup_task(self, task: dict) -> None:
+        mid = int(task.get("id") or 0)
+        accounts = task.get("accounts") or []
+        sids = {
+            int(item.get("server_account_id") or 0)
+            for item in accounts
+            if isinstance(item, dict) and int(item.get("server_account_id") or 0) > 0
+        }
+        if not sids:
+            self._api_request(
+                "POST", f"/api/agent/migrations/{mid}/source-cleaned", {}, token=self._client_token()
+            )
+            return
+        backup_root = BASE_DIR / ".state" / "browser_envs_migrated"
+        removed = 0
+        for local in list_accounts_local():
+            sid = int(local.get("server_account_id") or 0)
+            if sid not in sids:
+                continue
+            env_dir = account_profile_path(_hydrate_account(local))
+            env_id = str(local.get("env_id") or env_dir.name or f"a{local.get('id')}")
+            try:
+                if env_dir.exists() and env_dir.is_dir():
+                    backup_root.mkdir(parents=True, exist_ok=True)
+                    target = backup_root / f"{env_id}_{int(time.time())}"
+                    shutil.move(str(env_dir), str(target))
+            except Exception as exc:
+                self.log(f"[迁移] 备份旧环境 {env_id} 失败：{exc}")
+            try:
+                lock_path = ENV_LOCKS_DIR / f"{env_id}.lock"
+                if lock_path.exists():
+                    lock_path.unlink()
+            except Exception:
+                pass
+            delete_account_local(int(local.get("id") or 0))
+            removed += 1
+        res = self._api_request(
+            "POST",
+            f"/api/agent/migrations/{mid}/source-cleaned",
+            {},
+            token=self._client_token(),
+            timeout=20,
+        )
+        if not res.get("ok"):
+            raise RuntimeError(str(res.get("error") or "确认清理失败"))
+        self.log(
+            f"[迁移] 任务 #{mid}：旧机已完成清理（{removed} 个账号，环境已备份到 .state/browser_envs_migrated）"
+        )
+        try:
+            self.ui(self.refresh_all)
         except Exception:
             pass
 
@@ -8492,6 +8818,8 @@ class App:
         if not cfg.get("workflow_enabled") or self.busy:
             return
         if not str(cfg.get("api_token") or "").strip():
+            return
+        if getattr(self, "_migration_running", False):
             return
         try:
             slots = max(1, min(5, int(float(str(cfg.get("agent_slots") or 3)))))

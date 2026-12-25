@@ -1079,6 +1079,35 @@ export async function viewAccounts(
       fingerprint_json: string;
     }>();
   const envMap = new Map(envRows.results.map((row) => [row.account_id, row]));
+  const migRows = await env.DB.prepare(
+    "SELECT id, source_machine, target_machine, account_ids, status FROM env_migrations" +
+      " WHERE user_id=? AND status IN ('pending_source','ready_target') ORDER BY id DESC",
+  )
+    .bind(user.id)
+    .all<{
+      id: number;
+      source_machine: string;
+      target_machine: string;
+      account_ids: string;
+      status: string;
+    }>();
+  const migByAccount = new Map<
+    number,
+    { id: number; source_machine: string; target_machine: string; status: string }
+  >();
+  for (const row of migRows.results) {
+    try {
+      const ids = JSON.parse(row.account_ids || "[]");
+      if (Array.isArray(ids)) {
+        for (const aid of ids) {
+          const n = Number(aid);
+          if (n > 0) migByAccount.set(n, row);
+        }
+      }
+    } catch {
+      // ignore malformed migration payload
+    }
+  }
   // 按主页维度汇总发布与互动数据（每条帖子取最新一次互动指标）
   const opsRows = await env.DB.prepare(
     "SELECT p.account_id," +
@@ -1260,8 +1289,9 @@ export async function viewAccounts(
               return parts.join("");
             })();
 
+      const mig = migByAccount.get(r.id);
       const actions: string[] = [];
-      if (cred) {
+      if (cred && !mig) {
         actions.push(`<a class="btn sm" href="/accounts/${r.id}/credentials">更新凭证</a>`);
         actions.push(
           `<form method="post" action="/accounts/${r.id}/requeue" style="display:inline">` +
@@ -1279,6 +1309,37 @@ export async function viewAccounts(
             `<option value="">自动分配</option>${options}</select>` +
             '<button class="btn sm" type="submit">改派</button></form>',
         );
+      }
+      if (mig) {
+        const phase = mig.status === "pending_source" ? "待源机导出" : "待新机导入";
+        actions.push(
+          `<span class="muted mono" style="font-size:11px">迁移 ${e(mig.source_machine)} → ${e(mig.target_machine)}（${phase}）</span>`,
+        );
+        if (mig.status === "pending_source") {
+          actions.push(
+            `<form method="post" action="/accounts/migrations/${mig.id}/cancel" style="display:inline">` +
+              '<button class="btn sm" type="submit">取消迁移</button></form>',
+          );
+        }
+      } else if (envRow && envRow.status !== "retired" && r.status === "active") {
+        const sourceMachine = (envRow.machine_id || machineShown || "").trim();
+        const targets = Array.from(new Set(machines.filter((m) => m && m !== sourceMachine)));
+        if (targets.length) {
+          const opts = targets
+            .map((m) => `<option value="${e(m)}">${e(m)}</option>`)
+            .join("");
+          const label = r.platform === "facebook_profile" ? "整组迁移" : "迁移";
+          const confirmText =
+            r.platform === "facebook_profile"
+              ? "将个人号及其名下主页整组迁移到目标机器？迁移期间暂停发布，源机与目标机客户端需保持在线。"
+              : "将该主页迁移到目标机器？迁移期间暂停发布，源机与目标机客户端需保持在线。";
+          actions.push(
+            `<form method="post" action="/accounts/${r.id}/migrate" style="display:inline-flex;gap:4px;align-items:center"` +
+              ` onsubmit="return confirm('${confirmText}')">` +
+              `<select name="machine" style="width:auto;padding:3px 6px;font-size:12px">${opts}</select>` +
+              `<button class="btn sm" type="submit">${label}</button></form>`,
+          );
+        }
       }
       actions.push(
         `<form method="post" action="/accounts/${r.id}/toggle" style="display:inline">` +
