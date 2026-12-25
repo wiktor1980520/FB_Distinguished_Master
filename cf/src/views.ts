@@ -3065,25 +3065,206 @@ function turnstileField(siteKey = ""): string {
   );
 }
 
-export function viewLogin(error?: string, siteKey = ""): string {
-  const body = `
-<div class="card" style="max-width:420px;margin:60px auto">
-  <h1 style="font-size:20px">登录分发后台</h1>
-  <div class="sub" style="margin-bottom:14px">每个账号的剧、主页、短链、点击和发布包相互隔离。</div>
-  ${error ? `<div class="miss" style="margin-bottom:12px">${e(error)}</div>` : ""}
-  <form method="post" action="/login">
-    <div style="margin-bottom:10px"><label>邮箱</label>
-      <input name="email" type="email" required autocomplete="username" placeholder="admin@wp.local"></div>
-    <div style="margin-bottom:14px"><label>密码</label>
-      <input name="password" type="password" required autocomplete="current-password"></div>
-    ${turnstileField(siteKey)}
-    <button class="btn primary" type="submit" style="width:100%">登录</button>
-  </form>
-  <div class="sub" style="margin:14px 0 0;font-size:12px">
-    还没有账号？<a href="/register" style="color:var(--gold)">使用邀请码注册</a>
-  </div>
-</div>`;
-  return page("登录", "", body, null);
+export function viewLogin(error?: string, siteKey = "", email = ""): string {
+  const key = siteKey.trim();
+  const turnstile = key
+    ? `<div class="turnstile-box"><div class="cf-turnstile" data-sitekey="${e(key)}" data-theme="dark" data-language="zh-cn"></div></div>` +
+      '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>'
+    : "";
+  const alert = error ? `<div class="alert" role="alert">${e(error)}</div>` : "";
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#07090c">
+<title>登录 · 王牌智媒</title>
+<style>
+  :root{
+    --ink:#07090c;--ink-2:#0d1117;--gold:#e3b767;--gold-2:#f4d79c;
+    --line:rgba(227,183,103,.22);--txt:#f2ece0;--muted:#8e8b84;--danger:#ff8080;
+    --serif:"Cormorant Garamond","Bodoni MT","Songti SC","STSong","Noto Serif SC",serif;
+    --sans:"PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{min-height:100%}
+  body{margin:0;background:var(--ink);color:var(--txt);font-family:var(--sans);-webkit-font-smoothing:antialiased;overflow-x:hidden}
+  a{color:inherit;text-decoration:none}
+  .stage{min-height:100vh;min-height:100dvh;display:grid;grid-template-columns:minmax(420px,46%) 1fr}
+
+  /* 左侧品牌视觉 */
+  .visual{
+    position:relative;overflow:hidden;padding:44px 52px;display:flex;flex-direction:column;justify-content:space-between;
+    background:
+      radial-gradient(70% 55% at 22% 18%,rgba(227,183,103,.20),transparent 62%),
+      radial-gradient(90% 70% at 85% 100%,rgba(117,62,18,.42),transparent 60%),
+      linear-gradient(152deg,#0d1015 0%,#0a0c10 46%,#120d08 100%);
+    border-right:1px solid var(--line);
+  }
+  .visual::before{
+    content:"";position:absolute;inset:0;pointer-events:none;opacity:.5;mix-blend-mode:overlay;
+    background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='.22'/%3E%3C/svg%3E");
+  }
+  .beam{position:absolute;width:150%;height:420px;left:-30%;top:16%;pointer-events:none;filter:blur(6px);
+    background:linear-gradient(180deg,transparent,rgba(227,183,103,.09) 45%,transparent);transform:rotate(-24deg)}
+  .beam.b2{top:48%;transform:rotate(18deg);opacity:.55}
+  .brand{position:relative;z-index:2;display:flex;align-items:center;gap:12px}
+  .mark{width:38px;height:38px;border:1px solid var(--gold);display:grid;place-items:center;color:var(--gold);
+    font-family:var(--serif);font-size:21px;font-weight:700;
+    background:linear-gradient(145deg,rgba(227,183,103,.16),transparent)}
+  .brand b{font-weight:600;letter-spacing:.18em;font-size:14px}
+  .brand span{display:block;font-size:9px;letter-spacing:.34em;color:var(--muted);margin-top:3px;text-transform:uppercase}
+
+  .poster-wrap{position:relative;z-index:2;margin:12px 0 0}
+  .kicker{display:inline-flex;align-items:center;gap:10px;font-size:10px;letter-spacing:.4em;
+    color:var(--gold);text-transform:uppercase;margin-bottom:22px}
+  .kicker::before{content:"";width:34px;height:1px;background:var(--gold)}
+  .visual h1{font-family:var(--serif);font-weight:500;font-size:clamp(46px,5.4vw,78px);
+    line-height:1.06;letter-spacing:.02em;margin:0 0 24px}
+  .visual h1 em{font-style:normal;color:var(--gold-2)}
+  .lead{max-width:420px;color:#b9b2a4;font-size:14px;line-height:2;margin:0;font-weight:300;letter-spacing:.04em}
+
+  .cards{position:absolute;right:-38px;bottom:-36px;display:flex;gap:14px;z-index:1;opacity:.9}
+  .poster{width:108px;height:192px;border:1px solid rgba(227,183,103,.3);border-radius:8px;
+    background:linear-gradient(160deg,rgba(227,183,103,.2),rgba(13,17,23,.85) 55%,#090b0f);
+    box-shadow:0 24px 60px rgba(0,0,0,.55);position:relative;overflow:hidden;transform:rotate(7deg)}
+  .poster:nth-child(2){transform:rotate(-3deg) translateY(22px)}
+  .poster:nth-child(3){transform:rotate(12deg) translateY(8px)}
+  .poster::after{content:"";position:absolute;left:10px;bottom:10px;width:34px;height:16px;
+    background:var(--gold);opacity:.55;border-radius:3px}
+
+  .visual-foot{position:relative;z-index:2;display:flex;gap:28px;color:var(--muted);font-size:11px;letter-spacing:.12em}
+  .visual-foot b{display:block;color:var(--txt);font-family:var(--serif);font-size:24px;letter-spacing:0;font-weight:500;margin-bottom:2px}
+
+  /* 右侧登录区 */
+  .panel{position:relative;display:flex;align-items:center;justify-content:center;padding:48px 32px;background:
+    radial-gradient(700px 420px at 78% 8%,rgba(227,183,103,.07),transparent 65%),var(--ink-2)}
+  .panel::after{content:"";position:absolute;inset:24px;border:1px solid rgba(227,183,103,.10);pointer-events:none}
+  .form-box{width:100%;max-width:390px;position:relative;z-index:2;animation:rise .55s ease both}
+  @keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+  .eyebrow{font-size:10px;letter-spacing:.42em;color:var(--gold);text-transform:uppercase;margin-bottom:14px}
+  .form-box h2{font-family:var(--serif);font-weight:500;font-size:36px;margin:0 0 8px;letter-spacing:.04em}
+  .sub{color:var(--muted);font-size:13px;margin:0 0 34px;line-height:1.8}
+
+  .alert{border:1px solid rgba(255,128,128,.42);background:rgba(255,128,128,.08);color:var(--danger);
+    font-size:12px;padding:11px 13px;margin-bottom:18px;border-radius:4px;line-height:1.6}
+
+  .field{position:relative;margin-bottom:24px}
+  .field label{display:block;font-size:10px;letter-spacing:.24em;color:var(--muted);text-transform:uppercase;margin-bottom:9px}
+  .field input{width:100%;background:transparent;border:0;border-bottom:1px solid rgba(242,236,224,.18);
+    color:var(--txt);font-size:15px;font-family:var(--sans);padding:8px 34px 11px 0;outline:none;
+    transition:border-color .25s,box-shadow .25s;border-radius:0}
+  .field input::placeholder{color:#565b62}
+  .field input:focus{border-color:var(--gold);box-shadow:0 1px 0 0 var(--gold)}
+  .field input:-webkit-autofill{-webkit-text-fill-color:var(--txt);-webkit-box-shadow:0 0 0 1000px #0d1117 inset;transition:background-color 9999s}
+  .toggle{position:absolute;right:0;bottom:11px;background:none;border:0;color:var(--muted);cursor:pointer;
+    font-size:11px;padding:4px;letter-spacing:.08em;font-family:var(--sans)}
+  .toggle:hover{color:var(--gold)}
+
+  .turnstile-box{display:flex;align-items:center;border:1px solid rgba(242,236,224,.12);
+    background:rgba(255,255,255,.025);padding:10px 12px;margin-bottom:22px;border-radius:4px;overflow:hidden}
+  .turnstile-box .cf-turnstile{min-height:65px}
+
+  .submit{width:100%;border:1px solid var(--gold);border-radius:3px;cursor:pointer;padding:15px 16px;
+    background:linear-gradient(100deg,#d9a955,#f3d597 55%,#d9a955);color:#1b1307;
+    font-family:var(--sans);font-weight:600;font-size:14px;letter-spacing:.26em;
+    display:flex;align-items:center;justify-content:center;gap:12px;transition:transform .2s,filter .2s}
+  .submit:hover{filter:brightness(1.07);transform:translateY(-1px)}
+  .submit:focus-visible{outline:2px solid var(--gold-2);outline-offset:3px}
+  .submit span{letter-spacing:0;font-size:16px;font-weight:400}
+
+  .foot{margin-top:30px;padding-top:22px;border-top:1px solid rgba(242,236,224,.08);font-size:12px;
+    color:var(--muted);display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+  .foot a{color:var(--gold-2);border-bottom:1px solid rgba(227,183,103,.35);padding-bottom:1px}
+  .foot a:hover{color:var(--gold)}
+  .secure{display:flex;align-items:center;gap:6px;font-size:10px;letter-spacing:.12em;color:#666a6f;margin-top:26px}
+  .secure i{width:6px;height:6px;border-radius:50%;background:#5fbf8f;box-shadow:0 0 8px #5fbf8f;display:inline-block}
+
+  @media(max-width:900px){
+    .stage{grid-template-columns:1fr}
+    .visual{min-height:0;padding:26px 24px;border-right:0;border-bottom:1px solid var(--line);gap:20px}
+    .kicker,.lead,.cards,.visual-foot{display:none}
+    .visual h1{font-size:32px;line-height:1.12;margin:0}
+    .panel{align-items:flex-start;padding:34px 24px 42px}
+    .panel::after{inset:12px}
+    .form-box h2{font-size:30px}
+    .sub{margin-bottom:26px}
+  }
+  @media(prefers-reduced-motion:reduce){
+    *{animation:none!important;transition:none!important}
+  }
+</style>
+</head>
+<body>
+<div class="stage">
+  <section class="visual">
+    <div class="beam"></div><div class="beam b2"></div>
+    <div class="brand">
+      <div class="mark">王</div>
+      <div><b>王牌智媒</b><span>Wangpai Distribution</span></div>
+    </div>
+
+    <div class="poster-wrap">
+      <div class="kicker">Overseas Drama Console</div>
+      <h1>好内容，<br>值得被<em>更多人</em><br>看见。</h1>
+      <p class="lead">从剧集素材、主页矩阵到定时发布，一个账号，调度你的全部海外短剧分发版图。</p>
+    </div>
+
+    <div class="cards" aria-hidden="true">
+      <div class="poster"></div><div class="poster"></div><div class="poster"></div>
+    </div>
+
+    <div class="visual-foot">
+      <div><b>7×24</b>自动化发布</div>
+      <div><b>多租户</b>数据隔离</div>
+      <div><b>全链路</b>运行审计</div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="form-box">
+      <div class="eyebrow">Access Portal</div>
+      <h2>欢迎回来</h2>
+      <p class="sub">登录分发后台，继续管理你的剧集与主页。</p>
+      ${alert}
+      <form method="post" action="/login">
+        <div class="field">
+          <label for="email">邮箱地址</label>
+          <input id="email" name="email" type="email" autocomplete="username" placeholder="admin@wp.local"
+            value="${e(email)}" required autofocus>
+        </div>
+        <div class="field">
+          <label for="password">密码</label>
+          <input id="password" name="password" type="password" autocomplete="current-password"
+            placeholder="请输入登录密码" required>
+          <button class="toggle" type="button" id="togglePwd" aria-label="显示或隐藏密码">显示</button>
+        </div>
+        ${turnstile}
+        <button class="submit" type="submit">登 录 <span>→</span></button>
+      </form>
+
+      <div class="foot">
+        <span>还没有账号？</span>
+        <a href="/register">使用邀请码注册 →</a>
+      </div>
+      <div class="secure"><i></i> 连接已加密 · 数据按账号完全隔离</div>
+    </div>
+  </section>
+</div>
+<script>
+  var pwd = document.getElementById('password');
+  var toggle = document.getElementById('togglePwd');
+  toggle.addEventListener('click', function () {
+    var shown = pwd.type === 'text';
+    pwd.type = shown ? 'password' : 'text';
+    toggle.textContent = shown ? '显示' : '隐藏';
+    toggle.setAttribute('aria-label', shown ? '显示或隐藏密码' : '隐藏密码');
+    pwd.focus();
+  });
+</script>
+</body>
+</html>`;
 }
 
 export function viewRegister(

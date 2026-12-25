@@ -5366,16 +5366,17 @@ app.get("/login", (c) => c.html(viewLogin(undefined, turnstileSiteKey(c.env))));
 app.post("/login", async (c) => {
   const f = await formReader(c);
   const siteKey = turnstileSiteKey(c.env);
+  const postedEmail = f("email").trim();
   if (!(await verifyTurnstile(c, f("cf-turnstile-response")))) {
-    return c.html(viewLogin("人机验证失败，请重试", siteKey), 403);
+    return c.html(viewLogin("人机验证失败，请重试", siteKey, postedEmail), 403);
   }
-  const email = f("email").trim().toLowerCase();
+  const email = postedEmail.toLowerCase();
   const password = f("password");
   const user = await c.env.DB.prepare("SELECT * FROM users WHERE email=?")
     .bind(email)
     .first<User & { password_hash: string }>();
   if (!user || user.status !== "active" || !(await verifyPassword(password, user.password_hash))) {
-    return c.html(viewLogin("邮箱或密码不正确", siteKey), 401);
+    return c.html(viewLogin("邮箱或密码不正确", siteKey, postedEmail), 401);
   }
   setSessionCookie(c, await createSession(user.id, c.env));
   if (user.role === "finance") return c.redirect("/admin/subscriptions", 303);
