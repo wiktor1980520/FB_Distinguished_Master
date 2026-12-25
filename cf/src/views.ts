@@ -3095,11 +3095,11 @@ const AUTH_CSS = `
   .beam{position:absolute;width:150%;height:420px;left:-30%;top:16%;pointer-events:none;filter:blur(6px);
     background:linear-gradient(180deg,transparent,rgba(227,183,103,.09) 45%,transparent);transform:rotate(-24deg)}
   .beam.b2{top:48%;transform:rotate(18deg);opacity:.55}
-  .brand{position:relative;z-index:2;display:flex;align-items:center;gap:10px}
-  .logo{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,#e9b95c,#b97a2b);color:#1a1206;
-    display:grid;place-items:center;font-size:16px;font-weight:800;line-height:1}
-  .brand b{font-weight:700;letter-spacing:.04em;font-size:17px}
-  .brand .brand-sub{display:block;font-size:9px;letter-spacing:.3em;color:var(--muted);margin-top:3px}
+  .brand{position:relative;z-index:2;display:flex;align-items:center;gap:13px}
+  .logo{width:44px;height:44px;border-radius:11px;background:linear-gradient(135deg,#e9b95c,#b97a2b);color:#1a1206;
+    display:grid;place-items:center;font-size:24px;font-weight:800;line-height:1;box-shadow:0 6px 18px rgba(0,0,0,.28)}
+  .brand b{font-weight:700;letter-spacing:.02em;font-size:22px;line-height:1.1}
+  .brand .brand-sub{display:block;font-size:12px;letter-spacing:.22em;color:#c8beac;margin-top:5px;font-weight:500}
 
   .poster-wrap{position:relative;z-index:2;margin:12px 0 0}
   .kicker{display:inline-flex;align-items:center;gap:10px;font-size:10px;letter-spacing:.4em;
@@ -3120,8 +3120,8 @@ const AUTH_CSS = `
   .poster::after{content:"";position:absolute;left:10px;bottom:10px;width:34px;height:16px;
     background:var(--gold);opacity:.55;border-radius:3px}
 
-  .visual-foot{position:relative;z-index:2;display:flex;gap:28px;color:var(--muted);font-size:11px;letter-spacing:.12em}
-  .visual-foot b{display:block;color:var(--txt);font-family:var(--serif);font-size:24px;letter-spacing:0;font-weight:500;margin-bottom:2px}
+  .visual-foot{position:relative;z-index:2;display:flex;gap:28px;color:#a8a092;font-size:12px;letter-spacing:.06em}
+  .visual-foot b{display:block;color:var(--txt);font-family:var(--serif);font-size:25px;letter-spacing:0;font-weight:500;margin-bottom:3px}
 
   /* 右侧登录 / 验证区 */
   .panel{position:relative;display:flex;align-items:center;justify-content:center;padding:48px 32px;background:
@@ -3186,6 +3186,9 @@ const AUTH_CSS = `
   .secure{display:flex;align-items:center;gap:6px;font-size:10px;letter-spacing:.12em;color:#666a6f;margin-top:26px}
   .secure i{width:6px;height:6px;border-radius:50%;background:#5fbf8f;box-shadow:0 0 8px #5fbf8f;display:inline-block}
 
+  @media(min-width:901px) and (max-width:1100px){
+    .kicker{font-size:9px;letter-spacing:.26em;white-space:nowrap}
+  }
   @media(max-width:900px){
     .stage{grid-template-columns:1fr}
     .visual{min-height:0;padding:26px 24px;border-right:0;border-bottom:1px solid var(--line);gap:20px}
@@ -3221,9 +3224,9 @@ function authVisual(): string {
     </div>
 
     <div class="visual-foot">
-      <div><b>7×24</b>自动化发布</div>
-      <div><b>多租户</b>数据隔离</div>
-      <div><b>全链路</b>运行审计</div>
+      <div><b>7×24</b>自动定时发布</div>
+      <div><b>多主页</b>矩阵统一排期</div>
+      <div><b>每一步</b>发布进度可查</div>
     </div>
   </section>`;
 }
@@ -3262,7 +3265,7 @@ export function viewLogin(error?: string, email = ""): string {
       <form method="post" action="/login">
         <div class="field">
           <label for="email">邮箱地址</label>
-          <input id="email" name="email" type="email" autocomplete="username" placeholder="admin@wp.local"
+          <input id="email" name="email" type="email" autocomplete="username" placeholder="请输入邮箱"
             value="${e(email)}" required autofocus>
         </div>
         <div class="field">
