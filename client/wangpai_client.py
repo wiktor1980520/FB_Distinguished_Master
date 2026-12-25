@@ -77,7 +77,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-24.50"
+CLIENT_VERSION = "2026-12-25.51"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -143,8 +143,8 @@ def update_exe_url(role: str | None = None) -> str:
 
 
 def update_app_url(role: str | None = None) -> str:
-    """精简模式的程序包更新地址（zip，仅包含 wangpai_client.py）。"""
-    return f"{DEFAULT_BASE}/download/thin/wangpai-{role or APP_ROLE}-app.zip"
+    """精简模式的程序包更新地址（zip，仅包含程序脚本）。"""
+    return f"{DEFAULT_BASE}/download/thin/fastdrama-{role or APP_ROLE}-app.zip"
 MACHINE_NAME = (os.environ.get("COMPUTERNAME") or socket.gethostname()).strip() or "unknown"
 LOGIN_URL = "https://haiwai.yd126.com/"
 HOME_URL = "https://haiwai.yd126.com/h5/next/abroad/home"

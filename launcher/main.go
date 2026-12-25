@@ -77,7 +77,7 @@ func ensureAppScript(appDir, role, base string) (string, error) {
 	if fi, err := os.Stat(target); err == nil && !fi.IsDir() && fi.Size() > 50*1024 {
 		return target, nil
 	}
-	url := fmt.Sprintf("%s/download/thin/wangpai-%s-app.zip?t=%d", base, role, time.Now().Unix())
+	url := fmt.Sprintf("%s/download/thin/fastdrama-%s-app.zip?t=%d", base, role, time.Now().Unix())
 	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Get(url)
 	if err != nil {
@@ -131,22 +131,37 @@ func ensureAppScript(appDir, role, base string) (string, error) {
 	return target, nil
 }
 
-func findRuntimeDir(appDir string) string {
+func runtimeExeIn(dir string) string {
+	for _, name := range []string{"fastdrama-runtime.exe", "wangpai-runtime.exe"} {
+		p := filepath.Join(dir, name)
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+func findRuntimeExe(appDir string) string {
 	var candidates []string
 	if v := strings.TrimSpace(os.Getenv("WANGPAI_RUNTIME_DIR")); v != "" {
 		candidates = append(candidates, v)
 	}
 	candidates = append(candidates,
-		`D:\wangpai-runtime`,
-		filepath.Join(appDir, "wangpai-runtime"),
+		`D:\fastdrama-runtime`,
+		filepath.Join(appDir, "fastdrama-runtime"),
 		filepath.Join(appDir, "runtime"),
 	)
+	if local := os.Getenv("LOCALAPPDATA"); local != "" {
+		candidates = append(candidates, filepath.Join(local, "fastdrama-runtime"))
+	}
+	// 兼容之前已装过 wangpai-runtime 的机器，避免重复下载
+	candidates = append(candidates, `D:\wangpai-runtime`)
 	if local := os.Getenv("LOCALAPPDATA"); local != "" {
 		candidates = append(candidates, filepath.Join(local, "wangpai-runtime"))
 	}
 	for _, dir := range candidates {
-		if fi, err := os.Stat(filepath.Join(dir, "wangpai-runtime.exe")); err == nil && !fi.IsDir() {
-			return dir
+		if p := runtimeExeIn(dir); p != "" {
+			return p
 		}
 	}
 	return ""
@@ -173,14 +188,17 @@ func setEnv(env []string, key, value string) []string {
 }
 
 func runSetupIfPresent(appDir string) bool {
-	setup := filepath.Join(appDir, "wangpai-runtime-setup.exe")
-	if fi, err := os.Stat(setup); err != nil || fi.IsDir() {
-		return false
+	for _, name := range []string{"fastdrama-runtime-setup.exe", "wangpai-runtime-setup.exe"} {
+		setup := filepath.Join(appDir, name)
+		if fi, err := os.Stat(setup); err != nil || fi.IsDir() {
+			continue
+		}
+		cmd := exec.Command(setup, "-auto")
+		cmd.Dir = appDir
+		_ = cmd.Run()
+		return true
 	}
-	cmd := exec.Command(setup, "-auto")
-	cmd.Dir = appDir
-	_ = cmd.Run()
-	return true
+	return false
 }
 
 func main() {
@@ -192,25 +210,25 @@ func main() {
 	role := detectRole()
 	base := baseURL()
 
-	runtimeDir := findRuntimeDir(appDir)
-	if runtimeDir == "" {
+	runtimeExe := findRuntimeExe(appDir)
+	if runtimeExe == "" {
 		if runSetupIfPresent(appDir) {
-			runtimeDir = findRuntimeDir(appDir)
+			runtimeExe = findRuntimeExe(appDir)
 		}
 	}
-	if runtimeDir == "" {
-		messageBox("海外短剧分发",
-			"未找到共享运行环境。\n\n请先运行 wangpai-runtime-setup.exe 安装运行环境（每台机器只需安装一次），\n安装完成后再启动本程序。", 0x10)
+	if runtimeExe == "" {
+		messageBox("FastDrama 海外短剧分发",
+			"未找到共享运行环境。\n\n请先运行 fastdrama-runtime-setup.exe 安装运行环境（每台机器只需安装一次），\n安装完成后再启动本程序。", 0x10)
 		return
 	}
+	runtimeDir := filepath.Dir(runtimeExe)
 
 	script, err := ensureAppScript(appDir, role, base)
 	if err != nil {
-		messageBox("海外短剧分发", fmt.Sprintf("准备程序文件失败：\n%v", err), 0x10)
+		messageBox("FastDrama 海外短剧分发", fmt.Sprintf("准备程序文件失败：\n%v", err), 0x10)
 		return
 	}
 
-	runtimeExe := filepath.Join(runtimeDir, "wangpai-runtime.exe")
 	env := os.Environ()
 	env = setEnv(env, "WANGPAI_APP_DIR", appDir)
 	env = setEnv(env, "WANGPAI_ROLE", role)
@@ -222,7 +240,7 @@ func main() {
 	cmd.Dir = appDir
 	cmd.Env = env
 	if err := cmd.Start(); err != nil {
-		messageBox("海外短剧分发", fmt.Sprintf("启动运行环境失败：\n%v", err), 0x10)
+		messageBox("FastDrama 海外短剧分发", fmt.Sprintf("启动运行环境失败：\n%v", err), 0x10)
 		return
 	}
 	_ = cmd.Wait()

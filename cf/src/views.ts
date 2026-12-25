@@ -2820,7 +2820,7 @@ export function viewDownload(user?: User | null): string {
   const body = `
 <div class="hero">
   <div>
-    <div class="eyebrow">CLIENT DOWNLOAD · 精简运行环境版 v2026-12-24.50</div>
+    <div class="eyebrow">FASTDRAMA CLIENT DOWNLOAD · 精简运行环境版 v2026-12-25.51</div>
     <h1>桌面客户端下载</h1>
     <div class="sub">选剧程序与发布程序已拆分为独立程序：选剧装在中心机器，发布装在云电脑。共享运行环境每台机器只安装一次，后续程序更新只下载约 195KB。</div>
   </div>
@@ -2828,35 +2828,35 @@ export function viewDownload(user?: User | null): string {
 <div class="card" style="border-color:var(--gold)">
   <div class="eyebrow" style="color:var(--gold)">第一步 · 每台机器只需安装一次</div>
   <h2>共享运行环境安装包（63.5MB）</h2>
-  <p class="muted">运行 <span class="mono">wangpai-runtime-setup.exe</span>，默认安装到 <span class="mono">D:\\wangpai-runtime</span>（D 盘不可用时自动改到 <span class="mono">%LOCALAPPDATA%\\wangpai-runtime</span>）。安装包已包含 Python、tkinter、Playwright 驱动与 Pillow，机器上不需要单独安装 Python。</p>
+  <p class="muted">运行 <span class="mono">fastdrama-runtime-setup.exe</span>，默认安装到 <span class="mono">D:\\fastdrama-runtime</span>（D 盘不可用时自动改到 <span class="mono">%LOCALAPPDATA%\\fastdrama-runtime</span>）。安装包已包含 Python、tkinter、Playwright 驱动与 Pillow，机器上不需要单独安装 Python。</p>
   <ul class="bullets">
     <li>同一版本重复运行会自动跳过，不会重复安装。</li>
     <li>如果把它和启动器放在同一个运营目录，启动器找不到运行环境时会自动调用它安装。</li>
   </ul>
-  <div class="actions"><a class="btn primary" href="/download/thin/wangpai-runtime-setup.exe">下载 wangpai-runtime-setup.exe</a></div>
+  <div class="actions"><a class="btn primary" href="/download/thin/fastdrama-runtime-setup.exe">下载 fastdrama-runtime-setup.exe</a></div>
 </div>
 <div class="grid2">
   <div class="card">
     <div class="eyebrow">第二步 · 选剧机器（5.7MB）</div>
-    <h2>选剧启动器 wangpai-pull.exe</h2>
-    <p class="muted">放到原来的选剧运营目录，覆盖旧的 <span class="mono">wangpai-pull.exe</span>；原来的 <span class="mono">.state</span>、<span class="mono">downloads</span>、<span class="mono">local_dramas</span>、<span class="mono">config.json</span> 保留不动。</p>
+    <h2>选剧启动器 fastdrama-pull.exe</h2>
+    <p class="muted">放到原来的选剧运营目录，覆盖旧的 <span class="mono">fastdrama-pull.exe</span>；原来的 <span class="mono">.state</span>、<span class="mono">downloads</span>、<span class="mono">local_dramas</span>、<span class="mono">config.json</span> 保留不动。</p>
     <p class="muted">首次启动自动下载约 195KB 的最新程序脚本，保留「同步我的王牌链接」和共享剧库同步能力。</p>
-    <a class="btn primary" href="/download/thin/wangpai-pull.exe">下载 wangpai-pull.exe</a>
+    <a class="btn primary" href="/download/thin/fastdrama-pull.exe">下载 fastdrama-pull.exe</a>
   </div>
   <div class="card">
     <div class="eyebrow">第二步 · 发布机器（5.7MB）</div>
-    <h2>发布启动器 wangpai-publish.exe</h2>
-    <p class="muted">放到原来的发布运营目录，覆盖旧的 <span class="mono">wangpai-publish.exe</span>；原有数据目录、FB 登录态和机器配置全部保留。</p>
+    <h2>发布启动器 fastdrama-publish.exe</h2>
+    <p class="muted">放到原来的发布运营目录，覆盖旧的 <span class="mono">fastdrama-publish.exe</span>；原有数据目录、FB 登录态和机器配置全部保留。</p>
     <p class="muted">首次启动自动下载约 195KB 的最新程序脚本，支持共享剧库、各自王牌链接与 EP 标识封面。</p>
-    <a class="btn primary" href="/download/thin/wangpai-publish.exe">下载 wangpai-publish.exe</a>
+    <a class="btn primary" href="/download/thin/fastdrama-publish.exe">下载 fastdrama-publish.exe</a>
   </div>
 </div>
 <div class="card" style="border-color:var(--gold)">
   <h2>操作指导（每台机器只需做一次）</h2>
   <ul class="bullets">
-    <li><b>第 1 步：</b>下载并运行 <span class="mono">wangpai-runtime-setup.exe</span>，看到“运行环境安装完成”即可，默认装到 <span class="mono">D:\\wangpai-runtime</span>。</li>
-    <li><b>第 2 步：</b>下载对应角色的启动器（<span class="mono">wangpai-pull.exe</span> 或 <span class="mono">wangpai-publish.exe</span>），放到原运营目录替换旧 exe；如果启动器和运行环境安装包在同一目录，也可以直接双击启动器，它会自动调用安装程序。</li>
-    <li><b>第 3 步：</b>双击新启动器，首次会自动下载最新程序脚本（约 195KB）并打开程序，标题栏版本应为 <span class="mono">2026-12-24.50</span>。</li>
+    <li><b>第 1 步：</b>下载并运行 <span class="mono">fastdrama-runtime-setup.exe</span>，看到“运行环境安装完成”即可，默认装到 <span class="mono">D:\\fastdrama-runtime</span>。</li>
+    <li><b>第 2 步：</b>下载对应角色的启动器（<span class="mono">fastdrama-pull.exe</span> 或 <span class="mono">fastdrama-publish.exe</span>），放到原运营目录替换旧 exe；如果启动器和运行环境安装包在同一目录，也可以直接双击启动器，它会自动调用安装程序。</li>
+    <li><b>第 3 步：</b>双击新启动器，首次会自动下载最新程序脚本（约 195KB）并打开程序，标题栏版本应为 <span class="mono">2026-12-25.51</span>。</li>
     <li><b>之后：</b>程序内「检查更新」/自动更新只下载约 195KB 的 app zip，通过启动器重启，不再下载 75MB 的完整 exe。</li>
   </ul>
   <p class="muted">旧版完整 exe（v2026-12-24.49）不会自动迁移到精简模式，需要按上述步骤手动替换一次；数据目录保持原处即可。只有 Python/浏览器驱动等运行环境变化时才需要重新运行运行环境安装包。</p>
@@ -3796,8 +3796,8 @@ export function viewManual(user: User): string {
       <table>
         <thead><tr><th>程序</th><th>部署</th><th>主要功能</th></tr></thead>
         <tbody>
-          <tr><td>选剧程序 <span class="mono">wangpai-pull.exe</span></td><td>1 台中心机器</td><td>登录王牌智媒，拉取剧集、封面与前 3 集，自动上传服务端并登记剧集；含「上传状态」与运行日志</td></tr>
-          <tr><td>发布程序 <span class="mono">wangpai-publish.exe</span></td><td>多台云电脑</td><td>本地视频库、FB 主页管理、发布计划、本机设置、Agent 自动发布、状态上报、运行日志</td></tr>
+          <tr><td>选剧程序 <span class="mono">fastdrama-pull.exe</span></td><td>1 台中心机器</td><td>登录王牌智媒，拉取剧集、封面与前 3 集，自动上传服务端并登记剧集；含「上传状态」与运行日志</td></tr>
+          <tr><td>发布程序 <span class="mono">fastdrama-publish.exe</span></td><td>多台云电脑</td><td>本地视频库、FB 主页管理、发布计划、本机设置、Agent 自动发布、状态上报、运行日志</td></tr>
         </tbody>
       </table>
       <ul>

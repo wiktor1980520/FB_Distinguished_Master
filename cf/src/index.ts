@@ -3587,7 +3587,8 @@ app.get("/download/wangpai-hitlist.exe", (c) =>
 // 精简模式：小型启动器、共享运行环境安装包、程序更新包与更新清单（R2: downloads/thin/*）
 app.get("/download/thin/:name", async (c) => {
   const name = c.req.param("name");
-  if (!/^wangpai-[a-z0-9.-]+\.(exe|zip)$/.test(name) && name !== "version.json") {
+  const safeName = /^(?:fastdrama|wangpai)-[a-z0-9.-]+\.(?:exe|zip)$/.test(name);
+  if (!safeName && name !== "version.json") {
     return c.notFound();
   }
   const obj = await c.env.ASSETS.get(`downloads/thin/${name}`);

@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const runtimeVersion = "2026-12-24-r1"
+const runtimeVersion = "2026-12-25-r1"
 
 //go:embed wangpai-runtime.zip
 var runtimeZip []byte
@@ -29,12 +29,12 @@ type runtimeMarker struct {
 
 func defaultTarget() string {
 	if _, err := os.Stat(`D:\`); err == nil {
-		return `D:\wangpai-runtime`
+		return `D:\fastdrama-runtime`
 	}
 	if local := os.Getenv("LOCALAPPDATA"); local != "" {
-		return filepath.Join(local, "wangpai-runtime")
+		return filepath.Join(local, "fastdrama-runtime")
 	}
-	return `C:\wangpai-runtime`
+	return `C:\fastdrama-runtime`
 }
 
 func readMarker(dir string) string {
@@ -107,7 +107,7 @@ func extractTree(zr *zip.Reader, dest string) error {
 }
 
 func main() {
-	dirFlag := flag.String("dir", "", "安装目录（默认 D:\\wangpai-runtime）")
+	dirFlag := flag.String("dir", "", "安装目录（默认 D:\\fastdrama-runtime）")
 	autoFlag := flag.Bool("auto", false, "由启动器自动调用，不输出结束提示")
 	forceFlag := flag.Bool("force", false, "强制重新安装")
 	flag.Parse()
@@ -120,11 +120,11 @@ func main() {
 	if err == nil {
 		target = absTarget
 	}
-	fmt.Printf("王牌分发客户端 · 共享运行环境安装程序 (%s)\n", runtimeVersion)
+	fmt.Printf("FastDrama 客户端 · 共享运行环境安装程序 (%s)\n", runtimeVersion)
 	fmt.Printf("安装目录：%s\n", target)
 
 	if !*forceFlag && readMarker(target) == runtimeVersion {
-		if _, err := os.Stat(filepath.Join(target, "wangpai-runtime.exe")); err == nil {
+		if _, err := os.Stat(filepath.Join(target, "fastdrama-runtime.exe")); err == nil {
 			fmt.Println("当前已安装相同版本的运行环境，无需重复安装。")
 			if !*autoFlag {
 				fmt.Println("如需重装可加参数 -force。")
@@ -166,6 +166,6 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Println("运行环境安装完成。")
-	fmt.Println("之后运行程序目录下的 wangpai-publish.exe 或 wangpai-pull.exe 即可；")
+	fmt.Println("之后运行程序目录下的 fastdrama-publish.exe 或 fastdrama-pull.exe 即可；")
 	fmt.Println("程序更新只会下载几百 KB 的程序包。")
 }
