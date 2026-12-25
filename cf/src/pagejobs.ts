@@ -66,8 +66,9 @@ export function cleanReportedPageName(raw: string | null | undefined): string {
   if (text.startsWith("管理") || text.endsWith("專頁")) return "";
   return text.slice(0, 120);
 }
-const WARMUP_MIN_HOURS = 4;
-const WARMUP_MAX_HOURS = 8;
+// 新主页冷启动养号期：创建后先静养 24–48 小时再开始排期，避免刚建页就发内容触发风控
+const WARMUP_MIN_HOURS = 24;
+const WARMUP_MAX_HOURS = 48;
 const MAX_ATTEMPTS = 3;
 const MACHINE_DAILY_PAGES = 3;
 const DAILY_PER_ACCOUNT = 1;
@@ -491,7 +492,7 @@ export async function settlePageCreated(
   // 账号显示名优先用客户端从新建 FB 主页读回的真实名称；任务名 job.name 保留，用于重试/记录
   const pageName = cleanReportedPageName(actualName) || job.name;
   const now = nowTs();
-  // 新主页启动冷却随机 4–8 小时，避免所有新页同一时刻开跑
+  // 新主页启动养号期随机 24–48 小时，既避免刚建页就发内容，也避免所有新页同一时刻开跑
   const warmupHours =
     WARMUP_MIN_HOURS + Math.floor(Math.random() * (WARMUP_MAX_HOURS - WARMUP_MIN_HOURS + 1));
   const warmupUntil = new Date(Date.now() + 8 * 3600_000 + warmupHours * 3600_000)

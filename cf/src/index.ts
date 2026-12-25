@@ -11,6 +11,8 @@ import {
   accountDailyLimit,
   accountDailyLimitOn,
   assetFolder,
+  parseBeijingTsMs,
+  staggerGapBetweenAccounts,
   beijingToMarketDate,
   beijingToMarketText,
   planDayNo,
@@ -1311,6 +1313,59 @@ const isAuthFailureText = (text: string): boolean => Boolean(text) && AUTH_FAIL_
 const BLOCK_FAIL_RE =
   /temporarily\s+blocked|going\s+too\s+fast|misusing\s+this\s+feature|被临时限制|临时限制|暂时.{0,4}(?:封锁|封禁|屏蔽|限制)|风控限制/i;
 const isBlockFailureText = (text: string): boolean => Boolean(text) && BLOCK_FAIL_RE.test(text);
+// 发布前检查找不到主页发布框/发布入口：不上传发布，主页转人工检查
+const PAGE_ENTRY_FAIL_RE =
+  /未找到主页发布框|找不到主页发布框|未找到主页发布入口|没有.{0,8}建立\s*Reel.{0,4}入口|未找到照片\/视频按钮|无法进入批量上传|批量上传页没有接收视频文件|未找到\s*Reel\s*视频上传入口/i;
+const isPageEntryFailureText = (text: string): boolean =>
+  Boolean(text) && PAGE_ENTRY_FAIL_RE.test(text);
+// 同源个人号风控联动暂停时长：临时限制/验证类 24 小时，普通登录失效 60 分钟
+const SOURCE_RISK_PAUSE_MINUTES = 24 * 60;
+const SOURCE_LOGIN_PAUSE_MINUTES = 60;
+const RISK_VERIFY_RE = /验证|checkpoint|security|身份|风控|受限|停用|被封|封锁|封禁/i;
+
+/**
+ * 同来源个人号下的某个主页出现风控/登录异常时，暂停同源其他启用中主页继续接任务。
+ * 返回被暂停的主页列表（供审计/告警），暂停原因写入 pause_reason 供看板展示。
+ */
+async function pauseSameSourcePages(
+  db: D1Database,
+  userId: number,
+  failedAccountId: number,
+  failedReason: string,
+  minutes: number,
+): Promise<{ sourceId: number; paused: Array<{ id: number; name: string }> }> {
+  const failed = await db
+    .prepare("SELECT COALESCE(source_account_id,0) AS source_account_id FROM accounts WHERE user_id=? AND id=?")
+    .bind(userId, failedAccountId)
+    .first<{ source_account_id: number }>();
+  const sourceId = Number(failed?.source_account_id || 0);
+  if (!sourceId) return { sourceId: 0, paused: [] };
+  const siblings = await db
+    .prepare(
+      "SELECT id,name FROM accounts WHERE user_id=? AND platform='facebook' AND source_account_id=?" +
+        " AND id<>? AND status='active' ORDER BY id",
+    )
+    .bind(userId, sourceId, failedAccountId)
+    .all<{ id: number; name: string }>();
+  if (!siblings.results.length) return { sourceId, paused: [] };
+  const until = tsPlusMinutes(minutes);
+  const reason = `同源个人号 #${sourceId} 风控联动暂停（主页 #${failedAccountId} ${failedReason}）`.slice(0, 180);
+  for (const row of siblings.results) {
+    await db
+      .prepare(
+        "UPDATE accounts SET paused_until=?, pause_reason=?" +
+          " WHERE user_id=? AND id=? AND status='active'",
+      )
+      .bind(until, reason, userId, row.id)
+      .run();
+  }
+  return { sourceId, paused: siblings.results };
+}
+
+/** 北京时间字符串 → 毫秒时间戳对应的北京秒级字符串。 */
+function beijingTsOf(ms: number): string {
+  return new Date(ms + 8 * 3600_000).toISOString().slice(0, 19).replace("T", " ");
+}
 
 /**
  * 客户端领取服务端导入的 FB 账号：只取分配给本机或未分配的待下发账号，
@@ -1721,7 +1776,7 @@ app.post("/api/agent/accounts/:id/cookie", async (c) => {
   await db
     .prepare(
       "UPDATE accounts SET status='active', last_error='', manual_note='', fail_streak=0," +
-        " paused_until='' WHERE user_id=? AND id=?",
+        " paused_until='', pause_reason='' WHERE user_id=? AND id=?",
     )
     .bind(user.id, id)
     .run();
@@ -2242,6 +2297,69 @@ app.get("/api/agent/jobs", async (c) => {
     publishedTodayMap.set(Number(row.account_id), Number(row.c ?? 0));
   }
   const origin = originOf(c);
+  // 同机/同源错峰：同一机器或同一来源个人号下，不同主页发布至少间隔 30–60 分钟；
+  // 近期已发布或正在发布中的主页会占用错峰窗口，其他主页需等到窗口释放后再领取任务。
+  const staggerRows = await db
+    .prepare(
+      "SELECT p.account_id, p.status, p.published_at, a.machine," +
+        " COALESCE(a.source_account_id,0) AS source_account_id" +
+        " FROM posts p JOIN accounts a ON a.id=p.account_id" +
+        " WHERE p.user_id=? AND a.platform='facebook'" +
+        " AND ((p.status='published' AND datetime(p.published_at)>=datetime(?))" +
+        "   OR (p.status='processing' AND p.lease_until>?))",
+    )
+    .bind(user.id, tsPlusMinutes(-120), now)
+    .all<{
+      account_id: number;
+      status: string;
+      published_at: string | null;
+      machine: string | null;
+      source_account_id: number;
+    }>();
+  interface StaggerEntry {
+    accountId: number;
+    machine: string;
+    sourceId: number;
+    atMs: number;
+  }
+  const staggerEntries: StaggerEntry[] = [];
+  for (const r of staggerRows.results) {
+    const atMs = r.status === "processing" ? Date.now() : parseBeijingTsMs(r.published_at);
+    if (!Number.isFinite(atMs)) continue;
+    // 忽略明显异常的未来时间（历史回填/时钟漂移），避免错峰窗口被误占
+    if (r.status !== "processing" && atMs > Date.now() + 60_000) continue;
+    staggerEntries.push({
+      accountId: Number(r.account_id),
+      machine: (r.machine || "").trim(),
+      sourceId: Number(r.source_account_id || 0),
+      atMs,
+    });
+  }
+  const staggerReleaseMs = (accountId: number, accountMachine: string, accountSourceId: number): number => {
+    const m = (accountMachine || "").trim();
+    const src = Number(accountSourceId || 0);
+    const nowMs = Date.now();
+    let release = 0;
+    for (const e of staggerEntries) {
+      if (e.accountId === accountId) continue;
+      const sameMachine = Boolean(m) && e.machine === m;
+      const sameSource = src > 0 && e.sourceId === src;
+      if (!sameMachine && !sameSource) continue;
+      const gap = staggerGapBetweenAccounts(accountId, e.accountId, todayKey);
+      const until = e.atMs + gap * 60000;
+      if (until > nowMs && until > release) release = until;
+    }
+    return release;
+  };
+  let staggerSkipped = 0;
+  let staggerNextMs = 0;
+  const staggerBlocked = (accountId: number, accountMachine: string, accountSourceId: number): boolean => {
+    const release = staggerReleaseMs(accountId, accountMachine, accountSourceId);
+    if (!release) return false;
+    staggerSkipped += 1;
+    if (!staggerNextMs || release < staggerNextMs) staggerNextMs = release;
+    return true;
+  };
   // 批量发集：账号当日可发上限 >=3 时，按「同一主页 + 同一部剧的 3 集」整批下发，
   // 客户端用 Meta Business Suite 批量上传页一次上传多条并按原计划时间逐行排期。
   // 旧客户端不传 batch=1，保持原来的单条领取逻辑完全不变。
@@ -2269,6 +2387,7 @@ app.get("/api/agent/jobs", async (c) => {
           ` ${EP_PREFIX_SQL} AS ep_asset_prefix,` +
           " a.id AS account_id, a.name AS account_name, a.page_url AS account_page_url," +
           " a.created_at AS account_created_at, a.fail_streak, a.paused_until," +
+          " COALESCE(a.machine,'') AS account_machine, COALESCE(a.source_account_id,0) AS account_source_id," +
           " COALESCE(t.timezone,ap.timezone,'Asia/Shanghai') AS plan_tz," +
           " COALESCE(ap.start_date,'') AS plan_start_date, COALESCE(t.stages,ap.stages,'') AS plan_stages" +
           " FROM posts p JOIN plans pl ON p.plan_id=pl.id JOIN episodes e ON p.episode_id=e.id" +
@@ -2306,6 +2425,8 @@ app.get("/api/agent/jobs", async (c) => {
         account_created_at: string;
         fail_streak: number;
         paused_until: string;
+        account_machine: string;
+        account_source_id: number;
         plan_tz: string;
         plan_start_date: string;
         plan_stages: string;
@@ -2322,6 +2443,9 @@ app.get("/api/agent/jobs", async (c) => {
       if (trigger.scheduled_at > now) continue;
       const accountId = Number(trigger.account_id);
       if (batchClaimedAccounts.has(accountId)) continue;
+      if (staggerBlocked(accountId, trigger.account_machine || "", Number(trigger.account_source_id || 0))) {
+        continue;
+      }
       const target = beijingToMarketDate(trigger.scheduled_at, trigger.plan_tz);
       const startDate = String(trigger.plan_start_date || trigger.account_created_at || "").slice(0, 10);
       const stages = String(trigger.plan_stages || "");
@@ -2372,6 +2496,12 @@ app.get("/api/agent/jobs", async (c) => {
         continue;
       }
       batchClaimedAccounts.add(accountId);
+      staggerEntries.push({
+        accountId,
+        machine: (trigger.account_machine || "").trim(),
+        sourceId: Number(trigger.account_source_id || 0),
+        atMs: Date.now(),
+      });
       batches.push({
         batch_id: `b${accountId}-${trigger.episode_id}`,
         account_id: accountId,
@@ -2420,6 +2550,7 @@ app.get("/api/agent/jobs", async (c) => {
         ` ${EP_PREFIX_SQL} AS ep_asset_prefix,` +
         " a.id AS account_id, a.name AS account_name, a.page_url AS account_page_url," +
         " a.created_at AS account_created_at, a.fail_streak, a.paused_until," +
+        " COALESCE(a.machine,'') AS account_machine, COALESCE(a.source_account_id,0) AS account_source_id," +
         " COALESCE(t.timezone,ap.timezone,'Asia/Shanghai') AS plan_tz" +
         " FROM posts p JOIN plans pl ON p.plan_id=pl.id JOIN episodes e ON p.episode_id=e.id" +
         " JOIN accounts a ON p.account_id=a.id" +
@@ -2458,6 +2589,8 @@ app.get("/api/agent/jobs", async (c) => {
       account_created_at: string;
       fail_streak: number;
       paused_until: string;
+      account_machine: string;
+      account_source_id: number;
       plan_tz: string;
     }>();
 
@@ -2466,6 +2599,9 @@ app.get("/api/agent/jobs", async (c) => {
   for (const row of rows.results) {
     if (jobs.length + batches.length >= limit) break;
     if (batchClaimedAccounts.has(Number(row.account_id))) continue;
+    if (staggerBlocked(Number(row.account_id), row.account_machine || "", Number(row.account_source_id || 0))) {
+      continue;
+    }
     if (!inPolicyWindowAt(policy.windows, row.plan_tz)) {
       windowSkipped++;
       continue;
@@ -2482,6 +2618,12 @@ app.get("/api/agent/jobs", async (c) => {
       .bind(lease, user.id, row.id, now, user.id, row.account_id, row.id, now)
       .run();
     if (!claimed.meta.changes) continue;
+    staggerEntries.push({
+      accountId: Number(row.account_id),
+      machine: (row.account_machine || "").trim(),
+      sourceId: Number(row.account_source_id || 0),
+      atMs: Date.now(),
+    });
     jobs.push({
       ...row,
       video_url: row.video_file ? assetPublicUrl(origin, row.ep_asset_prefix, row.video_file) : "",
@@ -2512,6 +2654,20 @@ app.get("/api/agent/jobs", async (c) => {
         batches: [],
         reason: "outside_window",
         next_due_at: nextAt,
+        env_refreshes: envRefreshes,
+      });
+    }
+    if (staggerSkipped && staggerNextMs) {
+      const staggerAt = beijingTsOf(Math.max(Date.now() + 60_000, staggerNextMs + 1000));
+      // 若还有更早到点的正常计划，按更早时间唤醒；已过期但被错峰拦截的计划则等错峰窗口释放
+      const nextDue = nextAt && nextAt > now && nextAt < staggerAt ? nextAt : staggerAt;
+      return c.json({
+        ok: true,
+        count: 0,
+        jobs: [],
+        batches: [],
+        reason: "stagger_wait",
+        next_due_at: nextDue,
         env_refreshes: envRefreshes,
       });
     }
@@ -2576,7 +2732,7 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
       .run();
     if (post) {
       await db
-        .prepare("UPDATE accounts SET fail_streak=0, paused_until='' WHERE user_id=? AND id=?")
+        .prepare("UPDATE accounts SET fail_streak=0, paused_until='', pause_reason='' WHERE user_id=? AND id=?")
         .bind(user.id, post.account_id)
         .run();
     }
@@ -2611,21 +2767,48 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
     .run();
   const authFailed = Boolean(post) && isAuthFailureText(message);
   const blockFailed = Boolean(post) && isBlockFailureText(message);
-  if (post && (authFailed || blockFailed)) {
-    // 发布时检测到登录失效/风控限制：账号转待人工处理，停止继续下发任务
+  const entryFailed = Boolean(post) && isPageEntryFailureText(message);
+  if (post && (authFailed || blockFailed || entryFailed)) {
+    // 发布前检查到登录失效/临时限制/找不到发布框：账号转待人工处理，停止继续下发任务
     const note = blockFailed
       ? "FB 主页被临时限制/风控拦截，需人工处理"
-      : "发布时检测到登录异常，需人工处理";
+      : authFailed
+        ? "发布时检测到登录/验证异常，需人工处理"
+        : "未找到主页发布框/发布入口，已暂停待人工检查";
     await db
       .prepare(
-        "UPDATE accounts SET status='manual', last_error=?, manual_note=?, paused_until=''" +
+        "UPDATE accounts SET status='manual', last_error=?, manual_note=?, paused_until='', pause_reason=''" +
           " WHERE user_id=? AND id=?",
       )
       .bind(message, note, user.id, post.account_id)
       .run();
+    let siblingText = "";
+    if (blockFailed || authFailed) {
+      // 同源个人号风控联动：暂停同 source_account_id 下其他启用中主页继续接任务
+      const riskVerify = blockFailed || RISK_VERIFY_RE.test(message);
+      const pauseMinutes = riskVerify ? SOURCE_RISK_PAUSE_MINUTES : SOURCE_LOGIN_PAUSE_MINUTES;
+      const pauseReason = blockFailed ? "触发临时限制/风控" : riskVerify ? "触发验证/风控" : "登录失效";
+      const pausedRes = await pauseSameSourcePages(
+        db,
+        user.id,
+        post.account_id,
+        pauseReason,
+        pauseMinutes,
+      );
+      if (pausedRes.paused.length) {
+        const ids = pausedRes.paused.map((row) => `#${row.id}`).join(",");
+        siblingText = `；同源个人号 #${pausedRes.sourceId} 下 ${ids} 已联动暂停 ${Math.round(pauseMinutes / 60) || 1} 小时`;
+        await audit(
+          c,
+          "account_siblings_paused",
+          `source:${pausedRes.sourceId}`,
+          `主页 #${post.account_id} ${pauseReason}，联动暂停 ${ids} 至 ${tsPlusMinutes(pauseMinutes)}`,
+        );
+      }
+    }
     await audit(
       c,
-      blockFailed ? "account_blocked" : "account_manual",
+      blockFailed ? "account_blocked" : authFailed ? "account_manual" : "account_entry_missing",
       `account:${post.account_id}`,
       message,
     );
@@ -2633,8 +2816,8 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
       c.env,
       user.id,
       "fail",
-      `【${blockFailed ? "主页被临时限制" : "账号待人工处理"}】账号 #${post.account_id}` +
-        ` 发布失败并检测到${blockFailed ? " FB 临时限制/风控" : "登录异常"}：${message}`,
+      `【${blockFailed ? "主页被临时限制" : authFailed ? "账号待人工处理" : "找不到主页发布框"}】` +
+        `账号 #${post.account_id} 发布失败：${message}${siblingText}`,
     );
     return c.json({ ok: true, manual: true });
   }
@@ -2649,9 +2832,14 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
       .bind(user.id, post.account_id)
       .first<{ fail_streak: number }>();
     if (row && row.fail_streak >= policy.fail_pause_count) {
+      const until = tsPlusMinutes(policy.fail_cooldown_min);
       await db
-        .prepare("UPDATE accounts SET paused_until=? WHERE user_id=? AND id=?")
-        .bind(tsPlusMinutes(policy.fail_cooldown_min), user.id, post.account_id)
+        .prepare(
+          "UPDATE accounts SET paused_until=CASE WHEN paused_until>? THEN paused_until ELSE ? END," +
+            " pause_reason=CASE WHEN paused_until>? THEN pause_reason ELSE '' END" +
+            " WHERE user_id=? AND id=?",
+        )
+        .bind(until, until, until, user.id, post.account_id)
         .run();
       const account = await db
         .prepare("SELECT name FROM accounts WHERE user_id=? AND id=?")
@@ -3269,6 +3457,37 @@ app.post("/api/agent/accounts/:id/profile", async (c) => {
       id,
     )
     .run();
+  if (health === "restricted") {
+    // 资料巡检发现临时限制/风控：该主页转人工处理，并联动暂停同源其他主页继续接任务
+    await db
+      .prepare(
+        "UPDATE accounts SET status='manual', last_error=?, manual_note=?," +
+          " paused_until='', pause_reason='' WHERE user_id=? AND id=? AND status='active'",
+      )
+      .bind(
+        note || "资料巡检发现主页临时限制/风控",
+        "主页被临时限制/风控，需人工处理",
+        user.id,
+        id,
+      )
+      .run();
+    const pausedRes = await pauseSameSourcePages(
+      db,
+      user.id,
+      id,
+      "资料巡检发现临时限制/风控",
+      SOURCE_RISK_PAUSE_MINUTES,
+    );
+    if (pausedRes.paused.length) {
+      const ids = pausedRes.paused.map((row) => `#${row.id}`).join(",");
+      await audit(
+        c,
+        "account_siblings_paused",
+        `source:${pausedRes.sourceId}`,
+        `主页 #${id} 资料巡检发现受限，联动暂停 ${ids} 至 ${tsPlusMinutes(SOURCE_RISK_PAUSE_MINUTES)}`,
+      );
+    }
+  }
   return c.json({ ok: true });
 });
 
@@ -5143,7 +5362,7 @@ app.post("/accounts/:id/toggle", async (c) => {
       await db
         .prepare(
           "UPDATE accounts SET status='active', provision_lease_until='', last_error=''," +
-            " manual_note='' WHERE user_id=? AND id=?",
+            " manual_note='', paused_until='', pause_reason='' WHERE user_id=? AND id=?",
         )
         .bind(user.id, id)
         .run();
@@ -5589,7 +5808,7 @@ async function retryFailedPosts(
     .all<{ account_id: number }>();
   for (const row of accounts.results) {
     await db
-      .prepare("UPDATE accounts SET paused_until='', fail_streak=0 WHERE user_id=? AND id=?")
+      .prepare("UPDATE accounts SET paused_until='', pause_reason='', fail_streak=0 WHERE user_id=? AND id=?")
       .bind(userId, Number(row.account_id))
       .run();
   }

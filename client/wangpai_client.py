@@ -77,7 +77,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-25.56"
+CLIENT_VERSION = "2026-12-25.57"
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -10612,13 +10612,8 @@ class App:
         except Exception as exc:
             raise RuntimeError(f"打开主页资料页失败：{exc}")
         page.wait_for_timeout(2200)
-        block_problem = self._fb_block_problem(page)
-        if block_problem:
-            raise RuntimeError(
-                f"FB 主页被临时限制（Temporarily Blocked）：{block_problem[:100]}"
-            )
-        if self._fb_auth_problem(page):
-            raise RuntimeError("主页登录失效，无法打开 Meta Business Suite")
+        # 发布前强制检查：临时限制/验证/登录失效直接中止，不进入上传
+        self._fb_assert_publish_page(page)
         self._mbs_accept_cookies(page)
         link = self._mbs_find_mbs_link(page, timeout=25.0)
         if link is None:
@@ -10631,7 +10626,9 @@ class App:
                 )
             except Exception:
                 texts = []
-            raise RuntimeError(f"主页侧栏没有 Meta Business Suite 入口：{texts[:12]}")
+            raise RuntimeError(
+                f"未找到主页发布入口（主页侧栏没有 Meta Business Suite 入口）：{texts[:12]}"
+            )
         pages_before = {id(pg) for pg in ctx.pages}
         try:
             link.click(timeout=8000)
@@ -10753,11 +10750,7 @@ class App:
                 continue
             page.wait_for_timeout(2600)
             self._mbs_dismiss_overlays(page)
-            block_problem = self._fb_block_problem(page)
-            if block_problem:
-                raise RuntimeError(
-                    f"FB 主页被临时限制（Temporarily Blocked）：{block_problem[:100]}"
-                )
+            self._fb_assert_publish_page(page)
             try:
                 body = page.inner_text("body") or ""
             except Exception:
@@ -10774,15 +10767,15 @@ class App:
                     pass
             deadline = time.time() + 35
             while time.time() < deadline:
-                if self._fb_auth_problem(page):
-                    raise RuntimeError("Meta Business Suite 登录失效，请重新登录该主页环境")
+                if self._fb_block_problem(page) or self._fb_auth_problem(page):
+                    self._fb_assert_publish_page(page)
                 if self._mbs_has_upload_ui(page):
                     log("[批量] 已进入批量上传 Reels 页面")
                     return True
                 page.wait_for_timeout(1000)
             last_err = "批量上传页未渲染出上传控件"
             log(f"[批量] 批量上传页未加载出上传控件（第{attempt + 1}次），重试…")
-        raise RuntimeError(f"无法进入批量上传 Reels 页面：{last_err}")
+        raise RuntimeError(f"未找到主页发布框（无法进入批量上传 Reels 页面：{last_err}）")
 
     @staticmethod
     def _mbs_input_has_files(page) -> bool:
@@ -11531,6 +11524,8 @@ class App:
             }
             save_mbs_asset_cache(cache)
             self._mbs_open_composer(ctx, mbs_page, asset_id, log)
+        # 上传前最后一道强制检查：任何受限/验证页都绝不触发视频上传
+        self._fb_assert_publish_page(mbs_page)
         if not self._mbs_attach_videos(mbs_page, [str(v) for v in videos], log):
             raise RuntimeError("批量上传页没有接收视频文件（页面可能未加载完成或界面语言不匹配）")
         self._mbs_wait_upload(mbs_page, len(videos), log)
@@ -16138,10 +16133,16 @@ class App:
             "you’re temporarily blocked",
             "going too fast",
             "misusing this feature",
+            "your page has been restricted",
+            "your account has been restricted",
+            "we've restricted",
+            "you can't post right now",
             "你已被暫時封鎖",
             "你已被暂时封锁",
             "暂时被屏蔽",
             "暂时被封禁",
+            "已限制發佈",
+            "已限制发布",
             "临时限制",
         )
         if any(m in low for m in markers):
@@ -16149,7 +16150,7 @@ class App:
         return ""
 
     def _fb_auth_problem(self, page) -> str:
-        """识别浏览器环境是否掉登录/被风控跳转到登录或扫码验证页。"""
+        """识别浏览器环境是否掉登录/被风控跳转到登录、扫码或身份验证页。"""
         try:
             cur_url = str(page.url or "")
         except Exception:
@@ -16170,14 +16171,49 @@ class App:
             "log into facebook",
             "session expired",
             "your session has ended",
+            "confirm your identity",
+            "we need to confirm",
+            "verify it's you",
+            "verify your identity",
+            "security check",
+            "checkpoint required",
+            "your account has been suspended",
+            "your account is suspended",
             "扫描二维码",
             "扫码登录",
             "登录 facebook",
             "登入 facebook",
+            "确认你的身份",
+            "確認你的身分",
+            "我们需要确认",
+            "我們需要確認",
+            "安全验证",
+            "安全驗證",
+            "请完成验证",
+            "請完成驗證",
+            "身份验证",
+            "身分驗證",
+            "帳號已鎖定",
+            "账号已锁定",
         )
         if any(m in low for m in markers):
-            return f"页面停留在 Facebook 登录/扫码验证页（文案：{text[:100]}）"
+            return f"页面停留在 Facebook 登录/验证拦截页（文案：{text[:100]}）"
         return ""
+
+    def _fb_assert_publish_page(self, page) -> None:
+        """发布前强制健康检查：临时限制 / 身份验证 / 登录失效直接中止，绝不上传发布。"""
+        block_problem = self._fb_block_problem(page)
+        if block_problem:
+            self.log(f"[发布前检查] 检测到主页被临时限制：{block_problem[:90]}")
+            raise RuntimeError(
+                f"FB 主页被临时限制（Temporarily Blocked）：{block_problem[:100]}"
+            )
+        auth_problem = self._fb_auth_problem(page)
+        if auth_problem:
+            self.log(f"[发布前检查] 检测到登录/验证异常：{auth_problem[:90]}")
+            raise RuntimeError(
+                f"FB 登录已失效：{auth_problem}，请在云电脑重新登录并完成验证该账号的浏览器环境"
+            )
 
     # ---------- Reels 封面设置（封面图叠加 EPxx 标识）
     def _agent_download_cover(self, job: dict) -> Path | None:
@@ -16561,11 +16597,8 @@ class App:
             except Exception:
                 pass
             page.wait_for_timeout(1000)
-        auth_problem = self._fb_auth_problem(page)
-        if auth_problem:
-            raise RuntimeError(
-                f"FB 登录已失效：{auth_problem}，请在云电脑重新登录该账号的浏览器环境"
-            )
+        # 发布前强制检查：Temporarily Blocked / 身份验证 / 登录失效一律不上传
+        self._fb_assert_publish_page(page)
         # 记录提交前 Reels 页已有的卡片链接；提交后若多出新链接即可确认发布成功
         self._reel_before_links = None
         try:
@@ -16626,11 +16659,7 @@ class App:
                 except Exception as exc:
                     self.log(f"[FB] 打开 Reels 建立页失败：{exc}")
                 page.wait_for_timeout(2500)
-                auth_problem = self._fb_auth_problem(page)
-                if auth_problem:
-                    raise RuntimeError(
-                        f"FB 登录已失效：{auth_problem}，请在云电脑重新登录该账号的浏览器环境"
-                    )
+                self._fb_assert_publish_page(page)
                 for _ in range(30):
                     page.wait_for_timeout(1500)
                     dialog = self._find_reel_dialog(page)
@@ -16646,14 +16675,16 @@ class App:
                 f"[FB] Reels 页诊断：入口按钮{'已找到但弹窗未出现' if saw_button else '未找到'}"
                 f" · 页面文案样本：{sample}"
             )
+            # 重新确认是否被限制/验证：有则抛受限错误，没有才判定发布入口缺失
+            self._fb_assert_publish_page(page)
             if saw_button:
                 raise RuntimeError(
-                    "Facebook「建立 Reel」窗口一直显示载入中，通常是 Facebook 临时限制或网络问题，"
-                    "请 10-30 分钟后重试，或在主页 Reels 页手动创建"
+                    "未找到主页发布入口：Facebook「建立 Reel」窗口一直显示载入中，"
+                    "请稍后重试或在主页 Reels 页手动创建"
                 )
             raise RuntimeError(
-                "主页 Reels 页没有「建立 Reel」入口（可能该主页暂未开放 Reels、语言不匹配或当前"
-                f"浏览器不在主页管理身份）。页面文案样本：{sample[:80]}"
+                "未找到主页发布入口（主页 Reels 页没有「建立 Reel」入口，可能该主页暂未开放 Reels、"
+                f"语言不匹配或当前浏览器不在主页管理身份）。页面文案样本：{sample[:80]}"
             )
         # 直连建立页时 FB 不会自动继承主页身份，会直接发到个人号，这里先确认再继续
         page_name = str(post.get("account_name") or "").strip()
@@ -16673,6 +16704,8 @@ class App:
             page.wait_for_timeout(2000)
             self._fb_post_one(page, post, video)
             return
+        # 上传前最后一道强制检查：此时任何受限/验证页都绝不触发视频上传
+        self._fb_assert_publish_page(page)
         try:
             add_btn = None
             for text in ("新增影片", "新增视频", "添加视频", "Add video", "Select video", "Upload video"):
@@ -16684,14 +16717,14 @@ class App:
                 if add_btn is not None:
                     break
             if add_btn is None:
-                raise RuntimeError("未找到新增影片按钮")
+                raise RuntimeError("未找到主页发布入口：未找到新增影片按钮")
             with page.expect_file_chooser(timeout=12000) as chooser:
                 add_btn.click(timeout=10000)
             chooser.value.set_files(str(video))
         except Exception:
             inputs = dialog.locator('input[type="file"]')
             if not inputs.count():
-                raise RuntimeError("未找到 Reel 视频上传入口")
+                raise RuntimeError("未找到主页发布入口：未找到 Reel 视频上传入口")
             inputs.last.set_input_files(str(video))
         self.log("[FB] Reel 上传中…")
         size_mb = max(1, video.stat().st_size // (1024 * 1024))
@@ -16821,7 +16854,9 @@ class App:
             post_btn = None
             page.wait_for_timeout(2000)
         if post_btn is None:
-            raise RuntimeError("Reel 设置页未找到可用的「發佈」按钮")
+            raise RuntimeError("未找到主页发布框：Reel 设置页未找到可用的「發佈」按钮")
+        # 提交前强制复核：若已被限制/验证，绝不点击发布
+        self._fb_assert_publish_page(page)
         try:
             self.log(f"[FB] 点击按钮：{(post_btn.inner_text() or '').strip()[:20]}")
         except Exception:
@@ -17461,12 +17496,8 @@ class App:
         page.goto(fb_english_url(target), wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(2500)
 
-        block_problem = self._fb_block_problem(page)
-        if block_problem:
-            self.log(f"[FB] 检测到主页被临时限制：{block_problem[:90]}")
-            raise RuntimeError(
-                f"FB 主页被临时限制（Temporarily Blocked）：{block_problem[:100]}"
-            )
+        # 发布前强制检查：Temporarily Blocked / 身份验证 / 登录失效一律不上传
+        self._fb_assert_publish_page(page)
         composer = self._wait_composer(page, 20000)
         if composer is None:
             # 绝不改发到 facebook.com 首页：那里是个人号身份，会发错账号
@@ -17495,6 +17526,8 @@ class App:
                 if composer is not None:
                     self.log(f"[FB] 已切换为「{page_name}」主页身份并找到发布框")
             if composer is None:
+                # 切换身份后可能跳到验证/受限页，先复核再报错；绝不进入上传流程
+                self._fb_assert_publish_page(page)
                 cur_url = str(page.url or "")[:120]
                 raise RuntimeError(
                     "未找到主页发布框（分享想法 / 在想些什麼 / Create post 都没匹配到）。"
@@ -17571,7 +17604,8 @@ class App:
             'div[contenteditable="true"]',
         ])
         if editor is None:
-            raise RuntimeError("未找到发帖输入框")
+            raise RuntimeError("未找到主页发布框：未找到发帖输入框")
+        self._fb_assert_publish_page(page)
         editor.click(timeout=20000)
         lines = (post.get("caption") or "").split("\n")
         for idx, line in enumerate(lines):
@@ -17582,6 +17616,8 @@ class App:
         page.wait_for_timeout(600)
 
         if video:
+            # 上传视频前强制复核：受限/验证页绝不上传
+            self._fb_assert_publish_page(page)
             attach = self._first_visible(page, [
                 'div[role="dialog"] [aria-label*="Photo/video" i]',
                 'div[role="dialog"] [aria-label*="Ảnh/Video" i]',
@@ -17706,6 +17742,7 @@ class App:
                 page.wait_for_timeout(1000)
             if not is_final:
                 self.log("[FB] 进入下一步，继续查找「發佈」按钮…")
+            self._fb_assert_publish_page(page)
             post_btn.click(timeout=20000)
             page.wait_for_timeout(2500)
             if is_final:

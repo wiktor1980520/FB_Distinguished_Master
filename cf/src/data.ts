@@ -25,6 +25,9 @@ export interface Account {
   assigned_machine?: string | null;
   last_error?: string | null;
   manual_note?: string | null;
+  paused_until?: string | null;
+  /** 同源风控联动暂停原因（paused_until 到期后自动恢复接任务） */
+  pause_reason?: string | null;
   provision_lease_until?: string | null;
   provision_attempts?: number | null;
   avatar_ok?: number | null;
@@ -207,6 +210,14 @@ export function todayStr(): string {
 /** 上海时区偏移 N 天的日期字符串（YYYY-MM-DD）。 */
 export function dateStrOffset(days: number): string {
   return new Date(Date.now() + 8 * 3600_000 + days * 86400_000).toISOString().slice(0, 10);
+}
+
+/** 解析北京时间字符串或带时区的 ISO 字符串为毫秒时间戳。 */
+export function parseBeijingTsMs(value: string | null | undefined): number {
+  const s = String(value ?? "").trim();
+  if (!s) return NaN;
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) return Date.parse(s);
+  return Date.parse(`${s.replace(" ", "T").slice(0, 19)}+08:00`);
 }
 
 /** 可选发布时区（市场当地时间）。 */
@@ -428,7 +439,22 @@ export function inPolicyWindowAt(windows: string, tz: string, at = new Date()): 
   return false;
 }
 
-/** 账号当日可发上限：新号按养号条数，老号按策略上限。 */
+/**
+ * 主页年龄阶梯日发上限（冷启动保护）：
+ * 创建当天（<24h）只养号不发帖；第 2–3 天每天最多 1 条；
+ * 第 4–7 天每天最多 2 条；满 7 天后每天最多 3 条。
+ */
+export function accountAgeDailyLimitOn(accountCreatedAt: string, date: string): number {
+  const created = (accountCreatedAt || "").slice(0, 10);
+  if (!created) return 3;
+  const dayNo = planDayNo(created, date);
+  if (dayNo <= 1) return 0;
+  if (dayNo <= 3) return 1;
+  if (dayNo <= 7) return 2;
+  return 3;
+}
+
+/** 账号当日可发上限：策略上限、养号期限额与主页年龄阶梯三者取最小。 */
 export function accountDailyLimit(
   policy: PublishPolicy,
   accountCreatedAt: string,
@@ -436,9 +462,10 @@ export function accountDailyLimit(
   const created = (accountCreatedAt || "").slice(0, 10);
   if (!created) return policy.daily_limit;
   const threshold = dateStrOffset(-Math.max(0, policy.new_account_days));
-  return created >= threshold
+  const policyCap = created >= threshold
     ? Math.min(policy.daily_limit, policy.new_account_daily)
     : policy.daily_limit;
+  return Math.min(policyCap, accountAgeDailyLimitOn(created, todayStr()));
 }
 
 export function randomHex(bytes: number): string {
@@ -1326,7 +1353,7 @@ export function planDayNo(startDate: string, date: string): number {
   return Math.max(1, Math.floor((b - a) / 86400_000) + 1);
 }
 
-/** 指定日期该账号可发上限：新号按养号条数，老号按策略上限。 */
+/** 指定日期该账号可发上限：策略上限、养号期限额与主页年龄阶梯三者取最小。 */
 export function accountDailyLimitOn(
   policy: PublishPolicy,
   accountCreatedAt: string,
@@ -1334,9 +1361,149 @@ export function accountDailyLimitOn(
 ): number {
   const created = (accountCreatedAt || "").slice(0, 10);
   if (!created) return policy.daily_limit;
-  return planDayNo(created, date) <= policy.new_account_days
+  const policyCap = planDayNo(created, date) <= policy.new_account_days
     ? Math.min(policy.daily_limit, policy.new_account_daily)
     : policy.daily_limit;
+  return Math.min(policyCap, accountAgeDailyLimitOn(created, date));
+}
+
+export interface BusySlot {
+  accountId: number;
+  machine: string;
+  sourceId: number;
+  /** 绝对时间分钟数（epoch 毫秒 / 60000） */
+  minute: number;
+}
+
+/** 同一机器或同一来源个人号下，两主页之间的最小错峰间隔：30–60 分钟（按日期/账号对稳定随机）。 */
+export function staggerGapBetweenAccounts(a: number, b: number, date: string): number {
+  const lo = Math.min(a, b);
+  const hi = Math.max(a, b);
+  return 30 + (stableOrderScore(`${date}|${lo}|${hi}`) % 31);
+}
+
+function clockMinuteValue(hhmm: string): number {
+  const m = /^(\d{1,2}):(\d{2})$/.exec((hhmm || "").trim());
+  return m ? Number(m[1]) * 60 + Number(m[2]) : -1;
+}
+
+function marketMinuteAbs(date: string, minute: number, tz: string): number {
+  const hh = String(Math.floor(minute / 60) % 24).padStart(2, "0");
+  const mm = String(minute % 60).padStart(2, "0");
+  const ms = parseBeijingTsMs(marketSlotToBeijing(date, `${hh}:${mm}`, tz));
+  return Number.isFinite(ms) ? Math.floor(ms / 60000) : NaN;
+}
+
+/** 读取用户现有待发布计划占用的时段（供同机/同源错峰避让）。 */
+export async function loadBusySlots(db: D1Database, userId: number): Promise<BusySlot[]> {
+  const from = new Date(Date.now() + 8 * 3600_000 - 60 * 60_000)
+    .toISOString()
+    .slice(0, 19)
+    .replace("T", " ");
+  const to = new Date(Date.now() + 8 * 3600_000 + 4 * 86400_000)
+    .toISOString()
+    .slice(0, 19)
+    .replace("T", " ");
+  const rows = await db
+    .prepare(
+      "SELECT p.account_id, pl.scheduled_at, a.machine, COALESCE(a.source_account_id,0) AS source_account_id" +
+        " FROM posts p JOIN plans pl ON pl.id=p.plan_id JOIN accounts a ON a.id=p.account_id" +
+        " WHERE p.user_id=? AND a.platform='facebook' AND p.status IN ('draft','processing')" +
+        " AND pl.scheduled_at>=? AND pl.scheduled_at<=?",
+    )
+    .bind(userId, from, to)
+    .all<{
+      account_id: number;
+      scheduled_at: string;
+      machine: string | null;
+      source_account_id: number;
+    }>();
+  const out: BusySlot[] = [];
+  for (const row of rows.results) {
+    const minute = Math.floor(parseBeijingTsMs(row.scheduled_at) / 60000);
+    if (!Number.isFinite(minute)) continue;
+    out.push({
+      accountId: Number(row.account_id),
+      machine: (row.machine || "").trim(),
+      sourceId: Number(row.source_account_id || 0),
+      minute,
+    });
+  }
+  return out;
+}
+
+/**
+ * 同机/同源错峰选时：
+ * 1) 在基础时段上叠加 0–15 分钟稳定随机偏移，避免所有主页整点同时发；
+ * 2) 若与同机器或同来源个人号下其他主页的计划间隔小于 30–60 分钟，就近换到首个空档；
+ * 3) 选中的时间写入 busy，同轮后续主页继续避让。
+ */
+export function staggerSlotsForAccount(opts: {
+  windows: string;
+  slots: string[];
+  date: string;
+  tz: string;
+  accountId: number;
+  machine: string;
+  sourceId: number;
+  minSingleGap: number;
+  notBeforeMinute: number;
+  busy: BusySlot[];
+}): string[] {
+  const { windows, slots, date, tz, accountId, minSingleGap, notBeforeMinute, busy } = opts;
+  const machine = (opts.machine || "").trim();
+  const sourceId = Number(opts.sourceId || 0);
+  let segs = windowSegments(windows);
+  if (!segs.length) segs = [{ start: 0, end: 1440 }];
+  if (notBeforeMinute > 0) {
+    segs = segs
+      .map((s) => ({ start: Math.max(s.start, notBeforeMinute), end: s.end }))
+      .filter((s) => s.end - s.start >= 5);
+  }
+  if (!segs.length) return slots;
+  const grid: number[] = [];
+  for (const seg of segs) {
+    const start = Math.ceil(seg.start / 5) * 5;
+    const end = Math.min(1439, seg.end - 1);
+    for (let m = start; m <= end; m += 5) grid.push(m);
+  }
+  if (!grid.length) grid.push(Math.max(0, Math.min(1439, segs[0].start)));
+  const conflict = (absMinute: number): boolean => {
+    if (!Number.isFinite(absMinute)) return false;
+    for (const e of busy) {
+      const dist = Math.abs(absMinute - e.minute);
+      if (e.accountId === accountId) {
+        if (dist < minSingleGap) return true;
+      } else if ((machine && e.machine === machine) || (sourceId > 0 && e.sourceId === sourceId)) {
+        if (dist < staggerGapBetweenAccounts(accountId, e.accountId, date)) return true;
+      }
+    }
+    return false;
+  };
+  const chosen: string[] = [];
+  for (let i = 0; i < slots.length; i++) {
+    const base = clockMinuteValue(slots[i]);
+    let picked = -1;
+    if (base >= 0) {
+      const jitter = stableOrderScore(`${date}|${accountId}|${i}|${slots[i]}`) % 16;
+      const desired = base + jitter;
+      const order = grid
+        .map((m) => ({ m, d: Math.abs(m - desired) + (m < desired ? 0.1 : 0) }))
+        .sort((a, b) => a.d - b.d);
+      for (const item of order) {
+        const abs = marketMinuteAbs(date, item.m, tz);
+        if (!conflict(abs)) {
+          picked = item.m;
+          break;
+        }
+      }
+    }
+    if (picked < 0) picked = base >= 0 ? base : grid[0];
+    const abs = marketMinuteAbs(date, picked, tz);
+    if (Number.isFinite(abs)) busy.push({ accountId, machine, sourceId, minute: abs });
+    chosen.push(fmtMinuteClock(picked));
+  }
+  return chosen;
 }
 
 /** 读取用户的计划模板；没有时创建「默认计划（全部剧集）」。 */
@@ -1552,6 +1719,8 @@ export function policyScheduleSignature(policy: PublishPolicy): string {
     policy.interval_min,
     policy.new_account_days,
     policy.new_account_daily,
+    "age-ladder-v1",
+    "stagger-30-60-v1",
   ]);
 }
 
@@ -1572,7 +1741,8 @@ async function futurePendingPlans(db: D1Database, userId: number, now: string) {
   return db
     .prepare(
       "SELECT pl.id, pl.account_id, pl.scheduled_at," +
-        " COALESCE(t.timezone, ap.timezone, 'Asia/Shanghai') AS tz" +
+        " COALESCE(t.timezone, ap.timezone, 'Asia/Shanghai') AS tz," +
+        " COALESCE(a.machine,'') AS machine, COALESCE(a.source_account_id,0) AS source_account_id" +
         " FROM plans pl" +
         " JOIN accounts a ON a.id=pl.account_id AND a.user_id=pl.user_id" +
         " LEFT JOIN account_plans ap ON ap.account_id=pl.account_id AND ap.user_id=pl.user_id" +
@@ -1584,10 +1754,17 @@ async function futurePendingPlans(db: D1Database, userId: number, now: string) {
         " ORDER BY pl.scheduled_at, pl.id",
     )
     .bind(userId, now)
-    .all<{ id: number; account_id: number; scheduled_at: string; tz: string }>();
+    .all<{
+      id: number;
+      account_id: number;
+      scheduled_at: string;
+      tz: string;
+      machine: string;
+      source_account_id: number;
+    }>();
 }
 
-/** 按当前策略重排未来未发布计划的发布时间（保持账号、日期和条数不变）。 */
+/** 按当前策略重排未来未发布计划的发布时间（保持账号、日期和条数不变），并做同机/同源错峰。 */
 export async function reschedulePendingPlans(
   db: D1Database,
   userId: number,
@@ -1597,52 +1774,92 @@ export async function reschedulePendingPlans(
   const gap = Math.max(1, Number(policy.interval_min) || 10);
   const rows = await futurePendingPlans(db, userId, now);
   if (!rows.results.length) return { total: 0, moved: 0 };
-  interface RescheduleGroup {
-    tz: string;
-    date: string;
+  interface RescheduleAccount {
+    machine: string;
+    sourceId: number;
     items: Array<{ id: number; scheduled_at: string }>;
   }
-  const groups = new Map<string, RescheduleGroup>();
+  interface RescheduleDay {
+    tz: string;
+    date: string;
+    accounts: Map<number, RescheduleAccount>;
+  }
+  const days = new Map<string, RescheduleDay>();
   for (const row of rows.results) {
     const tz = row.tz || "Asia/Shanghai";
     const date = beijingToMarketDate(row.scheduled_at, tz);
-    const key = `${row.account_id}|${tz}|${date}`;
-    let group = groups.get(key);
-    if (!group) {
-      group = { tz, date, items: [] };
-      groups.set(key, group);
+    const key = `${tz}|${date}`;
+    let day = days.get(key);
+    if (!day) {
+      day = { tz, date, accounts: new Map() };
+      days.set(key, day);
     }
-    group.items.push({ id: row.id, scheduled_at: row.scheduled_at });
+    const accountId = Number(row.account_id);
+    let acc = day.accounts.get(accountId);
+    if (!acc) {
+      acc = {
+        machine: (row.machine || "").trim(),
+        sourceId: Number(row.source_account_id || 0),
+        items: [],
+      };
+      day.accounts.set(accountId, acc);
+    }
+    acc.items.push({ id: row.id, scheduled_at: row.scheduled_at });
   }
   let moved = 0;
-  for (const group of groups.values()) {
-    const marketToday = tzDateStr(group.tz, 0);
-    if (group.date < marketToday) continue;
+  for (const day of days.values()) {
+    const marketToday = tzDateStr(day.tz, 0);
+    if (day.date < marketToday) continue;
     let notBefore = 0;
-    if (group.date === marketToday) {
-      const nowMinute = tzNowMinute(group.tz);
+    if (day.date === marketToday) {
+      const nowMinute = tzNowMinute(day.tz);
       if (nowMinute < 0) continue;
       // 当天只使用当前时刻之后的窗口，并留 5 分钟余量
       notBefore = Math.ceil((nowMinute + 5) / 5) * 5;
     }
-    const slots = planSlotsForCount(policy.windows, group.items.length, gap, notBefore);
-    if (!slots.length) continue;
-    for (let i = 0; i < group.items.length && i < slots.length; i++) {
-      const item = group.items[i];
-      const when = marketSlotToBeijing(group.date, slots[i], group.tz);
-      if (!when) continue;
-      if ((item.scheduled_at || "").slice(0, 16) === when.slice(0, 16)) continue;
-      await db
-        .prepare("UPDATE plans SET scheduled_at=? WHERE user_id=? AND id=?")
-        .bind(when, userId, item.id)
-        .run();
-      moved += 1;
+    const busy: BusySlot[] = [];
+    const accountIds = [...day.accounts.keys()].sort((a, b) => a - b);
+    for (const accountId of accountIds) {
+      const acc = day.accounts.get(accountId)!;
+      const baseSlots = planSlotsForCount(policy.windows, acc.items.length, gap, notBefore);
+      if (!baseSlots.length) {
+        for (const item of acc.items) {
+          const m = Math.floor(parseBeijingTsMs(item.scheduled_at) / 60000);
+          if (Number.isFinite(m)) {
+            busy.push({ accountId, machine: acc.machine, sourceId: acc.sourceId, minute: m });
+          }
+        }
+        continue;
+      }
+      const slots = staggerSlotsForAccount({
+        windows: policy.windows,
+        slots: baseSlots,
+        date: day.date,
+        tz: day.tz,
+        accountId,
+        machine: acc.machine,
+        sourceId: acc.sourceId,
+        minSingleGap: gap,
+        notBeforeMinute: notBefore,
+        busy,
+      });
+      for (let i = 0; i < acc.items.length && i < slots.length; i++) {
+        const item = acc.items[i];
+        const when = marketSlotToBeijing(day.date, slots[i], day.tz);
+        if (!when) continue;
+        if ((item.scheduled_at || "").slice(0, 16) === when.slice(0, 16)) continue;
+        await db
+          .prepare("UPDATE plans SET scheduled_at=? WHERE user_id=? AND id=?")
+          .bind(when, userId, item.id)
+          .run();
+        moved += 1;
+      }
     }
   }
   return { total: rows.results.length, moved };
 }
 
-/** 检查未来待发布计划是否已偏离当前策略（时间在窗口外，或同账号相邻间隔不足）。 */
+/** 检查未来待发布计划是否已偏离当前策略（时间在窗口外、同账号间隔不足或同机/同源未错峰）。 */
 async function pendingPlansDifferFromPolicy(
   db: D1Database,
   userId: number,
@@ -1652,6 +1869,13 @@ async function pendingPlansDifferFromPolicy(
   if (!rows.results.length) return false;
   const gap = Math.max(1, Number(policy.interval_min) || 10);
   const byGroup = new Map<string, number[]>();
+  const staggerRows: Array<{
+    accountId: number;
+    machine: string;
+    sourceId: number;
+    minute: number;
+    date: string;
+  }> = [];
   for (const row of rows.results) {
     const tz = row.tz || "Asia/Shanghai";
     const date = beijingToMarketDate(row.scheduled_at, tz);
@@ -1665,6 +1889,13 @@ async function pendingPlansDifferFromPolicy(
       byGroup.set(key, list);
     }
     list.push(minute);
+    staggerRows.push({
+      accountId: Number(row.account_id),
+      machine: (row.machine || "").trim(),
+      sourceId: Number(row.source_account_id || 0),
+      minute: Math.floor(parseBeijingTsMs(row.scheduled_at) / 60000),
+      date,
+    });
   }
   for (const list of byGroup.values()) {
     list.sort((a, b) => a - b);
@@ -1672,7 +1903,105 @@ async function pendingPlansDifferFromPolicy(
       if (list[i] - list[i - 1] < gap) return true;
     }
   }
+  for (let i = 0; i < staggerRows.length; i++) {
+    for (let j = i + 1; j < staggerRows.length; j++) {
+      const a = staggerRows[i];
+      const b = staggerRows[j];
+      if (a.accountId === b.accountId) continue;
+      const sameMachine = Boolean(a.machine) && a.machine === b.machine;
+      const sameSource = a.sourceId > 0 && a.sourceId === b.sourceId;
+      if (!sameMachine && !sameSource) continue;
+      if (!Number.isFinite(a.minute) || !Number.isFinite(b.minute)) continue;
+      const need = staggerGapBetweenAccounts(a.accountId, b.accountId, a.date);
+      if (Math.abs(a.minute - b.minute) < need) return true;
+    }
+  }
   return false;
+}
+
+/**
+ * 清理超出当前日限额的账号自动排期草稿（仅 source='account_plan' 且未发布）：
+ * 按账号/市场日上限（阶段 × 策略 × 主页年龄阶梯）保留最早的 N 条，多余草稿删除，
+ * 避免旧计划超发或未完成计划跨天堆积。
+ */
+export async function trimExcessAutoPlans(
+  db: D1Database,
+  userId: number,
+  policy: PublishPolicy,
+): Promise<number> {
+  const plans = await db
+    .prepare(
+      "SELECT ap.account_id, ap.start_date, ap.stages AS plan_stages," +
+        " a.created_at AS account_created_at," +
+        " t.stages AS t_stages, t.timezone AS t_timezone" +
+        " FROM account_plans ap JOIN accounts a ON a.id=ap.account_id" +
+        " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
+        " WHERE ap.user_id=? AND ap.status='active' AND a.status='active' AND a.platform='facebook'",
+    )
+    .bind(userId)
+    .all<{
+      account_id: number;
+      start_date: string;
+      plan_stages: string | null;
+      account_created_at: string;
+      t_stages: string | null;
+      t_timezone: string | null;
+    }>();
+  let removed = 0;
+  for (const plan of plans.results) {
+    const tz = plan.t_timezone || "Asia/Shanghai";
+    const stages = plan.t_stages || plan.plan_stages || DEFAULT_PLAN_STAGES;
+    const rows = await db
+      .prepare(
+        "SELECT p.id, p.plan_id, p.status, pl.scheduled_at" +
+          " FROM posts p JOIN plans pl ON pl.id=p.plan_id" +
+          " WHERE p.user_id=? AND p.account_id=? AND p.source='account_plan'" +
+          " AND p.status IN ('draft','failed','processing','published','duplicate')" +
+          " ORDER BY pl.scheduled_at, p.id",
+      )
+      .bind(userId, plan.account_id)
+      .all<{ id: number; plan_id: number; status: string; scheduled_at: string }>();
+    if (!rows.results.length) continue;
+    const byDate = new Map<string, typeof rows.results>();
+    for (const row of rows.results) {
+      const date = beijingToMarketDate(row.scheduled_at, tz);
+      let list = byDate.get(date);
+      if (!list) {
+        list = [];
+        byDate.set(date, list);
+      }
+      list.push(row);
+    }
+    for (const [date, list] of byDate) {
+      const cap = Math.min(
+        stageDaily(stages, planDayNo(plan.start_date, date)),
+        accountDailyLimitOn(policy, plan.account_created_at, date),
+      );
+      const occupied = list.filter((r) => r.status !== "draft").length;
+      let keepDrafts = Math.max(0, cap - occupied);
+      for (const row of list) {
+        if (row.status !== "draft") continue;
+        if (keepDrafts > 0) {
+          keepDrafts -= 1;
+          continue;
+        }
+        const del = await db
+          .prepare("DELETE FROM posts WHERE user_id=? AND id=? AND status='draft' AND source='account_plan'")
+          .bind(userId, row.id)
+          .run();
+        if (Number(del.meta.changes ?? 0) > 0) {
+          removed += 1;
+          await db
+            .prepare(
+              "DELETE FROM plans WHERE user_id=? AND id=? AND NOT EXISTS (SELECT 1 FROM posts WHERE plan_id=plans.id)",
+            )
+            .bind(userId, row.plan_id)
+            .run();
+        }
+      }
+    }
+  }
+  return removed;
 }
 
 /**
@@ -1684,7 +2013,7 @@ export async function syncPolicySchedule(
   bucket: R2Bucket,
   origin: string,
   userId: number,
-): Promise<{ changed: boolean; moved: number; added: number; reason: string }> {
+): Promise<{ changed: boolean; moved: number; added: number; trimmed: number; reason: string }> {
   const now = nowTs();
   const policy = await getPublishPolicy(db, userId);
   const sig = policyScheduleSignature(policy);
@@ -1700,9 +2029,10 @@ export async function syncPolicySchedule(
   }
   if (!reason) {
     await db.prepare("UPDATE policy_sync SET checked_at=? WHERE user_id=?").bind(now, userId).run();
-    return { changed: false, moved: 0, added: 0, reason: "" };
+    return { changed: false, moved: 0, added: 0, trimmed: 0, reason: "" };
   }
-  // 先按最新策略补足今天剩余 + 次日的计划条数，再统一重排时间
+  // 先清理超额旧草稿，再按最新策略补足今天剩余 + 次日条数，最后统一重排并错峰
+  const trimmed = await trimExcessAutoPlans(db, userId, policy);
   const added = await topUpPlanQuotas(db, bucket, origin, userId, policy);
   const res = await reschedulePendingPlans(db, userId, policy);
   await db
@@ -1713,7 +2043,7 @@ export async function syncPolicySchedule(
     )
     .bind(userId, sig, now, now, now)
     .run();
-  return { changed: true, moved: res.moved, added, reason };
+  return { changed: true, moved: res.moved, added, trimmed, reason };
 }
 
 /**
@@ -1737,7 +2067,7 @@ export async function maybeSyncPolicySchedule(
   try {
     const res = await syncPolicySchedule(db, bucket, origin, userId);
     if (res.changed) {
-      console.log("policy schedule synced", userId, res.reason, res.moved, res.added);
+      console.log("policy schedule synced", userId, res.reason, res.moved, res.added, res.trimmed);
     }
   } catch (err) {
     console.error("policy schedule sync failed", userId, err);
@@ -1790,6 +2120,9 @@ interface PlanAccountRow extends AccountPlan {
   account_page_url: string | null;
   account_created_at: string;
   account_warmup_until: string | null;
+  account_machine: string | null;
+  account_source_id: number;
+  account_paused_until: string | null;
   t_stages: string | null;
   t_scope: string | null;
   t_drama_ids: string | null;
@@ -1812,7 +2145,8 @@ export async function topUpPlanQuotas(
     .prepare(
       "SELECT ap.*, a.name AS account_name, a.platform AS account_platform, a.page_url AS account_page_url," +
         " a.created_at AS account_created_at, a.warmup_until AS account_warmup_until," +
-        " a.language AS account_language," +
+        " COALESCE(a.machine,'') AS account_machine, COALESCE(a.source_account_id,0) AS account_source_id," +
+        " COALESCE(a.paused_until,'') AS account_paused_until, a.language AS account_language," +
         " t.stages AS t_stages, t.drama_scope AS t_scope, t.drama_ids AS t_drama_ids, t.timezone AS t_timezone" +
         " FROM account_plans ap" +
         " JOIN accounts a ON a.id=ap.account_id" +
@@ -1825,6 +2159,7 @@ export async function topUpPlanQuotas(
   if (!plans.results.length) return 0;
 
   let content: PlanContentItem[] | null = null;
+  let busy: BusySlot[] | null = null;
   let created = 0;
   const now = nowTs();
   const gap = Math.max(1, Number(pol.interval_min) || 10);
@@ -1832,6 +2167,8 @@ export async function topUpPlanQuotas(
   for (const plan of plans.results) {
     const warmup = (plan.account_warmup_until || "").replace(" ", "T").slice(0, 19);
     if (warmup && Date.parse(`${warmup}+08:00`) > Date.now()) continue;
+    const pausedUntil = (plan.account_paused_until || "").trim();
+    if (pausedUntil && pausedUntil > now) continue;
     const tz = plan.template_id ? plan.t_timezone || "Asia/Shanghai" : "Asia/Shanghai";
     const stages = plan.template_id ? plan.t_stages || plan.stages : plan.stages;
     const scope = plan.template_id ? plan.t_scope || "all" : "all";
@@ -1884,25 +2221,22 @@ export async function topUpPlanQuotas(
         if (nowMinute < 0) continue;
         notBefore = Math.ceil((nowMinute + 5) / 5) * 5;
       }
-      const slots = planSlotsForCount(pol.windows, cap, gap, notBefore);
-      if (!slots.length) continue;
-      const existingPending = await db
-        .prepare(
-          "SELECT pl.scheduled_at FROM plans pl JOIN posts p ON p.plan_id=pl.id" +
-            " WHERE p.user_id=? AND p.account_id=? AND datetime(pl.scheduled_at)>=datetime(?)" +
-            " AND datetime(pl.scheduled_at)<datetime(?) AND datetime(pl.scheduled_at)>datetime(?)" +
-            " AND p.status IN ('draft','failed','processing')",
-        )
-        .bind(userId, plan.account_id, dayStart, dayEnd, now)
-        .all<{ scheduled_at: string }>();
-      const occupied = existingPending.results
-        .map((r) => clockMinuteOf(beijingToMarketText(r.scheduled_at, tz).slice(6)))
-        .filter((m) => m >= 0);
-      const freeSlots = slots.filter((slot) => {
-        const minute = clockMinuteOf(slot);
-        return minute >= 0 && !occupied.some((occ) => Math.abs(occ - minute) < gap);
+      const baseSlots = planSlotsForCount(pol.windows, need, gap, notBefore);
+      if (!baseSlots.length) continue;
+      if (!busy) busy = await loadBusySlots(db, userId);
+      const slots = staggerSlotsForAccount({
+        windows: pol.windows,
+        slots: baseSlots,
+        date: target,
+        tz,
+        accountId: plan.account_id,
+        machine: plan.account_machine || "",
+        sourceId: Number(plan.account_source_id || 0),
+        minSingleGap: gap,
+        notBeforeMinute: notBefore,
+        busy,
       });
-      const pickSlots = freeSlots.length >= need ? freeSlots.slice(0, need) : slots.slice(0, need);
+      const pickSlots = slots.slice(0, need);
       if (!pickSlots.length) continue;
       need = Math.min(need, pickSlots.length);
 
@@ -2026,7 +2360,8 @@ export async function generatePlanPosts(
     .prepare(
       "SELECT ap.*, a.name AS account_name, a.platform AS account_platform, a.page_url AS account_page_url," +
         " a.created_at AS account_created_at, a.warmup_until AS account_warmup_until," +
-        " a.language AS account_language," +
+        " COALESCE(a.machine,'') AS account_machine, COALESCE(a.source_account_id,0) AS account_source_id," +
+        " COALESCE(a.paused_until,'') AS account_paused_until, a.language AS account_language," +
         " t.name AS template_name, t.stages AS t_stages, t.daily_slots AS t_slots," +
         " t.drama_scope AS t_scope, t.drama_ids AS t_drama_ids, t.timezone AS t_timezone" +
         " FROM account_plans ap" +
@@ -2043,6 +2378,9 @@ export async function generatePlanPosts(
         account_page_url: string | null;
         account_created_at: string;
         account_warmup_until: string | null;
+        account_machine: string | null;
+        account_source_id: number;
+        account_paused_until: string | null;
         account_language: string | null;
         template_name: string | null;
         t_stages: string | null;
@@ -2064,6 +2402,8 @@ export async function generatePlanPosts(
         lang: string;
       }>
     | null = null;
+  let busy: BusySlot[] | null = null;
+  const now = nowTs();
   let created = 0;
 
   // 全平台已排/已发素材统计（按账号去重，跨用户）：共享库优先从未被任何主页使用过的素材，
@@ -2082,9 +2422,11 @@ export async function generatePlanPosts(
     `${episodeId}|${file ?? ""}`;
 
   for (const plan of plans.results) {
-    // 新建主页的启动冷却期（4–8 小时）内不排任何帖子
+    // 新建主页的冷启动养号期（24–48 小时）内不排任何帖子
     const warmup = (plan.account_warmup_until || "").replace(" ", "T").slice(0, 19);
     if (warmup && Date.parse(`${warmup}+08:00`) > Date.now()) continue;
+    const pausedUntil = (plan.account_paused_until || "").trim();
+    if (pausedUntil && pausedUntil > now) continue;
     const tz = plan.template_id ? plan.t_timezone || "Asia/Shanghai" : "Asia/Shanghai";
     const target = tzDateStr(tz, 1);
     if ((plan.last_generated || "") === target) continue;
@@ -2105,7 +2447,7 @@ export async function generatePlanPosts(
     );
     // 每日时段由系统按发布策略窗口与当日条数动态排布，不再读取模板里的固定时段
     const gap = Math.max(1, Number(policy.interval_min) || 10);
-    const slots = dynamicPlanSlots(policy.windows, cap, gap);
+    let slots = dynamicPlanSlots(policy.windows, cap, gap);
     const dayStart = marketSlotToBeijing(target, "00:00", tz);
     const dayEnd = marketSlotToBeijing(addDateStr(target, 1), "00:00", tz);
     const existing = await db
@@ -2118,6 +2460,19 @@ export async function generatePlanPosts(
     let need = Math.min(cap, slots.length) - (existing?.c ?? 0);
 
     if (need > 0) {
+      if (!busy) busy = await loadBusySlots(db, userId);
+      slots = staggerSlotsForAccount({
+        windows: policy.windows,
+        slots: slots.slice(0, Math.max(0, need)),
+        date: target,
+        tz,
+        accountId: plan.account_id,
+        machine: plan.account_machine || "",
+        sourceId: Number(plan.account_source_id || 0),
+        minSingleGap: gap,
+        notBeforeMinute: 0,
+        busy,
+      });
       if (!content) {
         content = [];
         const episodes = await db
