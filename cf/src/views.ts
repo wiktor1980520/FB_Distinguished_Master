@@ -3079,7 +3079,7 @@ export function viewLogin(error?: string, siteKey = "", email = ""): string {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex">
 <meta name="theme-color" content="#07090c">
-<title>登录 · 王牌智媒</title>
+<title>登录 · fastdrama</title>
 <style>
   :root{
     --ink:#07090c;--ink-2:#0d1117;--gold:#e3b767;--gold-2:#f4d79c;
@@ -3109,21 +3109,21 @@ export function viewLogin(error?: string, siteKey = "", email = ""): string {
   .beam{position:absolute;width:150%;height:420px;left:-30%;top:16%;pointer-events:none;filter:blur(6px);
     background:linear-gradient(180deg,transparent,rgba(227,183,103,.09) 45%,transparent);transform:rotate(-24deg)}
   .beam.b2{top:48%;transform:rotate(18deg);opacity:.55}
-  .brand{position:relative;z-index:2;display:flex;align-items:center;gap:12px}
-  .mark{width:38px;height:38px;border:1px solid var(--gold);display:grid;place-items:center;color:var(--gold);
-    font-family:var(--serif);font-size:21px;font-weight:700;
-    background:linear-gradient(145deg,rgba(227,183,103,.16),transparent)}
-  .brand b{font-weight:600;letter-spacing:.18em;font-size:14px}
-  .brand span{display:block;font-size:9px;letter-spacing:.34em;color:var(--muted);margin-top:3px;text-transform:uppercase}
+  .brand{position:relative;z-index:2;display:flex;align-items:center;gap:10px}
+  .logo{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,#e9b95c,#b97a2b);color:#1a1206;
+    display:grid;place-items:center;font-size:16px;font-weight:800;line-height:1}
+  .brand b{font-weight:700;letter-spacing:.04em;font-size:17px}
+  .brand .brand-sub{display:block;font-size:9px;letter-spacing:.3em;color:var(--muted);margin-top:3px}
 
   .poster-wrap{position:relative;z-index:2;margin:12px 0 0}
   .kicker{display:inline-flex;align-items:center;gap:10px;font-size:10px;letter-spacing:.4em;
     color:var(--gold);text-transform:uppercase;margin-bottom:22px}
   .kicker::before{content:"";width:34px;height:1px;background:var(--gold)}
-  .visual h1{font-family:var(--serif);font-weight:500;font-size:clamp(46px,5.4vw,78px);
-    line-height:1.06;letter-spacing:.02em;margin:0 0 24px}
+  .visual h1{font-family:var(--serif);font-weight:500;font-size:clamp(34px,4.2vw,62px);
+    line-height:1.12;letter-spacing:.02em;margin:0 0 24px}
   .visual h1 em{font-style:normal;color:var(--gold-2)}
-  .lead{max-width:420px;color:#b9b2a4;font-size:14px;line-height:2;margin:0;font-weight:300;letter-spacing:.04em}
+  .lead{max-width:430px;color:#b9b2a4;font-size:14px;line-height:2;margin:0;font-weight:300;letter-spacing:.04em}
+  .lead strong{display:block;color:#e6dcc8;font-weight:400;font-size:15px;letter-spacing:.06em;margin-bottom:8px}
 
   .cards{position:absolute;right:-38px;bottom:-36px;display:flex;gap:14px;z-index:1;opacity:.9}
   .poster{width:108px;height:192px;border:1px solid rgba(227,183,103,.3);border-radius:8px;
@@ -3201,14 +3201,14 @@ export function viewLogin(error?: string, siteKey = "", email = ""): string {
   <section class="visual">
     <div class="beam"></div><div class="beam b2"></div>
     <div class="brand">
-      <div class="mark">王</div>
-      <div><b>王牌智媒</b><span>Wangpai Distribution</span></div>
+      <span class="logo">發</span>
+      <div><b>fastdrama</b><span class="brand-sub">海外短剧分发</span></div>
     </div>
 
     <div class="poster-wrap">
-      <div class="kicker">Overseas Drama Console</div>
-      <h1>好内容，<br>值得被<em>更多人</em><br>看见。</h1>
-      <p class="lead">从剧集素材、主页矩阵到定时发布，一个账号，调度你的全部海外短剧分发版图。</p>
+      <div class="kicker">Fastdrama · Overseas Console</div>
+      <h1>让每一部剧，<br>按计划<em>抵达观众</em>。</h1>
+      <p class="lead"><strong>把短剧分发，装进一块清晰的看板。</strong>从剧集素材、主页矩阵到定时发布，一个账号，调度你的全部海外短剧分发。</p>
     </div>
 
     <div class="cards" aria-hidden="true">
