@@ -7410,14 +7410,22 @@ app.onError((err, c) => {
 async function needsPlanGeneration(db: D1Database, userId: number): Promise<boolean> {
   const rows = await db
     .prepare(
-      "SELECT COALESCE(t.timezone,'Asia/Shanghai') AS tz, COALESCE(ap.last_generated,'') AS last_generated" +
+      "SELECT COALESCE(t.timezone,'Asia/Shanghai') AS tz, COALESCE(ap.last_generated,'') AS last_generated," +
+        " COALESCE(a.warmup_until,'') AS warmup_until, COALESCE(a.paused_until,'') AS paused_until" +
         " FROM account_plans ap JOIN accounts a ON a.id=ap.account_id" +
         " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
         " WHERE ap.user_id=? AND ap.status='active' AND a.status='active' AND a.platform='facebook'",
     )
     .bind(userId)
-    .all<{ tz: string; last_generated: string }>();
-  return rows.results.some((r) => r.last_generated !== tzDateStr(r.tz || "Asia/Shanghai", 1));
+    .all<{ tz: string; last_generated: string; warmup_until: string; paused_until: string }>();
+  const now = nowTs();
+  return rows.results.some((r) => {
+    const warmup = r.warmup_until.replace(" ", "T").slice(0, 19);
+    if (warmup && warmup > now) return false;
+    const paused = r.paused_until.trim().replace(" ", "T").slice(0, 19);
+    if (paused && paused > now) return false;
+    return r.last_generated !== tzDateStr(r.tz || "Asia/Shanghai", 1);
+  });
 }
 
 export default app;
