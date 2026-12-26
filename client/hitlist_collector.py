@@ -25,8 +25,59 @@ PROFILE_DIR = wc.BASE_DIR / ".state" / "wecom_hitlist_profile"
 LOG_FILE = wc.BASE_DIR / ".state" / "logs" / "hitlist_collector.log"
 DEBUG_PATH = wc.BASE_DIR / ".state" / "hitlist_debug.json"
 
-TITLE_HINT = re.compile(r"(剧名|短剧|剧集|剧目|名称|标题|drama|title)", re.I)
-OTHER_HINT = re.compile(r"(平台|剧场|排名|热度|播放|集数|上线|日期|题材|类型|标签|rank|heat|hot|score|views|episode)", re.I)
+TITLE_HINT = re.compile(r"(剧名|短剧|剧集|剧目|任务名称|名称|标题|drama|title)", re.I)
+OTHER_HINT = re.compile(
+    r"(平台|剧场|排名|热度|指数|播放|集数|上线|日期|题材|类型|标签|语言|rank|heat|hot|score|views|episode)",
+    re.I,
+)
+# 企业微信智能表当前「海外短剧爆款排行榜 / 实时榜单」视图的列头；全选复制时不会带列头，需要补回。
+SHEET_CLIPBOARD_HEADERS = [
+    "任务名称",
+    "剧场",
+    "剧上线时间",
+    "充值指数",
+    "广告指数",
+    "综合指数",
+    "数据日期",
+    "电脑端推广页面",
+    "语言",
+]
+CONTACT_COL_RE = re.compile(
+    r"^(vid|s_vid|openid|unionid|corp_id|corp_name|userid|user_id|external_userid|uid|xid|drive_uin|"
+    r"user_type|avatar|extern_avatar|mobile|phone|email)$",
+    re.I,
+)
+CONTACT_URL_RE = re.compile(
+    r"(member_info|member_mgr|contact|userinfo|user_info|getuser|webdisk|department|permission|collaborator|acl|share)",
+    re.I,
+)
+HEADER_STRONG_RE = re.compile(
+    r"(任务名称|剧名|短剧|剧集名|剧目|剧场|平台|综合指数|充值指数|广告指数|热度|排名|title|drama|platform|score)",
+    re.I,
+)
+
+
+def _is_ranking_table(table: dict | None) -> bool:
+    """只接受真正的短剧榜单表格，拒绝企业成员/联系人列表等非榜单数据。"""
+    if not isinstance(table, dict):
+        return False
+    headers = [str(h).strip() for h in (table.get("headers") or []) if str(h).strip()]
+    rows = table.get("rows") or []
+    if len(headers) < 2 or not rows:
+        return False
+    if sum(1 for h in headers if CONTACT_COL_RE.fullmatch(h)) >= 2:
+        return False
+    if not any(HEADER_STRONG_RE.search(h) for h in headers):
+        return False
+    title_hit = any(TITLE_HINT.search(h) for h in headers)
+    other_hit = any(OTHER_HINT.search(h) for h in headers)
+    return bool(title_hit and other_hit)
+
+
+def _looks_like_header_row(cells: list[str]) -> bool:
+    return any(HEADER_STRONG_RE.search(c) for c in cells) and any(
+        TITLE_HINT.search(c) or OTHER_HINT.search(c) for c in cells
+    )
 
 
 def now_text() -> str:
@@ -196,7 +247,7 @@ def _table_score(table: dict) -> int:
 
 
 def _pick_best_table(tables: list[dict]) -> dict | None:
-    good = [t for t in tables if t.get("rows") and t.get("headers")]
+    good = [t for t in tables if _is_ranking_table(t)]
     if not good:
         return None
     return max(good, key=_table_score)
@@ -204,12 +255,21 @@ def _pick_best_table(tables: list[dict]) -> dict | None:
 
 def _parse_tsv(text: str) -> dict | None:
     lines = [ln for ln in str(text or "").replace("\r", "").split("\n") if ln.strip()]
-    if len(lines) < 2:
+    if len(lines) < 1:
         return None
     parsed = [ln.split("\t") for ln in lines]
     width = max(len(r) for r in parsed)
     if width < 2:
         return None
+    parsed = [r + [""] * (width - len(r)) for r in parsed]
+    first = [(c or "").strip() for c in parsed[0]]
+    if not _looks_like_header_row(first):
+        # 智能表全选复制只有数据行；仅当列数与官方模板完全一致时补回列头，避免把其它表误认成榜单
+        if width != len(SHEET_CLIPBOARD_HEADERS):
+            return None
+        parsed.insert(0, list(SHEET_CLIPBOARD_HEADERS))
+    else:
+        parsed[0] = first
     raw_headers = [(parsed[0][i] if i < len(parsed[0]) else "").strip() for i in range(width)]
     if not any(raw_headers):
         return None
@@ -230,7 +290,8 @@ def _parse_tsv(text: str) -> dict | None:
             rows.append(row)
     if not rows:
         return None
-    return {"headers": headers, "rows": rows, "strategy": "clipboard"}
+    table = {"headers": headers, "rows": rows, "strategy": "clipboard"}
+    return table if _is_ranking_table(table) else None
 
 
 def _extract_from_clipboard(page, context) -> dict | None:
@@ -260,13 +321,25 @@ def _extract_from_clipboard(page, context) -> dict | None:
             except Exception:
                 continue
         if not clicked:
-            page.mouse.click(720, 420)
+            for x, y in ((720, 420), (620, 380)):
+                try:
+                    page.mouse.click(x, y)
+                    page.wait_for_timeout(250)
+                    clicked = True
+                    break
+                except Exception:
+                    continue
+        try:
+            page.evaluate("() => navigator.clipboard.writeText('')")
+        except Exception:
+            pass
         page.keyboard.press("Control+A")
         page.wait_for_timeout(300)
         page.keyboard.press("Control+C")
-        page.wait_for_timeout(1200)
+        page.wait_for_timeout(1500)
         text = page.evaluate("() => navigator.clipboard.readText()")
-        return _parse_tsv(text)
+        got = _parse_tsv(text)
+        return got if got and _is_ranking_table(got) else None
     except Exception:
         return None
 
@@ -354,6 +427,8 @@ def _launch_collect(p, url: str, headless: bool, interactive: bool, debug: bool)
                 u = resp.url.lower()
                 if any(k in u for k in ("rumt", "aegis", "report", "collect", "beacon", "analytics", "sentry", "monitor")):
                     return
+                if CONTACT_URL_RE.search(resp.url):
+                    return
                 ct = (resp.headers.get("content-type") or "").lower()
                 if "json" not in ct and not u.endswith(".json"):
                     return
@@ -393,22 +468,51 @@ def _launch_collect(p, url: str, headless: bool, interactive: bool, debug: bool)
             else:
                 raise RuntimeError("登录态无效，需要人工登录企业微信文档")
 
-        # 等接口数据返回或页面渲染完成
-        deadline = time.time() + 25
+        # 企业微信智能表的真实行只渲染在画布里，接口返回的成员/权限 JSON 不能当榜单；
+        # 智能表页面优先通过全选复制拿到当前视图的完整 TSV。
+        is_smartsheet = "smartsheet" in url.lower() or "doc.weixin.qq.com" in (page.url or "").lower()
         best = None
-        while time.time() < deadline:
-            best = _pick_best_table(captured_tables)
-            if best:
-                break
-            page.wait_for_timeout(1500)
+        if is_smartsheet:
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                try:
+                    info = page.evaluate(
+                        "() => ({canvas: document.querySelectorAll('canvas').length,"
+                        " body: (document.body && document.body.innerText || '').length})"
+                    )
+                    if info and info.get("canvas", 0) >= 1 and info.get("body", 0) > 80:
+                        break
+                except Exception:
+                    pass
+                page.wait_for_timeout(1000)
+            page.wait_for_timeout(5000)
+            for _attempt in range(3):
+                got = _extract_from_clipboard(page, context)
+                if got and _is_ranking_table(got):
+                    best = got
+                    break
+                page.wait_for_timeout(1500)
         if best is None:
-            best = _extract_from_clipboard(page, context)
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                cand = _pick_best_table(captured_tables)
+                if cand:
+                    best = cand
+                    break
+                page.wait_for_timeout(1200)
         if best is None:
-            best = _extract_from_dom(page)
+            got = _extract_from_dom(page)
+            if got and _is_ranking_table(got):
+                best = got
+        if best is None:
+            got = _extract_from_clipboard(page, context)
+            if got and _is_ranking_table(got):
+                best = got
         if best is None:
             _save_debug(raw_items, captured_tables)
             raise RuntimeError(
-                "未能从页面提取到表格数据；可加 --debug 重新运行，并把 .state/hitlist_debug.json 发给技术支持"
+                "未识别到爆款短剧榜单表格（已忽略企业成员/联系人等非榜单数据）；"
+                "可加 --debug 重新运行，并把 .state/hitlist_debug.json 发给技术支持"
             )
         if debug:
             _save_debug(raw_items, captured_tables)
@@ -509,6 +613,8 @@ def main(argv=None) -> int:
             )
             rows = result.get("rows") or []
             headers = result.get("headers") or []
+            if not _is_ranking_table(result):
+                raise RuntimeError("采集结果不是爆款短剧榜单表格，已停止上传")
             payload = {
                 "source": "wecom_smartsheet",
                 "doc_url": url,

@@ -82,7 +82,7 @@ import {
   releaseEnvLease,
   retireAccountEnvs,
 } from "./envs";
-import { fnv1a, normalizeHitRows } from "./hitlist";
+import { fnv1a, isSuspiciousHitlistPayload, normalizeHitRows } from "./hitlist";
 import { decryptCred, encryptCred } from "./creds";
 import {
   PROVISION_CAP,
@@ -2633,10 +2633,16 @@ app.post("/api/hitlist/ingest", async (c) => {
   const columns = Array.isArray(raw.columns)
     ? raw.columns.map((x) => String(x ?? "").trim()).filter(Boolean).slice(0, 80)
     : [];
-  const normalized = normalizeHitRows(
-    columns,
-    raw.rows.filter((r): r is Record<string, unknown> => Boolean(r) && typeof r === "object" && !Array.isArray(r)),
+  const rawRows = raw.rows.filter(
+    (r): r is Record<string, unknown> => Boolean(r) && typeof r === "object" && !Array.isArray(r),
   );
+  if (isSuspiciousHitlistPayload(columns, rawRows)) {
+    return c.json(
+      { error: "采集结果像是企业成员/联系人列表或非爆款榜单，已拒绝写入；请更新采集程序后重试" },
+      400,
+    );
+  }
+  const normalized = normalizeHitRows(columns, rawRows);
   if (!normalized.rows.length) {
     return c.json({ error: "没有识别到有效剧名，请检查采集的列名和数据" }, 400);
   }

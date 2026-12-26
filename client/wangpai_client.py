@@ -79,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-26.65"
+CLIENT_VERSION = "2026-12-26.67"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
@@ -161,6 +161,71 @@ def update_exe_url(role: str | None = None) -> str:
 def update_app_url(role: str | None = None) -> str:
     """精简模式的程序包更新地址（zip，仅包含程序脚本）。"""
     return f"{DEFAULT_BASE}/download/thin/fastdrama-{role or APP_ROLE}-app.zip"
+
+
+def fetch_thin_app_files() -> tuple[bytes, dict[str, bytes]]:
+    """下载精简模式 app zip，并取出白名单内的脚本（主程序 + 爆款采集器）。"""
+    import io
+    import zipfile
+
+    req = urllib.request.Request(
+        update_app_url(APP_ROLE) + f"?t={int(time.time())}", headers={"User-Agent": UA}
+    )
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        data = resp.read()
+    if len(data) < 50 * 1024:
+        raise RuntimeError("更新包不完整，请稍后重试")
+    allowed = {"wangpai_client.py", "hitlist_collector.py"}
+    files: dict[str, bytes] = {}
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        for name in zf.namelist():
+            base = os.path.basename(name.replace("\\", "/"))
+            if base in allowed and base not in files:
+                files[base] = zf.read(name)
+    if "wangpai_client.py" not in files:
+        raise RuntimeError("更新包缺少程序文件")
+    for base, code in files.items():
+        compile(code, base, "exec")
+    return data, files
+
+
+def _load_hitlist_collector():
+    """优先加载程序目录下的新版采集器；精简模式缺失时自动从 app 包补齐。"""
+    local = Path(__file__).resolve().parent / "hitlist_collector.py"
+    if not local.is_file() and THIN_MODE:
+        try:
+            _data, files = fetch_thin_app_files()
+            code = files.get("hitlist_collector.py")
+            if code:
+                local.parent.mkdir(parents=True, exist_ok=True)
+                tmp = local.with_name(f"hitlist_collector.{int(time.time())}.tmp")
+                tmp.write_bytes(code)
+                os.replace(tmp, local)
+        except Exception:
+            pass
+    if local.is_file():
+        prev_collector = sys.modules.get("hitlist_collector")
+        try:
+            import importlib.util
+
+            if "wangpai_client" not in sys.modules:
+                sys.modules["wangpai_client"] = sys.modules[__name__]
+            spec = importlib.util.spec_from_file_location("hitlist_collector", local)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules["hitlist_collector"] = mod
+                spec.loader.exec_module(mod)
+                return mod
+        except Exception:
+            if prev_collector is not None:
+                sys.modules["hitlist_collector"] = prev_collector
+            else:
+                sys.modules.pop("hitlist_collector", None)
+    import hitlist_collector as hc
+
+    return hc
+
+
 MACHINE_NAME = (os.environ.get("COMPUTERNAME") or socket.gethostname()).strip() or "unknown"
 LOGIN_URL = "https://haiwai.yd126.com/"
 HOME_URL = "https://haiwai.yd126.com/h5/next/abroad/home"
@@ -8141,42 +8206,38 @@ class App:
                 self.ui(lambda: messagebox.showerror("更新失败", str(exc)))
 
     def _download_app_update(self, remote: str) -> None:
-        """精简运行环境模式：只下载 app zip 并替换当前角色的程序脚本，再通过启动器重启。"""
-        import io
-        import zipfile
-
-        req = urllib.request.Request(
-            update_app_url(self.role) + f"?t={int(time.time())}", headers={"User-Agent": UA}
-        )
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            data = resp.read()
-        if len(data) < 50 * 1024:
-            raise RuntimeError("更新包不完整，请稍后重试")
-        with zipfile.ZipFile(io.BytesIO(data)) as zf:
-            names = [n for n in zf.namelist() if n.replace("\\", "/").endswith("wangpai_client.py")]
-            if not names:
-                raise RuntimeError("更新包缺少程序文件")
-            code = zf.read(names[0])
-        try:
-            compile(code, "wangpai_client.py", "exec")
-        except SyntaxError as exc:
-            raise RuntimeError(f"更新包语法校验失败：{exc}")
+        """精简运行环境模式：下载 app zip 并替换主程序脚本与采集器，再通过启动器重启。"""
+        data, files = fetch_thin_app_files()
         app_dir = BASE_DIR / ".state" / "app" / self.role
         app_dir.mkdir(parents=True, exist_ok=True)
-        target = app_dir / "wangpai_client.py"
-        tmp = app_dir / f"wangpai_client.{int(time.time())}.tmp"
-        tmp.write_bytes(code)
-        old = target.read_bytes() if target.is_file() else b""
+        backups: dict[Path, bytes | None] = {}
+        written: list[str] = []
         try:
-            os.replace(tmp, target)
+            for base in ("wangpai_client.py", "hitlist_collector.py"):
+                code = files.get(base)
+                if not code:
+                    continue
+                target = app_dir / base
+                tmp = app_dir / f"{base}.{int(time.time())}.tmp"
+                tmp.write_bytes(code)
+                backups[target] = target.read_bytes() if target.is_file() else None
+                os.replace(tmp, target)
+                written.append(base)
+            if "wangpai_client.py" not in written:
+                raise RuntimeError("更新包缺少程序文件")
         except Exception:
-            if old:
+            for target, old in backups.items():
                 try:
-                    target.write_bytes(old)
+                    if old is None:
+                        target.unlink(missing_ok=True)
+                    else:
+                        target.write_bytes(old)
                 except Exception:
                     pass
             raise
-        self.log(f"[更新] 程序包已更新到 {remote}（仅下载 {len(data) // 1024} KB），正在重启…")
+        self.log(
+            f"[更新] 程序包已更新到 {remote}（{'、'.join(written)}，仅下载 {len(data) // 1024} KB），正在重启…"
+        )
         launcher = os.environ.get("WANGPAI_LAUNCHER", "").strip()
         cmd = [launcher] if launcher and Path(launcher).is_file() else [sys.executable]
         env = os.environ.copy()
@@ -19001,7 +19062,7 @@ class App:
         ).start()
 
     def _hitlist_sync_worker(self, interactive: bool = False, force_headed: bool = False) -> None:
-        import hitlist_collector as hc
+        hc = _load_hitlist_collector()
 
         cfg = load_config()
         base_url = str(cfg.get("base_url") or DEFAULT_BASE).rstrip("/")

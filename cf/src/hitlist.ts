@@ -80,8 +80,8 @@ function pickByPatterns(
 }
 
 const TITLE_PATS = [
-  /^(剧名|短剧名称|短剧名|剧集名称|剧目名称|名称|短剧|剧目|标题|drama|title)$/i,
-  /(剧名|短剧名|剧集名|剧目名|title|drama)/i,
+  /^(剧名|短剧名称|短剧名|剧集名称|剧目名称|任务名称|名称|短剧|剧目|标题|drama|title)$/i,
+  /(剧名|短剧名|剧集名|剧目名|任务名称|title|drama)/i,
 ];
 const TITLE_REJECT = /(剧场|平台|id$|编号|链接|url|封面|cover|logo|icon|题材|类型|标签|分类)/i;
 
@@ -98,8 +98,8 @@ const RANK_PATS = [
 const RANK_REJECT = /(变化|趋势|升降|涨跌|环比|同比|率|占比)/;
 
 const HOT_PATS = [
-  /^(热度|热度值|热度指数|播放量|播放次数|曝光量|曝光|消耗量|消耗|gmv|流水|营收|销售额|指数|分数|heat|hot|score|views|plays|impressions)$/i,
-  /(热度|播放量|曝光量|消耗|gmv|heat|score|views|plays)/i,
+  /^(热度|热度值|热度指数|综合指数|综合热度|综合评分|播放量|播放次数|曝光量|曝光|消耗量|消耗|gmv|流水|营收|销售额|指数|分数|heat|hot|score|views|plays|impressions)$/i,
+  /(热度|播放量|曝光量|消耗|gmv|heat|score|views|plays|指数)/i,
 ];
 const HOT_REJECT = /(变化|趋势|升降|涨跌|环比|同比|率|占比|人数|uv|排名)/;
 
@@ -116,8 +116,8 @@ const DATE_PATS = [
 const DATE_REJECT = /(更新|抓取|采集|创建|变化)/;
 
 const TAGS_PATS = [
-  /^(题材|类型|标签|分类|剧情类型|genre|tags?)$/i,
-  /(题材|类型|标签|分类|genre|tag)/i,
+  /^(题材|类型|标签|分类|剧情类型|语言|genre|tags?|language)$/i,
+  /(题材|类型|标签|分类|genre|tag|语言|language)/i,
 ];
 const TAGS_REJECT = /(链接|url|id$)/;
 
@@ -126,6 +126,22 @@ const ALT_TITLE_PATS = [
   /(剧名|短剧名|剧集名|title)/i,
 ];
 const ALT_TITLE_REJECT = TITLE_REJECT;
+
+const CONTACT_COL_RE =
+  /^(vid|s_vid|openid|unionid|corp_id|corp_name|userid|user_id|external_userid|uid|xid|drive_uin|user_type|avatar|extern_avatar|mobile|phone|email)$/i;
+const RANKING_COL_RE =
+  /(剧名|短剧|剧集|剧目|任务名称|剧场|平台|综合指数|充值指数|广告指数|热度|排名|上线时间|指数|播放量|名称|标题|title|drama|platform|score|rank|heat|views)/i;
+
+/** 识别企业成员/联系人列表或没有榜单特征的 JSON，避免被误当作爆款短剧榜单入库。 */
+export function isSuspiciousHitlistPayload(columns: string[], rows: Record<string, unknown>[]): boolean {
+  const cols = columns.length
+    ? columns
+    : Array.from(new Set(rows.slice(0, 5).flatMap((r) => Object.keys(r))));
+  if (!cols.length) return true;
+  const contactCols = cols.filter((c) => CONTACT_COL_RE.test(String(c).trim())).length;
+  if (contactCols >= 2) return true;
+  return !cols.some((c) => RANKING_COL_RE.test(String(c)));
+}
 
 export function parseLooseNumber(raw: unknown): number {
   const s = cellText(raw).normalize("NFKC").replace(/,/g, "");
