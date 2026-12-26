@@ -79,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-26.69"
+CLIENT_VERSION = "2026-12-26.70"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
@@ -1751,6 +1751,7 @@ def load_config() -> dict:
         "auto_hitlist_enabled": False,
         "hitlist_interval_min": 30,
         "agent_slots": 3,
+        "auto_slots": True,
         "agent_headless": True,
     }
     try:
@@ -1766,6 +1767,83 @@ def load_config() -> dict:
 
 def save_config(cfg: dict) -> None:
     CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+SLOTS_STATE_PATH = BASE_DIR / ".state" / "slots_auto.json"
+
+
+def detect_device_profile() -> dict:
+    """读取本机 CPU 核数、物理内存与程序盘可用空间，供并发槽位估算使用。"""
+    cores = os.cpu_count() or 4
+    ram_gb = 0.0
+    if os.name == "nt":
+        try:
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                ram_gb = float(stat.ullTotalPhys) / (1024 ** 3)
+        except Exception:
+            ram_gb = 0.0
+    if ram_gb <= 0:
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("MemTotal:"):
+                        ram_gb = float(line.split()[1]) / (1024 ** 2)
+                        break
+        except Exception:
+            ram_gb = 0.0
+    if ram_gb <= 0:
+        ram_gb = 8.0  # 读不到时按常见入门配置估算，保守取 8GB
+    try:
+        disk_free_gb = shutil.disk_usage(str(BASE_DIR)).free / (1024 ** 3)
+    except Exception:
+        disk_free_gb = 0.0
+    return {
+        "cores": int(cores),
+        "ram_gb": round(ram_gb, 1),
+        "disk_free_gb": round(disk_free_gb, 1),
+    }
+
+
+def recommend_agent_slots(profile: dict, pc_type: str = "") -> tuple[int, str]:
+    """按设备配置推荐并发槽位（1~5）并返回判定依据。
+
+    每个槽位是一个独立 Chromium 浏览器，上传视频时内存占用约 2~2.5GB；
+    系统与界面预留 2.5GB 内存、1 个 CPU 核，云电脑再保守一档。
+    """
+    cores = max(1, int(profile.get("cores") or 1))
+    ram_gb = float(profile.get("ram_gb") or 0)
+    free_gb = float(profile.get("disk_free_gb") or 0)
+    by_ram = int((ram_gb - 2.5) // 2.2) if ram_gb > 0 else 1
+    by_cpu = max(1, cores - 1)
+    slots = max(1, min(5, min(by_ram, by_cpu)))
+    reasons = [f"{cores} 核", f"{ram_gb:.1f} GB 内存"]
+    if free_gb:
+        reasons.append(f"磁盘可用 {free_gb:.0f} GB")
+    if pc_type == "cloud_pc":
+        slots = min(slots, 3)
+        reasons.append("云电脑上限 3")
+    if free_gb and free_gb < 20:
+        slots = min(slots, 2)
+        reasons.append("磁盘偏小上限 2")
+    if free_gb and free_gb < 8:
+        slots = 1
+        reasons.append("磁盘不足仅 1 槽")
+    return max(1, min(5, slots)), "，".join(reasons)
 
 
 # ---------------------------------------------------------------- 本地数据
@@ -7080,9 +7158,23 @@ class App:
         ).pack(side="left", padx=12)
         ttk.Label(bar, text="并发槽位").pack(side="left", padx=(10, 0))
         self.agent_slots_var = tk.StringVar(value=str(self.cfg.get("agent_slots", 3)))
-        ttk.Spinbox(bar, from_=1, to=5, width=4, textvariable=self.agent_slots_var).pack(
-            side="left", padx=4
+        self.agent_slots_spin = ttk.Spinbox(
+            bar, from_=1, to=5, width=4, textvariable=self.agent_slots_var
         )
+        self.agent_slots_spin.pack(side="left", padx=4)
+        self.auto_slots_var = tk.BooleanVar(value=bool(self.cfg.get("auto_slots", True)))
+        ttk.Checkbutton(
+            bar,
+            text="按电脑配置自动（每天一次）",
+            variable=self.auto_slots_var,
+            command=self._on_auto_slots_toggle,
+        ).pack(side="left", padx=4)
+        try:
+            self.agent_slots_spin.configure(
+                state="disabled" if bool(self.auto_slots_var.get()) else "normal"
+            )
+        except Exception:
+            pass
         self.agent_headless_var = tk.BooleanVar(value=bool(self.cfg.get("agent_headless", True)))
         ttk.Checkbutton(bar, text="无头浏览器", variable=self.agent_headless_var).pack(
             side="left", padx=8
@@ -7094,7 +7186,8 @@ class App:
         ttk.Label(
             tab,
             text="说明：本机先同步并绑定自己负责的 FB 主页；开启自动执行后，"
-                 "按设置的并发槽位（默认 3）在发布时段内并行领取任务并自动发布；"
+                 "按并发槽位在发布时段内并行领取任务并自动发布（勾选「按电脑配置自动」时"
+                 "每天按 CPU/内存/磁盘重新评估，默认手动可 1~5）；"
                  "公共主页各自使用独立浏览器环境，同一主页按策略间隔冷却。",
             foreground="#8b9bb0", wraplength=900, justify="left",
         ).pack(anchor="w", padx=12, pady=(0, 8))
@@ -8716,6 +8809,19 @@ class App:
             raise
         return json.loads(raw) if raw.strip() else {}
 
+    def _on_auto_slots_toggle(self) -> None:
+        """勾选/取消「按电脑配置自动」：勾选后立即重新评估并禁用输入框。"""
+        auto = bool(self.auto_slots_var.get())
+        try:
+            self.agent_slots_spin.configure(state="disabled" if auto else "normal")
+        except Exception:
+            pass
+        if auto:
+            try:
+                self._auto_slots_update(force=True)
+            except Exception as exc:
+                self.log(f"[槽位] 按电脑配置评估槽位失败：{exc}")
+
     def _update_agent_status(self) -> None:
         if not hasattr(self, "agent_status_var"):
             return
@@ -9442,6 +9548,73 @@ class App:
         with self._agent_slot_lock:
             return self._agent_slots_active
 
+    def _auto_slots_update(self, force: bool = False) -> None:
+        """每天按本机配置评估并发槽位；有任务在跑时等空闲后再应用。"""
+        now = time.time()
+        if not force and now < getattr(self, "_slots_next_check", 0.0):
+            return
+        self._slots_next_check = now + 1800  # 半小时检查一次，实际每天只重算一次
+        try:
+            cfg = load_config()
+        except Exception:
+            return
+        if not bool(cfg.get("auto_slots", True)):
+            return
+        profile = detect_device_profile()
+        today = datetime.now().strftime("%Y-%m-%d")
+        fingerprint = (
+            f"{profile['cores']}c{profile['ram_gb']}g{int(profile['disk_free_gb'] // 10)}d"
+        )
+        state: dict = {}
+        try:
+            if SLOTS_STATE_PATH.exists():
+                state = json.loads(SLOTS_STATE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            state = {}
+        if not force and state.get("date") == today and state.get("fingerprint") == fingerprint:
+            return
+        if self._agent_active_slots() > 0:
+            self._slots_next_check = now + 120  # 正在发布，等空闲后再调整
+            return
+        try:
+            old = max(1, min(5, int(float(str(cfg.get("agent_slots") or 3)))))
+        except Exception:
+            old = 3
+        slots, reason = recommend_agent_slots(profile, str(cfg.get("pc_type") or ""))
+        cfg["agent_slots"] = slots
+        try:
+            save_config(cfg)
+        except Exception:
+            return
+        self.cfg["agent_slots"] = slots
+        try:
+            SLOTS_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            SLOTS_STATE_PATH.write_text(
+                json.dumps(
+                    {
+                        "date": today,
+                        "fingerprint": fingerprint,
+                        "profile": profile,
+                        "slots": slots,
+                        "reason": reason,
+                        "analyzed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        tail = f"（原 {old} 槽）" if old != slots else "（与当前一致）"
+        self.log(f"[槽位] 设备分析：{reason} → 今日并发槽位 {slots} {tail}")
+        try:
+            if hasattr(self, "agent_slots_var"):
+                self.ui(lambda: self.agent_slots_var.set(str(slots)))
+            self.ui(self._update_agent_status)
+        except Exception:
+            pass
+
     def _spawn_agent_slot(self, kind: str, fn, label: str = "") -> None:
         """占用一个空闲槽位执行任务，并在主屏槽位条显示当前任务。"""
         with self._agent_slot_lock:
@@ -9523,6 +9696,10 @@ class App:
         if self.role != "publish":
             return
         cfg = load_config()
+        try:
+            self._auto_slots_update()
+        except Exception:
+            pass
         if not cfg.get("workflow_enabled") or self.busy:
             return
         if not str(cfg.get("api_token") or "").strip():
@@ -13179,7 +13356,9 @@ class App:
         if self.role == "publish" and hasattr(self, "agent_var"):
             cfg["workflow_enabled"] = bool(self.agent_var.get())
             self._agent_enabled = cfg["workflow_enabled"]
-            if hasattr(self, "agent_slots_var"):
+            if hasattr(self, "auto_slots_var"):
+                cfg["auto_slots"] = bool(self.auto_slots_var.get())
+            if hasattr(self, "agent_slots_var") and not bool(cfg.get("auto_slots", True)):
                 try:
                     cfg["agent_slots"] = max(1, min(5, int(float(self.agent_slots_var.get() or 3))))
                 except Exception:
