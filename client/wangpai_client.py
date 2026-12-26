@@ -79,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-25.64"
+CLIENT_VERSION = "2026-12-26.65"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
@@ -2370,6 +2370,143 @@ MBS_JS_DIAG = r"""(i) => {
             headTexts: heads.map(e => S(e)).slice(0, 12),
             dateVal: din ? din.value : null,
             hourVal: hin ? hin.value : null};
+}"""
+
+AI_LABEL_JS_FIND = r"""(args) => {
+    args = args || {};
+    const clean = s => String(s || '')
+        .replace(/[\u200b-\u200d\ufeff\u00a0]/g, ' ')
+        .replace(/\s+/g, ' ').trim();
+    const vis = e => {
+        if (!e || !e.getBoundingClientRect) return false;
+        const r = e.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        const st = getComputedStyle(e);
+        return st.visibility !== 'hidden' && st.display !== 'none' &&
+               parseFloat(st.opacity || '1') > 0.05;
+    };
+    let root = document;
+    if (args.scope) {
+        try { root = document.querySelector(args.scope) || document; } catch (err) { root = document; }
+    }
+    const isAi = (raw) => {
+        if (!raw || raw.length > 140) return false;
+        if (!/(\bAI\b|人工智能)/i.test(raw)) return false;
+        if (!/(標籤|标签|label|標示|标示|標註|标注|生成|generated|聲明|声明|disclosure|內容|内容|content)/i.test(raw)) return false;
+        if (/(助手|assistant|聊天|chat|翻譯|翻译|字幕|caption|音樂|音乐|歌曲|song|配音|voice|語音|语音|特效|effect|創作|创作|studio|頭像|头像|avatar|封面|cover|描述|description|文案|模板|template|違反|违反|守則|守则|未標示|未标注|受限|限制)/i.test(raw)) return false;
+        return true;
+    };
+    const stateOf = (target, blob) => {
+        const aria = clean(target.getAttribute && target.getAttribute('aria-checked')).toLowerCase();
+        if (aria === 'true') return 'on';
+        if (aria === 'false') return 'off';
+        let inp = null;
+        try {
+            if (target.matches && target.matches('input[type="checkbox"],input[type="radio"]')) inp = target;
+            else if (target.querySelector) inp = target.querySelector('input[type="checkbox"],input[type="radio"]');
+        } catch (err) {}
+        if (inp) return inp.checked ? 'on' : 'off';
+        if (/(\boff\b|關閉|关闭|未開啟|未开启|未啟用|未启用|未加入|未添加|尚未)/i.test(blob)) return 'off';
+        if (/(\bon\b|已開啟|已开启|已啟用|已启用|已加入|已添加|已標示|已标注|已勾選|已勾选)/i.test(blob)) return 'on';
+        if (/^(?:加入|添加|加上|add\b|開啟|开启|enable\b)/i.test(blob)) return 'off';
+        return 'unknown';
+    };
+    const hints = [];
+    for (const e of root.querySelectorAll(
+        'div,span,button,[role="button"],[role="menuitem"],label')) {
+        if (!vis(e)) continue;
+        if (e.isContentEditable || e.closest('[contenteditable="true"]')) continue;
+        const t = clean(e.textContent);
+        if (!/\bAI\b/i.test(t) || t.length > 90) continue;
+        if (hints.indexOf(t) < 0) hints.push(t);
+        if (hints.length >= 10) break;
+    }
+    let best = null;
+    for (const el of root.querySelectorAll(
+        'button,[role="button"],[role="switch"],[role="checkbox"],[role="menuitem"],' +
+        'label,input[type="checkbox"],div,span')) {
+        if (!vis(el)) continue;
+        if (el.closest('[aria-hidden="true"]')) continue;
+        if (el.isContentEditable || el.closest('[contenteditable="true"]')) continue;
+        const text = clean(el.innerText || el.textContent);
+        const aria = clean(el.getAttribute('aria-label') || '');
+        const title = clean(el.getAttribute('title') || '');
+        const blob = [aria, title, text].filter(Boolean).join(' ');
+        if (!isAi(blob)) continue;
+        const r0 = el.getBoundingClientRect();
+        if (r0.width > 720 || r0.height > 220) continue;
+        let target = el;
+        try {
+            const inter = el.closest(
+                'button,[role="button"],[role="switch"],[role="checkbox"],[role="menuitem"],label');
+            if (inter && vis(inter)) {
+                const ir = inter.getBoundingClientRect();
+                if (ir.width <= 720 && ir.height <= 220) target = inter;
+            }
+        } catch (err) {}
+        const tText = clean(target.innerText || target.textContent);
+        const tAria = clean(target.getAttribute('aria-label') || '');
+        const tTitle = clean(target.getAttribute('title') || '');
+        const tBlob = [tAria, tTitle, tText].filter(Boolean).join(' ');
+        let finalBlob = isAi(tBlob) ? tBlob : blob;
+        if (!isAi(tBlob)) target = el;
+        // 文字标签旁边的独立开关：点击真正的 switch/checkbox
+        const tRole = (target.getAttribute('role') || '').toLowerCase();
+        const isCtl = target.tagName === 'INPUT' || target.tagName === 'BUTTON' ||
+            tRole === 'switch' || tRole === 'checkbox' || tRole === 'menuitem';
+        if (!isCtl) {
+            let box = target.parentElement;
+            for (let depth = 0; box && depth < 3; depth += 1, box = box.parentElement) {
+                let ctrls = [];
+                try {
+                    ctrls = Array.from(box.querySelectorAll(
+                        '[role="switch"],[role="checkbox"],input[type="checkbox"]'));
+                } catch (err) { ctrls = []; }
+                if (ctrls.length === 1 && vis(ctrls[0])) {
+                    const cr = ctrls[0].getBoundingClientRect();
+                    if (cr.width <= 260 && cr.height <= 120) {
+                        target = ctrls[0];
+                        finalBlob = blob;
+                        break;
+                    }
+                }
+                if (ctrls.length > 1) break;
+            }
+        }
+        const state = stateOf(target, finalBlob);
+        let score = 0;
+        const tag = target.tagName;
+        const role = (target.getAttribute('role') || '').toLowerCase();
+        if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'LABEL' ||
+            role === 'button' || role === 'switch' || role === 'checkbox' || role === 'menuitem') score += 6;
+        if (target.childElementCount === 0) score += 2;
+        if (/標籤|标签|label/i.test(finalBlob)) score += 3;
+        if (state === 'off') score += 2;
+        if (state === 'on') score += 1;
+        if (finalBlob.length <= 30) score += 1;
+        if ((target.getAttribute('role') || '').toLowerCase() === 'switch' ||
+            (target.getAttribute('role') || '').toLowerCase() === 'checkbox') score += 2;
+        if (target.getAttribute('aria-disabled') === 'true' || target.disabled) score -= 8;
+        if (!best || score > best.score) {
+            best = {el: target, score: score, state: state, label: finalBlob.slice(0, 80)};
+        }
+    }
+    if (!best) {
+        return {found: false, hints: hints.slice(0, 8)};
+    }
+    try { best.el.scrollIntoView({block: 'center', inline: 'center'}); } catch (err) {}
+    const r = best.el.getBoundingClientRect();
+    return {
+        found: true,
+        x: r.x + r.width / 2,
+        y: r.y + r.height / 2,
+        state: best.state,
+        label: best.label,
+        tag: best.el.tagName,
+        role: best.el.getAttribute('role') || '',
+        checked: best.el.getAttribute('aria-checked') || '',
+        score: best.score
+    };
 }"""
 
 MBS_JS_FIND_PUBLISH = r"""(labels) => {
@@ -6467,6 +6604,18 @@ class App:
             ttk.Label(
                 pcrow, textvariable=self.pc_info_var, foreground="#8b9bb0", wraplength=600,
             ).pack(side="left", padx=(4, 0))
+
+        if self.role == "publish":
+            airow = ttk.Frame(settings)
+            airow.pack(fill="x", padx=4, pady=(4, 2))
+            self.auto_ai_label_var = tk.BooleanVar(value=bool(self.cfg.get("auto_ai_label", True)))
+            ttk.Checkbutton(
+                airow, text="发布时自动添加 AI 标签", variable=self.auto_ai_label_var,
+            ).pack(side="left")
+            ttk.Label(
+                airow, text="用于 AI 生成短剧，避免未标注导致限流；发布前自动打开 Facebook 的 AI 标签开关",
+                foreground="#8b9bb0",
+            ).pack(side="left", padx=10)
 
         if self.role == "publish":
             speed = ttk.Frame(settings)
@@ -12288,6 +12437,143 @@ class App:
             page.wait_for_timeout(2000)
         raise RuntimeError("批量发布点击后 180 秒未出现成功/失败提示，已按未提交处理")
 
+    # ---------- AI 标签自动标注（Facebook Reels / Meta Business Suite）
+    def _ai_label_auto_on(self) -> bool:
+        try:
+            cfg = load_config()
+            return bool(cfg.get("auto_ai_label", True))
+        except Exception:
+            return bool(self.cfg.get("auto_ai_label", True))
+
+    def _ai_label_scan(self, page, scope: str = "") -> dict:
+        try:
+            res = page.evaluate(AI_LABEL_JS_FIND, {"scope": scope or ""})
+            return res if isinstance(res, dict) else {}
+        except Exception as exc:
+            self.log(f"[AI标签] 扫描界面失败：{exc}")
+            return {}
+
+    def _ai_label_enable(self, page, scope: str = "", log=None, tag: str = "[AI标签]",
+                         quiet: bool = False) -> bool:
+        """查找并开启页面上的 AI 标签开关；支持开关、菜单项或二级确认面板。"""
+        log = log or self.log
+        cur_scope = scope or ""
+        tried_positions: set = set()
+        clicked_any = False
+
+        def not_found(info: dict) -> bool:
+            nonlocal clicked_any
+            if clicked_any:
+                # 点击后控件/菜单收起，按已应用处理
+                log(f"{tag} 已点击 AI 标签选项")
+                return True
+            if not quiet:
+                hints = [str(x) for x in (info.get("hints") or [])][:6]
+                if hints:
+                    log(f"{tag} 未找到 AI 标签开关；页面 AI 文案：{hints}")
+                else:
+                    log(f"{tag} 未找到 AI 标签开关")
+            return False
+
+        for _ in range(4):
+            info = self._ai_label_scan(page, cur_scope)
+            if not info.get("found") and cur_scope:
+                page_info = self._ai_label_scan(page, "")
+                if page_info.get("found"):
+                    cur_scope = ""
+                    info = page_info
+            if not info.get("found"):
+                return not_found(info)
+            state = str(info.get("state") or "")
+            label = str(info.get("label") or "").strip()[:60]
+            if state == "on":
+                log(f"{tag} AI 标签已开启（{label}）")
+                return True
+            try:
+                x = float(info.get("x") or 0)
+                y = float(info.get("y") or 0)
+            except Exception:
+                return False
+            pos_key = (int(x // 24), int(y // 24))
+            if pos_key in tried_positions:
+                if not quiet:
+                    log(f"{tag} AI 标签点击后仍未确认开启（{label}）")
+                return False
+            tried_positions.add(pos_key)
+            log(f"{tag} 尝试开启 AI 标签：{label or state or '未识别文案'}")
+            try:
+                page.mouse.click(x, y)
+                clicked_any = True
+            except Exception as exc:
+                log(f"{tag} 点击 AI 标签失败：{exc}")
+                return False
+            page.wait_for_timeout(900)
+            after_scope = self._ai_label_scan(page, cur_scope)
+            if after_scope.get("found") and str(after_scope.get("state") or "") == "on":
+                log(f"{tag} AI 标签已开启（{str(after_scope.get('label') or '')[:60]}）")
+                return True
+            after_all = self._ai_label_scan(page, "")
+            if after_all.get("found") and str(after_all.get("state") or "") == "on":
+                log(f"{tag} AI 标签已开启（{str(after_all.get('label') or '')[:60]}）")
+                return True
+            if not after_scope.get("found") and not after_all.get("found"):
+                log(f"{tag} AI 标签选项已应用")
+                return True
+            if cur_scope and not after_scope.get("found") and after_all.get("found"):
+                # 点开的是行菜单/二级面板，切到全页继续寻找真正的开关
+                cur_scope = ""
+                continue
+        return False
+
+    def _mbs_enable_row_ai_label(self, page, idx: int, log) -> bool:
+        try:
+            page.evaluate(MBS_JS_TAG_ROWS)
+        except Exception:
+            pass
+        scope = f'[data-wp-mbs-row="{idx}"]'
+        tag = f"[批量] 第 {idx + 1} 行"
+        if self._ai_label_enable(page, scope, log, tag, quiet=True):
+            return True
+        menu = self._cover_find_control(
+            page,
+            r'\bmore\b|\boptions?\b|\bedit\b|更多|选项|選項|操作|编辑|編輯|⋯|…|\.\.\.',
+            exclude=r'caption|描述|文案|查看|view|评论|comment|分享|share|删除|delete|移除|remove|隐藏|hide|举报|report|封面|cover',
+            scope=scope,
+        )
+        if not menu:
+            return False
+        log(f"{tag} 打开行菜单寻找 AI 标签：{str(menu.get('label') or '')[:30]}")
+        self._cover_click_ctl(page, menu)
+        page.wait_for_timeout(800)
+        ok = self._ai_label_enable(page, "", log, tag, quiet=True)
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+        page.wait_for_timeout(300)
+        return ok
+
+    def _mbs_set_row_ai_labels(self, page, posts: list, log) -> int:
+        done = 0
+        for idx, _p in enumerate(posts):
+            try:
+                ok = self._mbs_enable_row_ai_label(page, idx, log)
+            except Exception as exc:
+                ok = False
+                log(f"[批量] 第 {idx + 1} 行设置 AI 标签异常：{exc}")
+                try:
+                    page.keyboard.press("Escape")
+                except Exception:
+                    pass
+                page.wait_for_timeout(300)
+            if ok:
+                done += 1
+        if done == 0:
+            if self._ai_label_enable(page, "", log, "[批量] 整批"):
+                log("[批量] 已按整批开关开启 AI 标签")
+                return len(posts)
+        return done
+
     def _mbs_publish_batch(self, ctx, page, batch: dict, posts: list, videos: list) -> dict:
         log = self.log
         page_url = str(batch.get("account_page_url") or "")
@@ -12329,6 +12615,17 @@ class App:
         except Exception as exc:
             log(f"[批量] 设置封面异常（继续发布）：{exc}")
         self._mbs_fill_descriptions(mbs_page, posts, log)
+        if self._ai_label_auto_on():
+            try:
+                labeled = self._mbs_set_row_ai_labels(mbs_page, posts, log)
+                if labeled <= 0:
+                    log("[批量] 注意：未找到 AI 标签开关，本批未自动标注，请检查 Facebook 页面版式")
+                elif labeled < len(posts):
+                    log(f"[批量] 注意：仅 {labeled}/{len(posts)} 条已开启 AI 标签，其余未识别到开关")
+                else:
+                    log(f"[批量] 已为 {len(posts)} 条视频开启 AI 标签")
+            except Exception as exc:
+                log(f"[批量] 设置 AI 标签异常（继续发布）：{exc}")
         plan = self._mbs_build_schedule_plan(mbs_page, posts, log)
         for idx, item in enumerate(plan):
             if item["mode"] != "schedule":
@@ -12777,6 +13074,8 @@ class App:
                     cfg["agent_slots"] = 3
             if hasattr(self, "agent_headless_var"):
                 cfg["agent_headless"] = bool(self.agent_headless_var.get())
+        if self.role == "publish" and hasattr(self, "auto_ai_label_var"):
+            cfg["auto_ai_label"] = bool(self.auto_ai_label_var.get())
         if self.role == "pull" and hasattr(self, "auto_enabled_var"):
             cfg["auto_select_enabled"] = bool(self.auto_enabled_var.get())
             if hasattr(self, "auto_dynamic_var"):
@@ -17670,6 +17969,13 @@ class App:
             if "正在檢查" not in body:
                 break
             page.wait_for_timeout(2000)
+
+        if self._ai_label_auto_on():
+            try:
+                if not self._ai_label_enable(page, "", self.log, "[AI标签]"):
+                    self.log("[AI标签] 注意：未找到 AI 标签开关，本条未自动标注，请检查 Facebook 发布页版式")
+            except Exception as exc:
+                self.log(f"[AI标签] 自动开启异常（继续发布）：{exc}")
 
         post_btn = None
         for _ in range(90):
