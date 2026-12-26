@@ -1952,6 +1952,11 @@ const PAGE_ENTRY_FAIL_RE =
   /未找到主页发布框|找不到主页发布框|未找到主页发布入口|没有.{0,8}建立\s*Reel.{0,4}入口|未找到照片\/视频按钮|无法进入批量上传|批量上传页没有接收视频文件|未找到\s*Reel\s*视频上传入口/i;
 const isPageEntryFailureText = (text: string): boolean =>
   Boolean(text) && PAGE_ENTRY_FAIL_RE.test(text);
+// 迁移/换机器后会话失效：主页被踢回个人首页、内容不可访问，或 Cookie 仍在但 FB 要求重新验证
+const SESSION_INVALID_RE =
+  /主页身份失效|登录态校验失败|跳回个人首页|主页内容不可访问|content isn't available|this content is not available|isn't available right now/i;
+const isSessionInvalidText = (text: string): boolean =>
+  Boolean(text) && SESSION_INVALID_RE.test(text);
 // 同源个人号风控联动暂停时长：临时限制/验证类 24 小时，普通登录失效 60 分钟
 const SOURCE_RISK_PAUSE_MINUTES = 24 * 60;
 const SOURCE_LOGIN_PAUSE_MINUTES = 60;
@@ -3414,22 +3419,26 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
   const authFailed = Boolean(post) && isAuthFailureText(message);
   const blockFailed = Boolean(post) && isBlockFailureText(message);
   const entryFailed = Boolean(post) && isPageEntryFailureText(message);
-  if (post && (authFailed || blockFailed || entryFailed)) {
-    // 发布前检查到登录失效/临时限制/找不到发布框：账号转待人工处理，停止继续下发任务
+  const sessionInvalid = Boolean(post) && isSessionInvalidText(message);
+  if (post && (authFailed || blockFailed || entryFailed || sessionInvalid)) {
+    // 发布前检查到登录失效/临时限制/找不到发布框/会话失效：账号转人工处理，停止继续下发任务
     const note = blockFailed
       ? "FB 主页被临时限制/风控拦截，需人工处理"
-      : authFailed
-        ? "发布时检测到登录/验证异常，需人工处理"
-        : "未找到主页发布框/发布入口，已暂停待人工检查";
+      : sessionInvalid
+        ? "登录态/主页身份失效（多为换机器或换 IP 后 FB 要求验证），请重新登录并完成验证后启用"
+        : authFailed
+          ? "发布时检测到登录/验证异常，需人工处理"
+          : "未找到主页发布框/发布入口，已暂停待人工检查";
+    const nextStatus = sessionInvalid ? "login_required" : "manual";
     await db
       .prepare(
-        "UPDATE accounts SET status='manual', last_error=?, manual_note=?, paused_until='', pause_reason=''" +
+        "UPDATE accounts SET status=?, last_error=?, manual_note=?, paused_until='', pause_reason=''" +
           " WHERE user_id=? AND id=?",
       )
-      .bind(message, note, user.id, post.account_id)
+      .bind(nextStatus, message, note, user.id, post.account_id)
       .run();
     let siblingText = "";
-    if (blockFailed || authFailed) {
+    if (blockFailed || authFailed || sessionInvalid) {
       // 同源个人号风控联动：暂停同 source_account_id 下其他启用中主页继续接任务
       const riskVerify = blockFailed || RISK_VERIFY_RE.test(message);
       const pauseMinutes = riskVerify ? SOURCE_RISK_PAUSE_MINUTES : SOURCE_LOGIN_PAUSE_MINUTES;
@@ -3454,7 +3463,13 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
     }
     await audit(
       c,
-      blockFailed ? "account_blocked" : authFailed ? "account_manual" : "account_entry_missing",
+      blockFailed
+        ? "account_blocked"
+        : sessionInvalid
+          ? "account_login_required"
+          : authFailed
+            ? "account_manual"
+            : "account_entry_missing",
       `account:${post.account_id}`,
       message,
     );
@@ -3462,8 +3477,15 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
       c.env,
       user.id,
       "fail",
-      `【${blockFailed ? "主页被临时限制" : authFailed ? "账号待人工处理" : "找不到主页发布框"}】` +
-        `账号 #${post.account_id} 发布失败：${message}${siblingText}`,
+      `【${
+        blockFailed
+          ? "主页被临时限制"
+          : sessionInvalid
+            ? "登录态/主页身份失效，需重新验证"
+            : authFailed
+              ? "账号待人工处理"
+              : "找不到主页发布框"
+      }】` + `账号 #${post.account_id} 发布失败：${message}${siblingText}`,
     );
     return c.json({ ok: true, manual: true });
   }

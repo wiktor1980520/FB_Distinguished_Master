@@ -79,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-26.68"
+CLIENT_VERSION = "2026-12-26.69"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
@@ -6518,6 +6518,19 @@ class App:
                         jar = ctx.cookies("https://www.facebook.com")
                         if not jar:
                             raise RuntimeError(f"账号 #{sid} 登录 Cookie 写入后校验为空")
+                        # 只校验 Cookie 非空不够：FB 会保留 Cookie 但让会话失效（换机器/换 IP 时最常见），
+                        # 这里真实访问一次，确认个人首页可进且主页不是验证页/不可用页
+                        vpage = ctx.pages[0] if ctx.pages else ctx.new_page()
+                        self.log(f"[迁移] 校验账号 #{sid} {name} 迁移后的登录态…")
+                        session_problem = self._fb_verify_migrated_session(
+                            vpage, platform, page_url
+                        )
+                        if session_problem:
+                            raise RuntimeError(
+                                f"账号 #{sid} {name} 迁移后登录态校验失败：{session_problem}；"
+                                "源机数据保留，请在目标机完成登录/验证后重试迁移"
+                            )
+                        self.log(f"[迁移] 账号 #{sid} {name} 登录态校验通过")
                     finally:
                         ctx.close()
             done = self._api_request(
@@ -17410,6 +17423,80 @@ class App:
             return f"页面停留在 Facebook 登录/验证拦截页（文案：{text[:100]}）"
         return ""
 
+    def _fb_content_unavailable(self, page) -> str:
+        """识别 FB「此内容暂时无法显示 / 找不到页面」页，通常代表主页被限制或已失效。"""
+        try:
+            text = re.sub(r"\s+", " ", page.inner_text("body") or "").strip()
+        except Exception:
+            text = ""
+        low = text.lower()
+        markers = (
+            "this content isn't available",
+            "this content is not available",
+            "content isn't available right now",
+            "this page isn't available",
+            "此内容暂时无法显示",
+            "此內容暫時無法顯示",
+            "内容暂时无法显示",
+            "內容暫時無法顯示",
+            "页面无法显示",
+            "頁面無法顯示",
+            "找不到此页面",
+            "找不到此頁面",
+        )
+        if any(m in low for m in markers):
+            return text[:120]
+        return ""
+
+    def _fb_identity_problem(self, page) -> str:
+        """识别主页管理身份失效：被踢回个人首页或主页内容不可见。"""
+        try:
+            low_url = str(page.url or "").strip().lower()
+        except Exception:
+            low_url = ""
+        if re.search(r"facebook\.com/(home\.php|\?.*)?$", low_url) or low_url.rstrip("/") in (
+            "https://www.facebook.com",
+            "https://facebook.com",
+            "https://m.facebook.com",
+        ):
+            return f"打开主页后被跳回个人首页（{low_url[:120]}）"
+        unavailable = self._fb_content_unavailable(page)
+        if unavailable:
+            return f"主页内容不可访问（文案：{unavailable}）"
+        return ""
+
+    def _fb_verify_migrated_session(self, page, platform: str, page_url: str) -> str:
+        """迁移导入后校验真实登录态：首页可访问，且目标主页不再是验证/不可用页。
+
+        返回空字符串表示通过，否则返回具体问题描述。
+        """
+        try:
+            page.goto("https://www.facebook.com/", wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(2500)
+        except Exception as exc:
+            return f"无法打开 Facebook 首页（{str(exc)[:80]}）"
+        problem = self._fb_auth_problem(page) or self._fb_block_problem(page)
+        if problem:
+            return problem
+        try:
+            if not page.context.cookies("https://www.facebook.com"):
+                return "浏览器环境没有有效的 Facebook Cookie"
+        except Exception:
+            pass
+        if platform == "facebook" and page_url:
+            try:
+                page.goto(page_url, wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(2500)
+            except Exception as exc:
+                return f"无法打开主页（{str(exc)[:80]}）"
+            problem = self._fb_auth_problem(page) or self._fb_block_problem(page)
+            if problem:
+                return problem
+            problem = self._fb_identity_problem(page)
+            if problem:
+                return problem
+        return ""
+
     def _fb_assert_publish_page(self, page) -> None:
         """发布前强制健康检查：临时限制 / 身份验证 / 登录失效直接中止，绝不上传发布。"""
         block_problem = self._fb_block_problem(page)
@@ -17902,6 +17989,13 @@ class App:
             )
             # 重新确认是否被限制/验证：有则抛受限错误，没有才判定发布入口缺失
             self._fb_assert_publish_page(page)
+            # 落到个人首页或「内容暂时无法显示」= 会话/主页身份失效，不是页面改版
+            identity_problem = self._fb_identity_problem(page)
+            if identity_problem:
+                raise RuntimeError(
+                    "FB 主页身份失效（账号可能被要求验证或主页被限制）："
+                    f"{identity_problem}；请重新登录并完成验证后再启用该主页。页面文案样本：{sample[:60]}"
+                )
             if saw_button:
                 raise RuntimeError(
                     "未找到主页发布入口：Facebook「建立 Reel」窗口一直显示载入中，"
