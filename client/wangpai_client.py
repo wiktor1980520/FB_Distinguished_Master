@@ -79,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-26.70"
+CLIENT_VERSION = "2026-12-26.71"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
@@ -1822,27 +1822,28 @@ def detect_device_profile() -> dict:
 def recommend_agent_slots(profile: dict, pc_type: str = "") -> tuple[int, str]:
     """按设备配置推荐并发槽位（1~5）并返回判定依据。
 
-    每个槽位是一个独立 Chromium 浏览器，上传视频时内存占用约 2~2.5GB；
-    系统与界面预留 2.5GB 内存、1 个 CPU 核，云电脑再保守一档。
+    每个槽位是一个独立 Chromium，发布上传视频时内存占用约 1.5~2GB（不做转码）；
+    系统与界面预留 1.5GB 内存；云电脑 vCPU 为共享资源，CPU 侧按 75% 折算。
+    实测 4C/8G 云电脑可稳定跑 3 槽，即为该算法的基准点。
     """
     cores = max(1, int(profile.get("cores") or 1))
     ram_gb = float(profile.get("ram_gb") or 0)
     free_gb = float(profile.get("disk_free_gb") or 0)
-    by_ram = int((ram_gb - 2.5) // 2.2) if ram_gb > 0 else 1
-    by_cpu = max(1, cores - 1)
+    by_ram = int((ram_gb - 1.5) // 1.8) if ram_gb > 0 else 1
+    core_factor = 0.75 if pc_type == "cloud_pc" else 1.0
+    by_cpu = max(1, int(cores * core_factor))
     slots = max(1, min(5, min(by_ram, by_cpu)))
     reasons = [f"{cores} 核", f"{ram_gb:.1f} GB 内存"]
+    if pc_type == "cloud_pc":
+        reasons.append("云电脑按 75% 折算 CPU")
     if free_gb:
         reasons.append(f"磁盘可用 {free_gb:.0f} GB")
-    if pc_type == "cloud_pc":
-        slots = min(slots, 3)
-        reasons.append("云电脑上限 3")
-    if free_gb and free_gb < 20:
-        slots = min(slots, 2)
-        reasons.append("磁盘偏小上限 2")
     if free_gb and free_gb < 8:
         slots = 1
         reasons.append("磁盘不足仅 1 槽")
+    elif free_gb and free_gb < 20:
+        slots = min(slots, 2)
+        reasons.append("磁盘偏小上限 2")
     return max(1, min(5, slots)), "，".join(reasons)
 
 
