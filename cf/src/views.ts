@@ -2143,6 +2143,10 @@ export async function viewEpisodes(env: Env, origin: string, user: User): Promis
   }
 </div>
 <div class="dramagrid">${cards}</div>
+<div id="eppager" class="card" style="display:none;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 14px;margin-bottom:12px">
+  <span id="eppagerInfo" class="muted" style="font-size:13px"></span>
+  <div id="eppagerBtns" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"></div>
+</div>
 <div id="epempty" class="card" style="display:none"><span class="muted">没有匹配的剧，换个关键词试试。</span></div>
 <div class="card" id="register-new">
   <h2>登记新剧</h2>
@@ -2159,20 +2163,136 @@ ${
 }
 <script>
 (function () {
+  var grid = document.querySelector('.dramagrid');
+  if (!grid) return;
+  var all = Array.prototype.slice.call(grid.querySelectorAll('[data-ep]'));
   var q = document.getElementById('epq');
-  if (!q) return;
-  q.addEventListener('input', function () {
-    var v = q.value.trim().toLowerCase();
-    var cards = document.querySelectorAll('[data-ep]');
-    var shown = 0;
-    cards.forEach(function (c) {
-      var hit = !v || (c.getAttribute('data-q') || '').indexOf(v) >= 0;
-      c.style.display = hit ? '' : 'none';
-      if (hit) shown++;
+  var empty = document.getElementById('epempty');
+  var pager = document.getElementById('eppager');
+  var pagerInfo = document.getElementById('eppagerInfo');
+  var pagerBtns = document.getElementById('eppagerBtns');
+  var ROWS_PER_PAGE = 3;
+  var currentPage = 1;
+  var pageSize = 0;
+  var matched = all.slice();
+
+  function columnCount() {
+    var cols = getComputedStyle(grid).gridTemplateColumns || '';
+    var count = cols.trim() ? cols.trim().split(/\\s+/).length : 1;
+    return Math.max(1, count);
+  }
+  function totalPages() {
+    return Math.max(1, Math.ceil(matched.length / Math.max(1, pageSize)));
+  }
+  function pageBtn(page, label, active, disabled) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn sm';
+    b.textContent = label;
+    if (active) b.style.cssText = 'background:var(--gold);color:#1a1206;border-color:var(--gold)';
+    if (disabled) {
+      b.disabled = true;
+      b.style.opacity = '.4';
+      b.style.pointerEvents = 'none';
+    } else {
+      b.setAttribute('data-eppage', String(page));
+    }
+    return b;
+  }
+  function renderPager() {
+    if (!pager) return;
+    var tp = totalPages();
+    currentPage = Math.max(1, Math.min(currentPage, tp));
+    pager.style.display = matched.length ? 'flex' : 'none';
+    if (pagerInfo) {
+      var filtering = q && q.value.trim();
+      var totalText = filtering
+        ? '匹配 ' + matched.length + ' 部 / 共 ' + all.length + ' 部'
+        : '共 ' + all.length + ' 部';
+      pagerInfo.textContent =
+        totalText + ' · 第 ' + currentPage + '/' + tp + ' 页（每页 ' + ROWS_PER_PAGE +
+        ' 行 · 当前每页 ' + pageSize + ' 部）';
+    }
+    if (!pagerBtns) return;
+    pagerBtns.innerHTML = '';
+    if (!matched.length) return;
+    var frag = document.createDocumentFragment();
+    frag.appendChild(pageBtn(currentPage - 1, '上一页', false, currentPage <= 1));
+    var start = Math.max(1, currentPage - 2);
+    var end = Math.min(tp, currentPage + 2);
+    if (start > 1) {
+      frag.appendChild(pageBtn(1, '1', currentPage === 1));
+      if (start > 2) {
+        var dots1 = document.createElement('span');
+        dots1.className = 'muted';
+        dots1.textContent = '…';
+        frag.appendChild(dots1);
+      }
+    }
+    for (var i = start; i <= end; i++) frag.appendChild(pageBtn(i, String(i), i === currentPage));
+    if (end < tp) {
+      if (end < tp - 1) {
+        var dots2 = document.createElement('span');
+        dots2.className = 'muted';
+        dots2.textContent = '…';
+        frag.appendChild(dots2);
+      }
+      frag.appendChild(pageBtn(tp, String(tp), currentPage === tp));
+    }
+    frag.appendChild(pageBtn(currentPage + 1, '下一页', false, currentPage >= tp));
+    pagerBtns.appendChild(frag);
+  }
+  function render(keepAnchor) {
+    var nextSize = columnCount() * ROWS_PER_PAGE;
+    if (!pageSize) pageSize = nextSize;
+    var anchor = keepAnchor && pageSize ? (currentPage - 1) * pageSize : 0;
+    pageSize = nextSize;
+    var tp = totalPages();
+    currentPage = keepAnchor
+      ? Math.floor(anchor / pageSize) + 1
+      : Math.min(currentPage, tp);
+    currentPage = Math.max(1, Math.min(currentPage, tp));
+    var startIdx = (currentPage - 1) * pageSize;
+    var endIdx = startIdx + pageSize;
+    var matchedIndex = 0;
+    all.forEach(function (card) {
+      if (matched.indexOf(card) < 0) {
+        card.style.display = 'none';
+        return;
+      }
+      var idx = matchedIndex++;
+      card.style.display = idx >= startIdx && idx < endIdx ? '' : 'none';
     });
-    var empty = document.getElementById('epempty');
-    if (empty) empty.style.display = shown ? 'none' : 'block';
+    if (empty) empty.style.display = all.length > 0 && !matched.length ? 'block' : 'none';
+    renderPager();
+  }
+  function applyFilter() {
+    var v = q ? q.value.trim().toLowerCase() : '';
+    matched = all.filter(function (card) {
+      return !v || (card.getAttribute('data-q') || '').indexOf(v) >= 0;
+    });
+    currentPage = 1;
+    render(false);
+  }
+  if (q) q.addEventListener('input', applyFilter);
+  if (pagerBtns) {
+    pagerBtns.addEventListener('click', function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest('[data-eppage]') : null;
+      if (!btn) return;
+      var target = parseInt(btn.getAttribute('data-eppage'), 10);
+      if (!target || target === currentPage) return;
+      currentPage = target;
+      render(false);
+      var top = grid.getBoundingClientRect().top + window.scrollY - 80;
+      if (window.scrollY > top) window.scrollTo({ top: top, behavior: 'smooth' });
+    });
+  }
+  var resizeTimer = null;
+  window.addEventListener('resize', function () {
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function () { render(true); }, 150);
   });
+  applyFilter();
 })();
 </script>
 `;
