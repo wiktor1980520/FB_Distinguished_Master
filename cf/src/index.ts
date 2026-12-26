@@ -1562,7 +1562,9 @@ app.post("/api/agent/migrations/:id/package", async (c) => {
     .first<EnvMigrationRow>();
   if (!m) return c.json({ error: "迁移任务不存在" }, 404);
   if (m.source_machine !== client.machine) return c.json({ error: "只有源机器可以上传迁移包" }, 403);
-  if (m.status !== "pending_source") return c.json({ error: `当前状态不可上传：${m.status}` }, 409);
+  // 允许在 ready_target 状态重复上传：上一次响应可能因网络/边缘 503 丢失，重试不应被判为冲突
+  const canUpload = m.status === "pending_source" || m.status === "ready_target";
+  if (!canUpload) return c.json({ error: `当前状态不可上传：${m.status}` }, 409);
   const body = (await c.req.json().catch(() => ({}))) as {
     accounts?: Array<{ server_account_id?: number; env_id?: string; cookies?: unknown }>;
   };
@@ -1590,24 +1592,25 @@ app.post("/api/agent/migrations/:id/package", async (c) => {
     return c.json({ error: "迁移包超过 800KB，账号过多请分批迁移" }, 413);
   }
   const now = nowTs();
-  const updates = await db
-    .prepare(
-      "UPDATE env_migrations SET package_json=?, package_bytes=?, status='ready_target', error='', updated_at=?" +
-        " WHERE user_id=? AND id=? AND status='pending_source'",
-    )
-    .bind(raw, raw.length, now, user.id, id)
-    .run();
-  if (!updates.meta.changes) return c.json({ error: "迁移状态已变化，请刷新重试" }, 409);
-  // 释放源机租约并把环境归属改到目标机（账号本身仍暂停，等待目标机导入确认）
-  for (const acc of packed) {
-    await db
+  // 迁移状态与环境归属必须一起落地，避免只写了一半导致源机/目标机都认为环境归自己
+  const stmts = [
+    db
       .prepare(
-        "UPDATE browser_envs SET machine_id=?, lease_machine='', lease_token='', lease_until='', updated_at=?'" +
-          " WHERE user_id=? AND env_id=?",
+        "UPDATE env_migrations SET package_json=?, package_bytes=?, status='ready_target', error='', updated_at=?" +
+          " WHERE user_id=? AND id=? AND status IN ('pending_source','ready_target')",
       )
-      .bind(m.target_machine, now, user.id, acc.env_id)
-      .run();
-  }
+      .bind(raw, raw.length, now, user.id, id),
+    ...packed.map((acc) =>
+      db
+        .prepare(
+          "UPDATE browser_envs SET machine_id=?, lease_machine='', lease_token='', lease_until='', updated_at=?" +
+            " WHERE user_id=? AND env_id=?",
+        )
+        .bind(m.target_machine, now, user.id, acc.env_id),
+    ),
+  ];
+  const updates = await db.batch(stmts);
+  if (!updates[0]?.meta.changes) return c.json({ error: "迁移状态已变化，请刷新重试" }, 409);
   await audit(c, "env_migration_exported", `migration:${id}`, `${m.source_machine} → ${m.target_machine}`);
   return c.json({ ok: true, id, status: "ready_target", accounts: packed.length });
 });
@@ -1662,48 +1665,58 @@ app.post("/api/agent/migrations/:id/target-done", async (c) => {
     .first<EnvMigrationRow>();
   if (!m) return c.json({ error: "迁移任务不存在" }, 404);
   if (m.target_machine !== client.machine) return c.json({ error: "只有目标机器可以确认导入" }, 403);
+  // 目标机已确认过（上一次响应丢失后重试）：直接返回成功，避免重复切换
+  if (m.status === "done") return c.json({ ok: true, id, status: "done", repeated: true });
   if (m.status !== "ready_target") return c.json({ error: `当前状态不可确认：${m.status}` }, 409);
   const now = nowTs();
   const accountIds = parseIdList(m.account_ids);
+  const accountRows = await db
+    .prepare("SELECT id,platform FROM accounts WHERE user_id=?")
+    .bind(user.id)
+    .all<{ id: number; platform: string }>();
+  const platformById = new Map(accountRows.results.map((row) => [row.id, row.platform]));
+  const stmts: D1PreparedStatement[] = [];
   for (const aid of accountIds) {
-    const acc = await db
-      .prepare("SELECT id,platform FROM accounts WHERE user_id=? AND id=?")
-      .bind(user.id, aid)
-      .first<{ id: number; platform: string }>();
-    if (!acc) continue;
-    if (acc.platform === "facebook_profile") {
-      await db
-        .prepare(
-          "UPDATE accounts SET machine=?, assigned_machine=?, paused_until='', pause_reason=''" +
-            " WHERE user_id=? AND id=?",
-        )
-        .bind(m.target_machine, m.target_machine, user.id, aid)
-        .run();
+    const platform = platformById.get(aid);
+    if (!platform) continue;
+    if (platform === "facebook_profile") {
+      stmts.push(
+        db
+          .prepare(
+            "UPDATE accounts SET machine=?, assigned_machine=?, paused_until='', pause_reason=''" +
+              " WHERE user_id=? AND id=?",
+          )
+          .bind(m.target_machine, m.target_machine, user.id, aid),
+      );
     } else {
-      await db
-        .prepare(
-          "UPDATE accounts SET machine=?, paused_until='', pause_reason='' WHERE user_id=? AND id=?",
-        )
-        .bind(m.target_machine, user.id, aid)
-        .run();
+      stmts.push(
+        db
+          .prepare(
+            "UPDATE accounts SET machine=?, assigned_machine='', paused_until='', pause_reason=''" +
+              " WHERE user_id=? AND id=?",
+          )
+          .bind(m.target_machine, user.id, aid),
+      );
     }
   }
   for (const envId of parseStrList(m.env_ids)) {
-    await db
-      .prepare(
-        "UPDATE browser_envs SET machine_id=?, status=CASE WHEN status='pending_migration' THEN 'active' ELSE status END," +
-          " lease_machine='', lease_token='', lease_until='', updated_at=?" +
-          " WHERE user_id=? AND env_id=?",
-      )
-      .bind(m.target_machine, now, user.id, envId)
-      .run();
+    stmts.push(
+      db
+        .prepare(
+          "UPDATE browser_envs SET machine_id=?, status=CASE WHEN status='pending_migration' THEN 'active' ELSE status END," +
+            " lease_machine='', lease_token='', lease_until='', updated_at=?" +
+            " WHERE user_id=? AND env_id=?",
+        )
+        .bind(m.target_machine, now, user.id, envId),
+    );
   }
-  await db
-    .prepare(
-      "UPDATE env_migrations SET status='done', error='', updated_at=? WHERE user_id=? AND id=?",
-    )
-    .bind(now, user.id, id)
-    .run();
+  stmts.push(
+    db
+      .prepare("UPDATE env_migrations SET status='done', error='', updated_at=? WHERE user_id=? AND id=?")
+      .bind(now, user.id, id),
+  );
+  // 账号归属、环境归属与任务状态一次性提交，避免部分成功造成两边都记录旧机器
+  await db.batch(stmts);
   await audit(
     c,
     "env_migration_done",
@@ -1734,25 +1747,30 @@ app.post("/api/agent/migrations/:id/fail", async (c) => {
   }
   const now = nowTs();
   const error = String(body.error || "迁移失败").slice(0, 500);
+  const stmts: D1PreparedStatement[] = [];
   for (const aid of parseIdList(m.account_ids)) {
-    await db
-      .prepare("UPDATE accounts SET paused_until='', pause_reason='' WHERE user_id=? AND id=?")
-      .bind(user.id, aid)
-      .run();
+    stmts.push(
+      db
+        .prepare("UPDATE accounts SET paused_until='', pause_reason='' WHERE user_id=? AND id=?")
+        .bind(user.id, aid),
+    );
   }
   for (const envId of parseStrList(m.env_ids)) {
-    await db
-      .prepare(
-        "UPDATE browser_envs SET machine_id=?, lease_machine='', lease_token='', lease_until='', updated_at=?" +
-          " WHERE user_id=? AND env_id=?",
-      )
-      .bind(m.source_machine, now, user.id, envId)
-      .run();
+    stmts.push(
+      db
+        .prepare(
+          "UPDATE browser_envs SET machine_id=?, lease_machine='', lease_token='', lease_until='', updated_at=?" +
+            " WHERE user_id=? AND env_id=?",
+        )
+        .bind(m.source_machine, now, user.id, envId),
+    );
   }
-  await db
-    .prepare("UPDATE env_migrations SET status='failed', error=?, updated_at=? WHERE user_id=? AND id=?")
-    .bind(error, now, user.id, id)
-    .run();
+  stmts.push(
+    db
+      .prepare("UPDATE env_migrations SET status='failed', error=?, updated_at=? WHERE user_id=? AND id=?")
+      .bind(error, now, user.id, id),
+  );
+  await db.batch(stmts);
   await audit(c, "env_migration_failed", `migration:${id}`, error);
   return c.json({ ok: true, id, status: "failed" });
 });
@@ -5100,6 +5118,67 @@ app.post("/accounts/migrations/:id/cancel", async (c) => {
     .run();
   await audit(c, "env_migration_cancel", `migration:${id}`, "人工取消迁移");
   return c.redirect(`/accounts?msg=${encodeURIComponent(`迁移任务 #${id} 已取消`)}`, 303);
+});
+
+/** 重试失败的迁移任务：重新排队为待源机导出，源机会重新导出最新登录态。 */
+app.post("/accounts/migrations/:id/retry", async (c) => {
+  const user = c.get("user");
+  const id = Number(c.req.param("id"));
+  const db = c.env.DB;
+  const m = await db
+    .prepare("SELECT * FROM env_migrations WHERE user_id=? AND id=?")
+    .bind(user.id, id)
+    .first<EnvMigrationRow>();
+  if (!m) return c.redirect(`/accounts?msg=${encodeURIComponent("迁移任务不存在")}`, 303);
+  if (m.status !== "failed") {
+    return c.redirect(
+      `/accounts?msg=${encodeURIComponent("只有失败的迁移任务可以重试；进行中的任务请等待完成或取消")}`,
+      303,
+    );
+  }
+  const targetRow = await db
+    .prepare("SELECT 1 AS x FROM clients WHERE user_id=? AND machine=?")
+    .bind(user.id, m.target_machine)
+    .first();
+  if (!targetRow) {
+    return c.redirect(
+      `/accounts?msg=${encodeURIComponent(`目标机器「${m.target_machine}」已离线或不存在，无法重试`)}`,
+      303,
+    );
+  }
+  const now = nowTs();
+  const pauseReason = `跨机器迁移中：${m.source_machine} → ${m.target_machine}`;
+  const accountIds = parseIdList(m.account_ids);
+  const envIds = parseStrList(m.env_ids);
+  const stmts: D1PreparedStatement[] = [
+    ...accountIds.map((aid) =>
+      db
+        .prepare("UPDATE accounts SET paused_until=?, pause_reason=? WHERE user_id=? AND id=?")
+        .bind("9999-12-31 23:59:59", pauseReason, user.id, aid),
+    ),
+    ...envIds.map((envId) =>
+      db
+        .prepare(
+          "UPDATE browser_envs SET machine_id=?, lease_machine='', lease_token='', lease_until='', updated_at=?" +
+            " WHERE user_id=? AND env_id=?",
+        )
+        .bind(m.source_machine, now, user.id, envId),
+    ),
+    db
+      .prepare(
+        "UPDATE env_migrations SET status='pending_source', error='', package_json='', package_bytes=0," +
+          " source_cleaned_at='', updated_at=? WHERE user_id=? AND id=?",
+      )
+      .bind(now, user.id, id),
+  ];
+  await db.batch(stmts);
+  await audit(c, "env_migration_retry", `migration:${id}`, `${m.source_machine} → ${m.target_machine}`);
+  return c.redirect(
+    `/accounts?msg=${encodeURIComponent(
+      `迁移任务 #${id} 已重新排队：请保持源机器 ${m.source_machine} 与目标机器 ${m.target_machine} 客户端在线`,
+    )}`,
+    303,
+  );
 });
 
 app.get("/account-plans", async (c) => {

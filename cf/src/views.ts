@@ -1243,6 +1243,47 @@ export async function viewAccounts(
       account_ids: string;
       status: string;
     }>();
+  // 近期失败的迁移任务：账号已恢复原机器，提供一键重试
+  const failedMigRows = await env.DB.prepare(
+    "SELECT id, source_machine, target_machine, account_ids, error, updated_at FROM env_migrations" +
+      " WHERE user_id=? AND status='failed' AND error<>'人工取消' ORDER BY id DESC LIMIT 5",
+  )
+    .bind(user.id)
+    .all<{
+      id: number;
+      source_machine: string;
+      target_machine: string;
+      account_ids: string;
+      error: string | null;
+      updated_at: string;
+    }>();
+  const failedMigCard = failedMigRows.results.length
+    ? `<div class="card" style="border-color:#e7b4b4">
+  <h2>迁移未完成</h2>
+  <div class="sub" style="margin-top:0">以下迁移任务未完成，相关账号已恢复原机器并解除暂停。确认源机器与目标机器客户端都在线后点「重试」，会重新导出最新登录态再迁移一次。</div>
+  ${failedMigRows.results
+    .map((mig) => {
+      const ids = (() => {
+        try {
+          const arr = JSON.parse(mig.account_ids || "[]");
+          return Array.isArray(arr) ? arr.map((x) => `#${Number(x)}`).join(" ") : "";
+        } catch {
+          return "";
+        }
+      })();
+      return (
+        `<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;padding:8px 0;border-top:1px solid var(--line)">` +
+        `<div style="flex:1;min-width:240px"><strong>任务 #${mig.id}</strong> ` +
+        `<span class="mono muted" style="font-size:12px">${e(mig.source_machine)} → ${e(mig.target_machine)}</span>` +
+        `<div class="muted" style="font-size:12px;margin-top:3px">账号 ${e(ids)} · 失败原因：${e(String(mig.error || "未知"))} · ${e(fmtOrDash(mig.updated_at))}</div></div>` +
+        `<form method="post" action="/accounts/migrations/${mig.id}/retry" style="display:inline">` +
+        `<button class="btn sm primary" type="submit">重试迁移</button></form>` +
+        `</div>`
+      );
+    })
+    .join("")}
+</div>`
+    : "";
   const migByAccount = new Map<
     number,
     { id: number; source_machine: string; target_machine: string; status: string }
@@ -1630,6 +1671,7 @@ export async function viewAccounts(
 </div>
 <div class="sub">个人账号 ${profCount} 个 · 公共主页 ${pageCount} 个 · 已关联所属个人号 ${linkedCount}/${pageCount}。服务端导入的 FB 账号会加密保存并自动下发给在线客户端校验 Cookie、登记主页；校验失败或登录异常会转为「待人工处理」并停止分发。公共主页仍由绑定机器的客户端浏览器自动发布；个人账号只用于创建公共主页，不参与发布。每个账号 1 条独立短链，点击自动归因。</div>
 ${msg ? `<div class="banner"><div><strong>${e(msg)}</strong></div></div>` : ""}
+${failedMigCard}
 ${filterForm}
 <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">${listSummary}</div>
 <div class="card nopad">

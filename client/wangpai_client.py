@@ -79,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-26.67"
+CLIENT_VERSION = "2026-12-26.68"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
@@ -6141,6 +6141,9 @@ def fetch_detail_meta(drama: str, headed: bool = False, log=print) -> dict:
 
 # ---------------------------------------------------------------- GUI
 class App:
+    # 跨机器迁移遇到临时网络错误时的最大自动重试次数（每次轮询约 10 秒）
+    MIGRATION_MAX_RETRY = 6
+
     def __init__(self, root: tk.Tk, role: str = "publish"):
         global APP_ROLE
         APP_ROLE = role if role in ROLE_LABELS else "publish"
@@ -6179,6 +6182,7 @@ class App:
         self._deletions_next_at = 0.0
         self._deletions_running = False
         self._migration_running = False
+        self._migration_attempts: dict[int, int] = {}
         self._status_sync_error_logged = False
         self._video_download_lock = threading.Lock()
         self._local_db_lock = threading.Lock()
@@ -6268,6 +6272,14 @@ class App:
                     pass
             time.sleep(10)
 
+    def _migration_transient_error(self, exc: Exception) -> bool:
+        """判断迁移异常是否属于可自动重试的临时网络故障。"""
+        if isinstance(exc, urllib.error.HTTPError):
+            return exc.code in (408, 425, 429, 500, 502, 503, 504)
+        return isinstance(
+            exc, (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError)
+        )
+
     def _migration_tick(self) -> None:
         """轮询并执行跨机器迁移任务：源机导出 Cookie 包，目标机导入，完成后源机清理旧环境。"""
         cfg = load_config()
@@ -6305,6 +6317,18 @@ class App:
                 self._migration_cleanup_task(task)
         except Exception as exc:
             msg = str(exc)[:400]
+            # 网络抖动、边缘 5xx、超时不应直接判迁移失败：账号会一直被暂停
+            if self._migration_transient_error(exc):
+                attempts = int(self._migration_attempts.get(mid, 0)) + 1
+                self._migration_attempts[mid] = attempts
+                if attempts < self.MIGRATION_MAX_RETRY:
+                    self.log(
+                        f"[迁移] 任务 #{mid}（{role}）遇到临时网络错误：{msg}；"
+                        f"第 {attempts}/{self.MIGRATION_MAX_RETRY} 次，稍后自动重试"
+                    )
+                    return
+                msg = f"连续 {attempts} 次网络错误未恢复：{msg}"
+            self._migration_attempts.pop(mid, None)
             self.log(f"[迁移] 任务 #{mid}（{role}）失败：{msg}")
             try:
                 self._api_request(
@@ -6316,6 +6340,8 @@ class App:
                 )
             except Exception:
                 pass
+        else:
+            self._migration_attempts.pop(mid, None)
         finally:
             self._migration_running = False
             self.busy = False
@@ -8641,7 +8667,8 @@ class App:
 
     # ---------- 服务端下发任务（Phase 1）
     def _api_request(self, method: str, path: str, payload: dict | None = None,
-                     token: str = "", timeout: int = 20, _retry: bool = True) -> dict:
+                     token: str = "", timeout: int = 20, _retry: bool = True,
+                     _attempts: int = 3) -> dict:
         base = str(self.cfg.get("base_url") or DEFAULT_BASE).rstrip("/")
         token = token or self._client_token()
         headers = {
@@ -8661,7 +8688,18 @@ class App:
             if _retry and exc.code in (401, 403):
                 self._reset_client_token()
                 return self._api_request(method, path, payload, token="", timeout=timeout,
-                                         _retry=False)
+                                         _retry=False, _attempts=_attempts)
+            # 边缘节点 5xx / 限流属于瞬时故障：短暂退避后重试，避免一次抖动中断迁移等长流程
+            if exc.code in (408, 425, 429, 500, 502, 503, 504) and _attempts > 1:
+                time.sleep(min(6.0, 1.5 * (4 - _attempts)))
+                return self._api_request(method, path, payload, token=token, timeout=timeout,
+                                         _retry=_retry, _attempts=_attempts - 1)
+            raise
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError):
+            if _attempts > 1:
+                time.sleep(min(6.0, 1.5 * (4 - _attempts)))
+                return self._api_request(method, path, payload, token=token, timeout=timeout,
+                                         _retry=_retry, _attempts=_attempts - 1)
             raise
         return json.loads(raw) if raw.strip() else {}
 
