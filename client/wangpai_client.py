@@ -79,10 +79,11 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-26.71"
+CLIENT_VERSION = "2026-12-26.72"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
+MAX_AGENT_SLOTS = 8  # 单机并发槽位上限（服务端 /api/agent/jobs 的 limit 上限同步为 8）
 STATE_PATH = BASE_DIR / ".state" / "auth.json"
 FB_STATE_DIR = BASE_DIR / ".state" / "fb_profile"  # 旧版单环境，保留兼容
 FB_PROFILES_DIR = BASE_DIR / ".state" / "fb_profiles"  # 旧版本地环境目录，保留迁移兼容
@@ -1820,7 +1821,7 @@ def detect_device_profile() -> dict:
 
 
 def recommend_agent_slots(profile: dict, pc_type: str = "") -> tuple[int, str]:
-    """按设备配置推荐并发槽位（1~5）并返回判定依据。
+    """按设备配置推荐并发槽位（1~8）并返回判定依据。
 
     每个槽位是一个独立 Chromium，发布上传视频时内存占用约 1.5~2GB（不做转码）；
     系统与界面预留 1.5GB 内存；云电脑 vCPU 为共享资源，CPU 侧按 75% 折算。
@@ -1832,7 +1833,7 @@ def recommend_agent_slots(profile: dict, pc_type: str = "") -> tuple[int, str]:
     by_ram = int((ram_gb - 1.5) // 1.8) if ram_gb > 0 else 1
     core_factor = 0.75 if pc_type == "cloud_pc" else 1.0
     by_cpu = max(1, int(cores * core_factor))
-    slots = max(1, min(5, min(by_ram, by_cpu)))
+    slots = max(1, min(MAX_AGENT_SLOTS, min(by_ram, by_cpu)))
     reasons = [f"{cores} 核", f"{ram_gb:.1f} GB 内存"]
     if pc_type == "cloud_pc":
         reasons.append("云电脑按 75% 折算 CPU")
@@ -1844,7 +1845,7 @@ def recommend_agent_slots(profile: dict, pc_type: str = "") -> tuple[int, str]:
     elif free_gb and free_gb < 20:
         slots = min(slots, 2)
         reasons.append("磁盘偏小上限 2")
-    return max(1, min(5, slots)), "，".join(reasons)
+    return max(1, min(MAX_AGENT_SLOTS, slots)), "，".join(reasons)
 
 
 # ---------------------------------------------------------------- 本地数据
@@ -6286,8 +6287,8 @@ class App:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
 
         root.title(f"海外短剧分发 · {ROLE_LABELS[self.role]} · v{CLIENT_VERSION}")
-        root.geometry("960x760")
-        root.minsize(860, 620)
+        root.geometry("960x680" if self.role == "publish" else "960x720")
+        root.minsize(860, 540)
 
         init_local_db()
         self._build_ui()
@@ -6733,88 +6734,38 @@ class App:
     def _build_ui(self) -> None:
         pad = {"padx": 8, "pady": 4}
 
-        settings = ttk.LabelFrame(self.root, text=f"{ROLE_LABELS[self.role]} · 服务器与运行设置")
-        settings.pack(fill="x", padx=12, pady=(10, 4))
-
-        top = ttk.Frame(settings)
-        top.pack(fill="x", padx=4, pady=2)
-        self.local_info_var = tk.StringVar(value="正在读取本地数据…")
-        ttk.Label(top, textvariable=self.local_info_var, foreground="#2f6f4f").pack(side="left", **pad)
-        ttk.Button(top, text="刷新", command=self.refresh_all).pack(side="left", **pad)
-        self.headed_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(top, text="显示浏览器窗口（排查用）", variable=self.headed_var).pack(
-            side="left", padx=10
-        )
-        ttk.Button(top, text="检查更新", command=lambda: self._check_update(True)).pack(
-            side="left", **pad
-        )
-        self.auto_update_var = tk.BooleanVar(value=bool(self.cfg.get("auto_update", True)))
-        ttk.Checkbutton(
-            top, text="自动升级", variable=self.auto_update_var,
-            command=self._on_auto_update_toggle,
-        ).pack(side="left", padx=6)
-        self.btn_fix_browser = ttk.Button(top, text="修复浏览器", command=self.start_repair_browser)
-        self.btn_fix_browser.pack(side="left", **pad)
-
-        server = ttk.Frame(settings)
-        server.pack(fill="x", padx=4, pady=(6, 2))
-        ttk.Label(server, text="服务器地址").pack(side="left")
+        # 配置变量常驻，设置二级窗口只负责展示与绑定；窗口关闭后后台逻辑仍可正常读取
         self.base_url_var = tk.StringVar(value=str(self.cfg.get("base_url") or DEFAULT_BASE))
-        ttk.Entry(server, textvariable=self.base_url_var, width=30).pack(side="left", padx=(4, 12))
-        ttk.Label(server, text="API Token").pack(side="left")
         self.api_token_var = tk.StringVar(value=str(self.cfg.get("api_token") or ""))
-        ttk.Entry(server, textvariable=self.api_token_var, show="*", width=30).pack(
-            side="left", padx=(4, 12)
-        )
-        ttk.Label(server, text="机器名").pack(side="left")
         self.machine_var = tk.StringVar(value=str(self.cfg.get("machine_name") or MACHINE_NAME))
-        ttk.Entry(server, textvariable=self.machine_var, width=20).pack(side="left", padx=(4, 12))
-        ttk.Button(server, text="保存设置", command=self.save_settings).pack(side="left", padx=4)
-
+        self.headed_var = tk.BooleanVar(value=False)
+        self.auto_update_var = tk.BooleanVar(value=bool(self.cfg.get("auto_update", True)))
+        self._settings_win = None
+        self._speed_color = "#8b9bb0"
+        self.speed_label = None
+        self.btn_speedtest = None
+        self.btn_fix_browser = None
         if self.role == "publish":
-            pcrow = ttk.Frame(settings)
-            pcrow.pack(fill="x", padx=4, pady=(4, 2))
-            ttk.Label(pcrow, text="电脑类型").pack(side="left")
             self.pc_type_var = tk.StringVar(
                 value=PC_TYPE_LABELS.get(self._pc_type(), PC_TYPE_LABELS[DEFAULT_PC_TYPE])
             )
-            ttk.Combobox(
-                pcrow, textvariable=self.pc_type_var,
-                values=list(PC_TYPE_LABELS.values()), state="readonly", width=10,
-            ).pack(side="left", padx=(4, 12))
-            ttk.Label(pcrow, text="本机信息").pack(side="left")
             self.pc_info_var = tk.StringVar(value=self._pc_info_text())
-            ttk.Label(
-                pcrow, textvariable=self.pc_info_var, foreground="#8b9bb0", wraplength=600,
-            ).pack(side="left", padx=(4, 0))
-
-        if self.role == "publish":
-            airow = ttk.Frame(settings)
-            airow.pack(fill="x", padx=4, pady=(4, 2))
             self.auto_ai_label_var = tk.BooleanVar(value=bool(self.cfg.get("auto_ai_label", True)))
-            ttk.Checkbutton(
-                airow, text="发布时自动添加 AI 标签", variable=self.auto_ai_label_var,
-            ).pack(side="left")
-            ttk.Label(
-                airow, text="用于 AI 生成短剧，避免未标注导致限流；发布前自动打开 Facebook 的 AI 标签开关",
-                foreground="#8b9bb0",
-            ).pack(side="left", padx=10)
-
-        if self.role == "publish":
-            speed = ttk.Frame(settings)
-            speed.pack(fill="x", padx=4, pady=(4, 2))
-            self.btn_speedtest = ttk.Button(speed, text="测 FB 网络", command=self.start_speedtest)
-            self.btn_speedtest.pack(side="left", **pad)
             self.speed_var = tk.StringVar(value="FB 网络：未测速")
-            self.speed_label = ttk.Label(speed, textvariable=self.speed_var, foreground="#8b9bb0")
-            self.speed_label.pack(side="left", padx=8)
             self.auto_speed_var = tk.BooleanVar(value=bool(self.cfg.get("auto_speedtest", True)))
-            ttk.Checkbutton(
-                speed,
-                text=f"自动测速（启动时 / 每 {SPEEDTEST_INTERVAL_MIN} 分钟）",
-                variable=self.auto_speed_var,
-                command=self._on_auto_speedtest_toggle,
-            ).pack(side="left", padx=10)
+
+        # 主屏只保留一行工具栏；服务器地址、API Token、机器名与运行开关收进「设置」二级窗口
+        toolbar = ttk.Frame(self.root)
+        toolbar.pack(fill="x", padx=12, pady=(8, 2))
+        self.local_info_var = tk.StringVar(value="正在读取本地数据…")
+        ttk.Label(toolbar, textvariable=self.local_info_var, foreground="#2f6f4f").pack(side="left", **pad)
+        ttk.Button(toolbar, text="刷新", command=self.refresh_all).pack(side="left", **pad)
+        ttk.Button(toolbar, text="设置", command=self.open_settings_dialog).pack(
+            side="right", padx=(4, 0)
+        )
+        ttk.Button(toolbar, text="检查更新", command=lambda: self._check_update(True)).pack(
+            side="right", **pad
+        )
 
         if self.role == "publish":
             # 主屏常驻：运行状态 + 并发槽位占用情况，不用切到「工作流」标签页
@@ -6822,14 +6773,14 @@ class App:
             slots_box = ttk.LabelFrame(self.root, text="运行状态与并发槽位")
             slots_box.pack(fill="x", padx=12, pady=(2, 2))
             ttk.Label(slots_box, textvariable=self.agent_status_var, foreground="#2f6f4f").grid(
-                row=0, column=0, columnspan=3, sticky="w", padx=8, pady=(4, 2)
+                row=0, column=0, columnspan=4, sticky="w", padx=8, pady=(4, 2)
             )
             self.slot_vars: list[tk.StringVar] = []
-            for i in range(5):
+            for i in range(MAX_AGENT_SLOTS):
                 var = tk.StringVar(value="")
                 self.slot_vars.append(var)
                 ttk.Label(slots_box, textvariable=var).grid(
-                    row=1 + i // 3, column=i % 3, sticky="w", padx=8, pady=1
+                    row=1 + i // 4, column=i % 4, sticky="w", padx=8, pady=1
                 )
             self._refresh_slot_vars()
 
@@ -6859,6 +6810,143 @@ class App:
         self.refresh_videos()
         self.refresh_accounts()
         self.refresh_posts()
+
+    def open_settings_dialog(self) -> None:
+        """打开「设置」二级窗口：集中管理服务器、API Token、机器名与运行开关。"""
+        win = getattr(self, "_settings_win", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.deiconify()
+                    win.lift()
+                    win.focus_force()
+                    return
+            except tk.TclError:
+                pass
+        win = tk.Toplevel(self.root)
+        self._settings_win = win
+        win.title(f"设置 · {ROLE_LABELS[self.role]}")
+        win.transient(self.root)
+        win.protocol("WM_DELETE_WINDOW", self._close_settings_dialog)
+        self._settings_save_tip_var = tk.StringVar(value="")
+
+        body = ttk.Frame(win, padding=(14, 10))
+        body.pack(fill="both", expand=True)
+
+        server_box = ttk.LabelFrame(body, text="服务器配置")
+        server_box.pack(fill="x", pady=(0, 8))
+        server_grid = ttk.Frame(server_box, padding=(8, 6))
+        server_grid.pack(fill="x")
+        server_grid.columnconfigure(1, weight=1)
+        ttk.Label(server_grid, text="服务器地址").grid(row=0, column=0, sticky="w", pady=3)
+        ttk.Entry(server_grid, textvariable=self.base_url_var, width=46).grid(
+            row=0, column=1, sticky="we", padx=(8, 0), pady=3
+        )
+        ttk.Label(server_grid, text="API Token").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Entry(server_grid, textvariable=self.api_token_var, show="*", width=46).grid(
+            row=1, column=1, sticky="we", padx=(8, 0), pady=3
+        )
+        ttk.Label(server_grid, text="机器名").grid(row=2, column=0, sticky="w", pady=3)
+        ttk.Entry(server_grid, textvariable=self.machine_var, width=46).grid(
+            row=2, column=1, sticky="we", padx=(8, 0), pady=3
+        )
+        ttk.Label(
+            server_grid,
+            text="主 Token 或机器名变化后会自动重新注册本机凭证。",
+            foreground="#8b9bb0",
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(2, 0))
+
+        if self.role == "publish":
+            run_box = ttk.LabelFrame(body, text="本机与发布")
+            run_box.pack(fill="x", pady=(0, 8))
+            run_grid = ttk.Frame(run_box, padding=(8, 6))
+            run_grid.pack(fill="x")
+            run_grid.columnconfigure(1, weight=1)
+            ttk.Label(run_grid, text="电脑类型").grid(row=0, column=0, sticky="w", pady=3)
+            ttk.Combobox(
+                run_grid, textvariable=self.pc_type_var,
+                values=list(PC_TYPE_LABELS.values()), state="readonly", width=12,
+            ).grid(row=0, column=1, sticky="w", padx=(8, 0), pady=3)
+            ttk.Label(run_grid, text="本机信息").grid(row=1, column=0, sticky="nw", pady=3)
+            ttk.Label(
+                run_grid, textvariable=self.pc_info_var, foreground="#8b9bb0",
+                wraplength=520, justify="left",
+            ).grid(row=1, column=1, sticky="w", padx=(8, 0), pady=3)
+            ttk.Checkbutton(
+                run_grid, text="发布时自动添加 AI 标签", variable=self.auto_ai_label_var,
+            ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+            ttk.Label(
+                run_grid,
+                text="用于 AI 生成短剧，避免未标注导致限流；发布前自动打开 Facebook 的 AI 标签开关",
+                foreground="#8b9bb0",
+            ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(0, 0))
+
+            net_box = ttk.LabelFrame(body, text="Facebook 网络")
+            net_box.pack(fill="x", pady=(0, 8))
+            net_grid = ttk.Frame(net_box, padding=(8, 6))
+            net_grid.pack(fill="x")
+            net_grid.columnconfigure(1, weight=1)
+            self.btn_speedtest = ttk.Button(net_grid, text="测 FB 网络", command=self.start_speedtest)
+            self.btn_speedtest.grid(row=0, column=0, sticky="w")
+            self.speed_label = ttk.Label(
+                net_grid, textvariable=self.speed_var, foreground=self._speed_color,
+                wraplength=480, justify="left",
+            )
+            self.speed_label.grid(row=0, column=1, sticky="w", padx=(10, 0))
+            ttk.Checkbutton(
+                net_grid,
+                text=f"自动测速（启动时 / 每 {SPEEDTEST_INTERVAL_MIN} 分钟）",
+                variable=self.auto_speed_var,
+                command=self._on_auto_speedtest_toggle,
+            ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        browser_box = ttk.LabelFrame(body, text="浏览器与升级")
+        browser_box.pack(fill="x", pady=(0, 8))
+        browser_row = ttk.Frame(browser_box, padding=(8, 6))
+        browser_row.pack(fill="x")
+        ttk.Checkbutton(
+            browser_row, text="显示浏览器窗口（排查用）", variable=self.headed_var,
+        ).pack(side="left")
+        ttk.Checkbutton(
+            browser_row, text="自动升级", variable=self.auto_update_var,
+            command=self._on_auto_update_toggle,
+        ).pack(side="left", padx=(16, 0))
+
+        bottom = ttk.Frame(body)
+        bottom.pack(fill="x", pady=(4, 0))
+        self.btn_fix_browser = ttk.Button(bottom, text="修复浏览器", command=self.start_repair_browser)
+        self.btn_fix_browser.pack(side="left")
+        ttk.Label(
+            bottom, textvariable=self._settings_save_tip_var, foreground="#2f6f4f"
+        ).pack(side="left", padx=10)
+        ttk.Button(bottom, text="关闭", command=self._close_settings_dialog).pack(side="right")
+        ttk.Button(bottom, text="保存设置", command=self.save_settings).pack(
+            side="right", padx=(0, 8)
+        )
+
+        win.update_idletasks()
+        w = max(720, win.winfo_reqwidth())
+        h = win.winfo_reqheight()
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - w) // 2)
+        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - h) // 3)
+        # 避免弹窗超出屏幕底部（任务栏/标题栏留白）
+        x = max(0, min(x, self.root.winfo_screenwidth() - w - 20))
+        y = max(0, min(y, self.root.winfo_screenheight() - h - 80))
+        win.geometry(f"{w}x{h}+{x}+{y}")
+        win.minsize(680, h)
+        win.resizable(False, False)
+
+    def _close_settings_dialog(self) -> None:
+        win = getattr(self, "_settings_win", None)
+        self._settings_win = None
+        self.speed_label = None
+        self.btn_speedtest = None
+        self.btn_fix_browser = None
+        if win is not None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
 
     @staticmethod
     def _make_tree(parent, specs, height=10):
@@ -7138,7 +7226,7 @@ class App:
         box.pack(fill="x", padx=8, pady=(8, 4))
         ttk.Label(
             box,
-            text="服务器地址、API Token、机器名在窗口顶部「服务器与运行设置」中填写并保存。",
+            text="服务器地址、API Token、机器名请点窗口右上角「设置」填写并保存。",
             foreground="#8b9bb0",
         ).pack(anchor="w", padx=8, pady=6)
 
@@ -7160,7 +7248,7 @@ class App:
         ttk.Label(bar, text="并发槽位").pack(side="left", padx=(10, 0))
         self.agent_slots_var = tk.StringVar(value=str(self.cfg.get("agent_slots", 3)))
         self.agent_slots_spin = ttk.Spinbox(
-            bar, from_=1, to=5, width=4, textvariable=self.agent_slots_var
+            bar, from_=1, to=MAX_AGENT_SLOTS, width=4, textvariable=self.agent_slots_var
         )
         self.agent_slots_spin.pack(side="left", padx=4)
         self.auto_slots_var = tk.BooleanVar(value=bool(self.cfg.get("auto_slots", True)))
@@ -7188,7 +7276,7 @@ class App:
             tab,
             text="说明：本机先同步并绑定自己负责的 FB 主页；开启自动执行后，"
                  "按并发槽位在发布时段内并行领取任务并自动发布（勾选「按电脑配置自动」时"
-                 "每天按 CPU/内存/磁盘重新评估，默认手动可 1~5）；"
+                 f"每天按 CPU/内存/磁盘重新评估，默认手动可 1~{MAX_AGENT_SLOTS}）；"
                  "公共主页各自使用独立浏览器环境，同一主页按策略间隔冷却。",
             foreground="#8b9bb0", wraplength=900, justify="left",
         ).pack(anchor="w", padx=12, pady=(0, 8))
@@ -8503,7 +8591,13 @@ class App:
 
     def _show_speed_result(self, text: str, color: str) -> None:
         self.speed_var.set(text)
-        self.speed_label.configure(foreground=color)
+        self._speed_color = color
+        label = getattr(self, "speed_label", None)
+        if label is not None:
+            try:
+                label.configure(foreground=color)
+            except tk.TclError:
+                self.speed_label = None
         self._last_speed_text = text
         self._report_async()
 
@@ -8767,7 +8861,7 @@ class App:
                 return
             self.log(f"[凭证] {err}")
             self.ui(lambda: messagebox.showerror(
-                "机器凭证注册失败", err + "\n\n请修改顶部机器名后重新保存。"
+                "机器凭证注册失败", err + "\n\n请点「设置」修改机器名后重新保存。"
             ))
 
         threading.Thread(target=task, daemon=True).start()
@@ -8832,7 +8926,7 @@ class App:
         parts = ["自动执行：运行中" if enabled else "自动执行：已关闭", f"机器 {machine}"]
         if self.role == "publish":
             try:
-                cfg_slots = max(1, min(5, int(float(str(cfg.get("agent_slots") or 3)))))
+                cfg_slots = max(1, min(MAX_AGENT_SLOTS, int(float(str(cfg.get("agent_slots") or 3)))))
             except Exception:
                 cfg_slots = 3
             parts.append(f"并发 {self._agent_active_slots()}/{cfg_slots} 槽")
@@ -8852,7 +8946,7 @@ class App:
         if not hasattr(self, "slot_vars"):
             return
         try:
-            cfg_slots = max(1, min(5, int(float(str((self.cfg or {}).get("agent_slots") or 3)))))
+            cfg_slots = max(1, min(MAX_AGENT_SLOTS, int(float(str((self.cfg or {}).get("agent_slots") or 3)))))
         except Exception:
             cfg_slots = 3
         with self._agent_slot_lock:
@@ -8867,7 +8961,7 @@ class App:
 
     def _agent_plan_slots(self) -> int:
         try:
-            return max(1, min(5, int(float(str((self.cfg or {}).get("agent_slots") or 3)))))
+            return max(1, min(MAX_AGENT_SLOTS, int(float(str((self.cfg or {}).get("agent_slots") or 3)))))
         except Exception:
             return 3
 
@@ -9578,7 +9672,7 @@ class App:
             self._slots_next_check = now + 120  # 正在发布，等空闲后再调整
             return
         try:
-            old = max(1, min(5, int(float(str(cfg.get("agent_slots") or 3)))))
+            old = max(1, min(MAX_AGENT_SLOTS, int(float(str(cfg.get("agent_slots") or 3)))))
         except Exception:
             old = 3
         slots, reason = recommend_agent_slots(profile, str(cfg.get("pc_type") or ""))
@@ -9621,7 +9715,7 @@ class App:
         with self._agent_slot_lock:
             used = set(self._agent_slot_states)
             slot = 1
-            max_slots = 5
+            max_slots = MAX_AGENT_SLOTS
             while slot in used and slot <= max_slots:
                 slot += 1
             self._agent_slot_states[slot] = (label or kind)[:36]
@@ -9708,7 +9802,7 @@ class App:
         if getattr(self, "_migration_running", False):
             return
         try:
-            slots = max(1, min(5, int(float(str(cfg.get("agent_slots") or 3)))))
+            slots = max(1, min(MAX_AGENT_SLOTS, int(float(str(cfg.get("agent_slots") or 3)))))
         except Exception:
             slots = 3
         now = time.time()
@@ -9767,7 +9861,7 @@ class App:
             return
         with self._agent_state_lock:
             skip_ids = [aid for aid, ts in self._agent_account_next.items() if ts > now]
-        path = f"/api/agent/jobs?batch=1&limit={min(5, free)}"
+        path = f"/api/agent/jobs?batch=1&limit={min(MAX_AGENT_SLOTS, free)}"
         if skip_ids:
             path += "&skip_accounts=" + ",".join(str(x) for x in sorted(skip_ids))
         try:
@@ -13350,6 +13444,7 @@ class App:
             cfg.pop("client_token", None)
             cfg.pop("client_token_machine", None)
             self._client_conflict = ""
+        old_pc_type = str(cfg.get("pc_type") or "")
         if self.role == "publish" and hasattr(self, "pc_type_var"):
             cfg["pc_type"] = PC_TYPE_BY_LABEL.get(
                 str(self.pc_type_var.get() or "").strip(), DEFAULT_PC_TYPE
@@ -13361,7 +13456,7 @@ class App:
                 cfg["auto_slots"] = bool(self.auto_slots_var.get())
             if hasattr(self, "agent_slots_var") and not bool(cfg.get("auto_slots", True)):
                 try:
-                    cfg["agent_slots"] = max(1, min(5, int(float(self.agent_slots_var.get() or 3))))
+                    cfg["agent_slots"] = max(1, min(MAX_AGENT_SLOTS, int(float(self.agent_slots_var.get() or 3))))
                 except Exception:
                     cfg["agent_slots"] = 3
             if hasattr(self, "agent_headless_var"):
@@ -13391,11 +13486,28 @@ class App:
             save_config(cfg)
             self.cfg = cfg
             self.log("[设置] 已保存")
+            tip = getattr(self, "_settings_save_tip_var", None)
+            if tip is not None:
+                try:
+                    tip.set("已保存")
+                except tk.TclError:
+                    pass
         except Exception as exc:
             messagebox.showerror("保存失败", str(exc))
             return
         if new_api:
             self._register_after_save()
+        # 电脑类型会影响自动槽位评估（云电脑 CPU 折算不同），修改后立即重新评估
+        if (
+            self.role == "publish"
+            and hasattr(self, "pc_type_var")
+            and old_pc_type != str(cfg.get("pc_type") or "")
+            and bool(cfg.get("auto_slots", True))
+        ):
+            try:
+                self._auto_slots_update(force=True)
+            except Exception as exc:
+                self.log(f"[槽位] 按电脑配置评估槽位失败：{exc}")
 
     def refresh_local_info(self) -> None:
         try:

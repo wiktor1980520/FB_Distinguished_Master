@@ -2882,7 +2882,7 @@ app.get("/api/agent/jobs", async (c) => {
     console.error("plan generate failed", user.id, err);
   }
   await maybeSyncPolicySchedule(c.env.DB, c.env.ASSETS, originOf(c), user.id);
-  const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 1) || 1, 5));
+  const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 1) || 1, 8));
   const batchMode = c.req.query("batch") === "1";
   const requestedDaily = Math.max(0, Math.min(Number(c.req.query("daily") ?? 0) || 0, 50));
   const policy = await getPublishPolicy(c.env.DB, user.id);
