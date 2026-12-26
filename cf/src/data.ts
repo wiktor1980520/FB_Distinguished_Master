@@ -454,7 +454,9 @@ export function inPolicyWindowAt(windows: string, tz: string, at = new Date()): 
 /**
  * 主页年龄阶梯日发上限（冷启动保护）：
  * 创建当天（<24h）只养号不发帖；第 2–3 天每天最多 1 条；
- * 第 4–7 天每天最多 2 条；满 7 天后每天最多 3 条。
+ * 第 4–6 天每天最多 2 条；第 7–12 天每天最多 3 条；
+ * 第 13 天起进入成熟期，年龄阶梯不再限制，由模板阶段与发布策略决定
+ * （默认模板与策略为每天 9 条）。
  */
 export function accountAgeDailyLimitOn(accountCreatedAt: string, date: string): number {
   const created = (accountCreatedAt || "").slice(0, 10);
@@ -462,8 +464,9 @@ export function accountAgeDailyLimitOn(accountCreatedAt: string, date: string): 
   const dayNo = planDayNo(created, date);
   if (dayNo <= 1) return 0;
   if (dayNo <= 3) return 1;
-  if (dayNo <= 7) return 2;
-  return 3;
+  if (dayNo <= 6) return 2;
+  if (dayNo <= 12) return 3;
+  return 999;
 }
 
 /** 账号当日可发上限：策略上限、养号期限额与主页年龄阶梯三者取最小。 */

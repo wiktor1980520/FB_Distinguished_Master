@@ -20,6 +20,7 @@ import {
   staggerGapBetweenAccounts,
   beijingToMarketDate,
   beijingToMarketText,
+  tzDateStr,
   planDayNo,
   stageDaily,
   computeAutoSelectPlan,
@@ -7405,23 +7406,18 @@ app.onError((err, c) => {
   });
 });
 
-/** 北京时间的日期字符串（offsetDays=0 今天，1 明天）。 */
-function beijingDate(offsetDays: number): string {
-  return new Date(Date.now() + 8 * 3600_000 + offsetDays * 86400_000).toISOString().slice(0, 10);
-}
-
 /** 是否还有账号计划没生成目标日期的任务（只查库、不读 R2，成本极低）。 */
 async function needsPlanGeneration(db: D1Database, userId: number): Promise<boolean> {
-  const row = await db
+  const rows = await db
     .prepare(
-      "SELECT ap.id FROM account_plans ap JOIN accounts a ON a.id=ap.account_id" +
-        " WHERE ap.user_id=? AND ap.status='active' AND a.status='active' AND a.platform='facebook'" +
-        " AND (ap.last_generated IS NULL OR ap.last_generated='' OR ap.last_generated NOT IN (?,?))" +
-        " LIMIT 1",
+      "SELECT COALESCE(t.timezone,'Asia/Shanghai') AS tz, COALESCE(ap.last_generated,'') AS last_generated" +
+        " FROM account_plans ap JOIN accounts a ON a.id=ap.account_id" +
+        " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
+        " WHERE ap.user_id=? AND ap.status='active' AND a.status='active' AND a.platform='facebook'",
     )
-    .bind(userId, beijingDate(0), beijingDate(1))
-    .first<{ id: number }>();
-  return Boolean(row);
+    .bind(userId)
+    .all<{ tz: string; last_generated: string }>();
+  return rows.results.some((r) => r.last_generated !== tzDateStr(r.tz || "Asia/Shanghai", 1));
 }
 
 export default app;
