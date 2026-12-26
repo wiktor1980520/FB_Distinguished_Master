@@ -79,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-26.72"
+CLIENT_VERSION = "2026-12-26.73"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
@@ -1771,6 +1771,8 @@ def save_config(cfg: dict) -> None:
 
 
 SLOTS_STATE_PATH = BASE_DIR / ".state" / "slots_auto.json"
+# 槽位算法版本：口径调整时递增，旧版当天缓存即使日期/硬件指纹相同也会在升级后立即重算
+SLOTS_ALGO_VERSION = 2
 
 
 def detect_device_profile() -> dict:
@@ -6289,6 +6291,14 @@ class App:
         root.title(f"海外短剧分发 · {ROLE_LABELS[self.role]} · v{CLIENT_VERSION}")
         root.geometry("960x680" if self.role == "publish" else "960x720")
         root.minsize(860, 540)
+        # 启动后自动最大化（保留上面的 geometry 作为还原窗口大小）
+        try:
+            if os.name == "nt":
+                root.state("zoomed")
+            else:
+                root.attributes("-zoomed", True)
+        except Exception:
+            pass
 
         init_local_db()
         self._build_ui()
@@ -6768,6 +6778,23 @@ class App:
         )
 
         if self.role == "publish":
+            # 测速保留在主屏：网络质量直接影响发布上传，不进设置二级窗口
+            speed = ttk.Frame(self.root)
+            speed.pack(fill="x", padx=12, pady=(0, 2))
+            self.btn_speedtest = ttk.Button(speed, text="测 FB 网络", command=self.start_speedtest)
+            self.btn_speedtest.pack(side="left")
+            self.speed_label = ttk.Label(
+                speed, textvariable=self.speed_var, foreground=self._speed_color
+            )
+            self.speed_label.pack(side="left", padx=10)
+            ttk.Checkbutton(
+                speed,
+                text=f"自动测速（启动时 / 每 {SPEEDTEST_INTERVAL_MIN} 分钟）",
+                variable=self.auto_speed_var,
+                command=self._on_auto_speedtest_toggle,
+            ).pack(side="left", padx=(6, 0))
+
+        if self.role == "publish":
             # 主屏常驻：运行状态 + 并发槽位占用情况，不用切到「工作流」标签页
             self.agent_status_var = tk.StringVar(value="")
             slots_box = ttk.LabelFrame(self.root, text="运行状态与并发槽位")
@@ -6881,25 +6908,6 @@ class App:
                 foreground="#8b9bb0",
             ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(0, 0))
 
-            net_box = ttk.LabelFrame(body, text="Facebook 网络")
-            net_box.pack(fill="x", pady=(0, 8))
-            net_grid = ttk.Frame(net_box, padding=(8, 6))
-            net_grid.pack(fill="x")
-            net_grid.columnconfigure(1, weight=1)
-            self.btn_speedtest = ttk.Button(net_grid, text="测 FB 网络", command=self.start_speedtest)
-            self.btn_speedtest.grid(row=0, column=0, sticky="w")
-            self.speed_label = ttk.Label(
-                net_grid, textvariable=self.speed_var, foreground=self._speed_color,
-                wraplength=480, justify="left",
-            )
-            self.speed_label.grid(row=0, column=1, sticky="w", padx=(10, 0))
-            ttk.Checkbutton(
-                net_grid,
-                text=f"自动测速（启动时 / 每 {SPEEDTEST_INTERVAL_MIN} 分钟）",
-                variable=self.auto_speed_var,
-                command=self._on_auto_speedtest_toggle,
-            ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
-
         browser_box = ttk.LabelFrame(body, text="浏览器与升级")
         browser_box.pack(fill="x", pady=(0, 8))
         browser_row = ttk.Frame(browser_box, padding=(8, 6))
@@ -6939,8 +6947,6 @@ class App:
     def _close_settings_dialog(self) -> None:
         win = getattr(self, "_settings_win", None)
         self._settings_win = None
-        self.speed_label = None
-        self.btn_speedtest = None
         self.btn_fix_browser = None
         if win is not None:
             try:
@@ -8597,7 +8603,7 @@ class App:
             try:
                 label.configure(foreground=color)
             except tk.TclError:
-                self.speed_label = None
+                pass
         self._last_speed_text = text
         self._report_async()
 
@@ -9666,7 +9672,12 @@ class App:
                 state = json.loads(SLOTS_STATE_PATH.read_text(encoding="utf-8"))
         except Exception:
             state = {}
-        if not force and state.get("date") == today and state.get("fingerprint") == fingerprint:
+        if (
+            not force
+            and state.get("date") == today
+            and state.get("fingerprint") == fingerprint
+            and state.get("algo") == SLOTS_ALGO_VERSION
+        ):
             return
         if self._agent_active_slots() > 0:
             self._slots_next_check = now + 120  # 正在发布，等空闲后再调整
@@ -9689,6 +9700,7 @@ class App:
                     {
                         "date": today,
                         "fingerprint": fingerprint,
+                        "algo": SLOTS_ALGO_VERSION,
                         "profile": profile,
                         "slots": slots,
                         "reason": reason,
