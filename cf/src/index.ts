@@ -134,6 +134,7 @@ import {
   viewCloudPcs,
   viewLogin,
   viewLogs,
+  viewNewEpisode,
   viewVerify,
   viewManual,
   viewPageJobs,
@@ -5271,6 +5272,11 @@ app.get("/episodes", async (c) =>
   c.html(await viewEpisodes(c.env, originOf(c), c.get("user"))),
 );
 
+app.get("/episodes/new", (c) => {
+  const msg = c.req.query("msg") ?? "";
+  return c.html(viewNewEpisode(c.get("user"), msg));
+});
+
 app.get("/episodes/:id", async (c) => {
   const id = Number.parseInt(c.req.param("id"), 10);
   if (!Number.isFinite(id)) return c.redirect("/episodes", 303);
@@ -6459,35 +6465,65 @@ app.post("/episodes/add", async (c) => {
   const f = await formReader(c);
   const db = c.env.DB;
   const user = c.get("user");
-  const title = f("title").trim();
+  const wantsJson =
+    (c.req.header("accept") ?? "").toLowerCase().includes("application/json") ||
+    (c.req.header("x-requested-with") ?? "").toLowerCase() === "fetch";
+  const fail = (error: string) =>
+    wantsJson
+      ? c.json({ ok: false, error }, 400)
+      : c.redirect(`/episodes/new?msg=${encodeURIComponent(error)}`, 303);
+
+  const title = f("title").trim().slice(0, 200);
   const externalId = f("external_id").trim();
   const promo = f("promo_url").trim();
-  if (!title || !promo) return c.redirect("/episodes", 303);
-  const share = Number.parseFloat(f("share_rate") || "57.6");
+  const appUrl = f("app_url").trim();
+  const rawCopy = f("promo_copy").trim();
+  if (!title) return fail("请填写剧名");
+  if (externalId && !/^[A-Za-z0-9_.-]{1,64}$/.test(externalId)) {
+    return fail("剧 ID 仅支持字母、数字、下划线、短横线、点，且不超过 64 位");
+  }
+  if (!promo) return fail("请填写我的王牌推广链接");
+  if (!/^https?:\/\//i.test(promo)) return fail("王牌推广链接需以 http:// 或 https:// 开头");
+  if (appUrl && !/^https?:\/\//i.test(appUrl)) return fail("APP 链接需以 http:// 或 https:// 开头，或留空");
+  if (rawCopy.length > 5000) return fail("内容描述过长，最多 5000 字");
+  const shareInput = Number.parseFloat(f("share_rate") || "57.6");
+  const shareRate = Number.isFinite(shareInput) && shareInput >= 0 && shareInput <= 100 ? shareInput : 57.6;
+  const seriesInput = f("series_name").trim();
+  const publisherInput = f("publisher_id").trim();
+  const upstreamInput = f("upstream").trim();
+  const languageInput = f("language").trim();
+  const noteInput = f("note").trim();
 
-  // 共享库：同剧 ID 已存在时不再重复建剧，只补当前用户自己的王牌链接
+  // 共享库：同剧 ID 已存在时不再重复建剧，只保存当前用户自己的王牌链接并补全空缺资料
   const existing = externalId
     ? await db.prepare("SELECT * FROM episodes WHERE external_id=?").bind(externalId).first<Episode>()
     : null;
   if (existing) {
-    await upsertUserDramaLink(db, user.id, existing.id, promo, f("app_url").trim());
+    await upsertUserDramaLink(db, user.id, existing.id, promo, appUrl);
     await applyEpisodeMeta(c.env, originOf(c), user.id, {
       drama: externalId,
       title,
-      upstream: f("upstream").trim(),
-      language: "",
-      publisher: f("publisher_id").trim(),
+      upstream: upstreamInput,
+      language: languageInput,
+      publisher: publisherInput,
       promo,
-      app: f("app_url").trim(),
-      copy: "",
-      series: f("series_name").trim(),
-      share: Number.isFinite(share) ? share : 0,
+      app: appUrl,
+      copy: rawCopy,
+      series: seriesInput,
+      share: shareRate,
     });
-    return c.redirect(`/episodes/${existing.id}?msg=${encodeURIComponent("该剧已在共享库中，已更新我的王牌链接")}`, 303);
+    const canManage = user.role === "admin" || existing.user_id === user.id;
+    const message = canManage
+      ? "该剧已在共享库中，已补全共享资料并更新我的王牌链接"
+      : "该剧已在共享库中，已更新我的王牌链接（共享资料仅上传者或管理员可修改）";
+    await audit(c, "登记剧集", `episode#${existing.id}`, `${title}（已存在，更新我的链接）`);
+    if (wantsJson) return c.json({ ok: true, id: existing.id, created: false, can_manage: canManage, message });
+    return c.redirect(`/episodes/${existing.id}?msg=${encodeURIComponent(message)}`, 303);
   }
 
   const dramaKey = externalId || `manual${Date.now()}`;
-  const template = sanitizePromoCopy(f("promo_copy").trim(), promo, f("app_url").trim());
+  const template = sanitizePromoCopy(rawCopy, promo, appUrl);
+  const language = languageInput || detectLanguage(title, template);
   const res = await db
     .prepare(
       "INSERT INTO episodes(user_id,external_id,title,series_name,publisher_id,upstream,language,cover_file," +
@@ -6498,19 +6534,19 @@ app.post("/episodes/add", async (c) => {
       user.id,
       dramaKey,
       title,
-      f("series_name").trim(),
-      f("publisher_id").trim(),
-      f("upstream").trim(),
-      detectLanguage(title, template),
-      f("cover_file").trim(),
-      f("video_file").trim(),
+      seriesInput,
+      publisherInput,
+      upstreamInput,
+      language,
+      "",
+      "",
       promo,
-      f("app_url").trim(),
+      appUrl,
       template,
       template,
       `shared/${dramaKey}`,
-      Number.isFinite(share) ? share : 57.6,
-      f("note").trim(),
+      shareRate,
+      noteInput,
       "active",
       nowTs(),
     )
@@ -6521,7 +6557,7 @@ app.post("/episodes/add", async (c) => {
     .first<Episode>();
   if (episode) {
     await recordEpisodeUpload(db, user.id, episode.id, "web");
-    await upsertUserDramaLink(db, user.id, episode.id, promo, f("app_url").trim());
+    await upsertUserDramaLink(db, user.id, episode.id, promo, appUrl);
     const accounts = await db
       .prepare("SELECT * FROM accounts WHERE user_id=? AND status='active'")
       .bind(user.id)
@@ -6530,8 +6566,13 @@ app.post("/episodes/add", async (c) => {
       await ensureLink(db, account, episode, "episode", originOf(c));
       await ensureLink(db, account, episode, "app", originOf(c));
     }
+    await audit(c, "登记剧集", `episode#${episode.id}`, episode.title);
   }
-  return c.redirect(episode ? `/episodes/${episode.id}` : "/episodes", 303);
+  const message = "新剧已登记";
+  if (wantsJson) {
+    return c.json({ ok: true, id: episode?.id ?? null, created: true, can_manage: true, message });
+  }
+  return c.redirect(episode ? `/episodes/${episode.id}?msg=${encodeURIComponent(message)}` : "/episodes", 303);
 });
 
 app.post("/episodes/:id/update", async (c) => {
@@ -6593,6 +6634,115 @@ app.post("/episodes/:id/my-links", async (c) => {
     await ensureLink(db, account, episode, "app", originOf(c));
   }
   return c.redirect(`/episodes/${id}?msg=${encodeURIComponent("我的王牌链接已保存")}`, 303);
+});
+
+/** 服务端登记新剧 / 详情页上传封面与分集视频（Cookie 登录态，原始文件字节流式写入 R2）。 */
+app.post("/episodes/:id/assets", async (c) => {
+  const user = c.get("user");
+  const db = c.env.DB;
+  const id = Number(c.req.param("id"));
+  const episode = await db.prepare("SELECT * FROM episodes WHERE id=?").bind(id).first<Episode>();
+  if (!episode) return c.json({ ok: false, error: "剧集不存在" }, 404);
+  if (user.role !== "admin" && episode.user_id !== user.id) {
+    return c.json({ ok: false, error: "只有上传者或管理员可以上传素材" }, 403);
+  }
+  if (episode.status === "recycled") {
+    return c.json({ ok: false, error: "回收站中的剧不能上传素材" }, 400);
+  }
+  const role = (c.req.query("role") ?? "").trim().toLowerCase();
+  if (role !== "cover" && role !== "video") {
+    return c.json({ ok: false, error: "role 仅支持 cover 或 video" }, 400);
+  }
+  const rawName = (c.req.query("name") ?? "").trim();
+  const baseRaw = rawName.split(/[\\/]/).pop() ?? "";
+  const extMatch = /\.([A-Za-z0-9]+)$/.exec(baseRaw);
+  const ext = (extMatch?.[1] ?? "").toLowerCase();
+  const allowedExt = role === "cover" ? ["jpg", "jpeg", "png", "webp"] : ["mp4", "mov", "webm", "m4v"];
+  if (!allowedExt.includes(ext)) {
+    return c.json(
+      {
+        ok: false,
+        error:
+          role === "cover"
+            ? "封面仅支持 jpg / jpeg / png / webp 图片"
+            : "视频仅支持 mp4 / mov / webm / m4v",
+      },
+      400,
+    );
+  }
+  const limit = role === "cover" ? 10 * 1024 * 1024 : 90 * 1024 * 1024;
+  const declared = Number.parseInt(c.req.header("content-length") ?? "", 10);
+  if (!Number.isFinite(declared) || declared <= 0) {
+    return c.json({ ok: false, error: "未读取到文件内容" }, 400);
+  }
+  if (declared > limit) {
+    return c.json(
+      { ok: false, error: role === "cover" ? "封面图片不能超过 10MB" : "单个视频不能超过 90MB" },
+      413,
+    );
+  }
+  const stream = c.req.raw.body;
+  if (!stream) return c.json({ ok: false, error: "文件为空" }, 400);
+
+  const prefix = assetFolder(episode, user.id);
+  let name: string;
+  let part = 0;
+  if (role === "cover") {
+    const stem =
+      baseRaw
+        .slice(0, -ext.length - 1)
+        .replace(/[^\w.\-\u4e00-\u9fff]+/g, "_")
+        .replace(/^_+|_+$/g, "")
+        .slice(0, 80) || "cover";
+    name = `${stem}.${ext}`;
+  } else {
+    const existingNames = await episodeVideoFiles(c.env.ASSETS, episode);
+    let maxPart = 0;
+    for (const n of existingNames) {
+      const m = /^ep(\d+)\./i.exec(n);
+      if (m) maxPart = Math.max(maxPart, Number.parseInt(m[1], 10) || 0);
+    }
+    part = maxPart + 1;
+    if (part > 9999) return c.json({ ok: false, error: "分集数量已达上限" }, 400);
+    name = `ep${String(part).padStart(2, "0")}.${ext}`;
+  }
+  const key = `assets/${prefix}/${name}`;
+  await c.env.ASSETS.put(key, stream, { httpMetadata: { contentType: mimeOf(name) } });
+  const head = await c.env.ASSETS.head(key);
+  const size = head?.size ?? declared;
+  if (size > limit) {
+    await c.env.ASSETS.delete(key);
+    return c.json(
+      { ok: false, error: role === "cover" ? "封面图片不能超过 10MB" : "单个视频不能超过 90MB" },
+      413,
+    );
+  }
+  if (role === "cover") {
+    await db.prepare("UPDATE episodes SET cover_file=? WHERE id=?").bind(name, id).run();
+  } else {
+    await db
+      .prepare(
+        "UPDATE episodes SET video_file=CASE WHEN COALESCE(video_file,'')='' THEN ? ELSE video_file END WHERE id=?",
+      )
+      .bind(name, id)
+      .run();
+  }
+  await recordEpisodeUpload(db, user.id, id, role === "cover" ? "web_cover" : "web_video");
+  await audit(
+    c,
+    role === "cover" ? "上传剧集封面" : "上传剧集视频",
+    `episode#${id}`,
+    `${name} (${size} bytes)`,
+  );
+  return c.json({
+    ok: true,
+    role,
+    name,
+    key,
+    part: part || undefined,
+    size,
+    episode_id: id,
+  });
 });
 
 app.post("/episodes/:id/scan", async (c) => {

@@ -235,6 +235,10 @@ textarea{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;
 label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
 .formrow{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;align-items:end;margin-bottom:6px}
 .formrow.wide{grid-template-columns:1.2fr 1fr 1fr .8fr}
+.progress{height:8px;border-radius:999px;background:#0d141c;border:1px solid var(--line);overflow:hidden}
+.progress>span{display:block;height:100%;width:0;background:linear-gradient(90deg,#e9b95c,#ffd36e);transition:width .15s}
+.filelist{font-size:12px;color:var(--muted);margin-top:6px;line-height:1.7;word-break:break-all}
+.uploadbox{margin-top:12px}
 .post{display:grid;grid-template-columns:1fr 250px;gap:18px;border-bottom:1px solid #16202b;padding:16px 0}
 .post:last-child{border-bottom:none}
 .post .meta{font-size:12px;color:var(--muted);margin-bottom:6px}
@@ -423,6 +427,65 @@ if (location.hash === '#package') {
   });
   bind();
 })();
+`;
+
+/** 服务端登记新剧 / 剧集详情页共用的素材上传脚本。 */
+const EPISODE_UPLOAD_JS = `
+var WP_VIDEO_RE = /\\.(mp4|mov|webm|m4v)$/i;
+var WP_IMAGE_RE = /\\.(jpg|jpeg|png|webp)$/i;
+var WP_MAX_COVER = 10 * 1024 * 1024;
+var WP_MAX_VIDEO = 90 * 1024 * 1024;
+function wpBytes(n) {
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+  if (n >= 1024) return (n / 1024).toFixed(0) + ' KB';
+  return n + ' B';
+}
+function wpEsc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function (ch) {
+    return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch];
+  });
+}
+function wpSortFiles(files) {
+  return Array.prototype.slice.call(files || []).sort(function (a, b) {
+    return String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN', { numeric: true, sensitivity: 'base' });
+  });
+}
+function wpUploadAsset(episodeId, role, file, onProgress) {
+  return new Promise(function (resolve, reject) {
+    var url = '/episodes/' + episodeId + '/assets?role=' + encodeURIComponent(role) +
+      '&name=' + encodeURIComponent(file.name || '');
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', url);
+    xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+    if (xhr.upload) {
+      xhr.upload.onprogress = function (ev) {
+        if (ev.lengthComputable && onProgress) onProgress(ev.loaded, ev.total);
+      };
+    }
+    xhr.onload = function () {
+      var data = null;
+      try { data = JSON.parse(xhr.responseText || '{}'); } catch (err) { data = null; }
+      if (xhr.status >= 200 && xhr.status < 300 && data && data.ok) return resolve(data);
+      var msg = data && data.error ? data.error : ('上传失败（HTTP ' + xhr.status + '）');
+      if (xhr.status === 413) msg = '文件过大，超过服务器单次上传限制（单文件请控制在 90MB 以内）';
+      reject(new Error(msg));
+    };
+    xhr.onerror = function () { reject(new Error('上传中断，请检查网络后重试')); };
+    xhr.ontimeout = function () { reject(new Error('上传超时，请重试')); };
+    xhr.send(file);
+  });
+}
+function wpValidatePicked(cover, videos) {
+  if (cover) {
+    if (!WP_IMAGE_RE.test(cover.name)) throw new Error('封面仅支持 JPG / PNG / WebP 图片');
+    if (cover.size > WP_MAX_COVER) throw new Error('封面图片不能超过 10MB');
+  }
+  for (var i = 0; i < videos.length; i++) {
+    var f = videos[i];
+    if (!WP_VIDEO_RE.test(f.name)) throw new Error('不支持的视频格式：' + f.name + '（仅支持 mp4 / mov / webm / m4v）');
+    if (f.size > WP_MAX_VIDEO) throw new Error('视频 ' + f.name + ' 超过 90MB，请压缩后再上传');
+  }
+}
 `;
 
 export function e(value: unknown): string {
@@ -2081,26 +2144,13 @@ export async function viewEpisodes(env: Env, origin: string, user: User): Promis
 </div>
 <div class="dramagrid">${cards}</div>
 <div id="epempty" class="card" style="display:none"><span class="muted">没有匹配的剧，换个关键词试试。</span></div>
-<div class="card">
+<div class="card" id="register-new">
   <h2>登记新剧</h2>
-  <form method="post" action="/episodes/add">
-    <div class="formrow">
-      <div><label>剧 ID</label><input name="external_id" placeholder="462421"></div>
-      <div><label>剧名</label><input name="title" required placeholder="Fated to Be the Alpha King's Family"></div>
-      <div><label>剧方 ID</label><input name="publisher_id" placeholder="28512"></div>
-      <div><label>上游平台</label><input name="upstream" placeholder="StardustTV"></div>
-    </div>
-    <div class="formrow">
-      <div><label>我的王牌推广链接（必填）</label><input name="promo_url" required placeholder="https://abroad.yd126.com/ab_short/..."></div>
-      <div><label>我的 APP 链接</label><input name="app_url" placeholder="https://abroad.yd126.com/ab_short/..."></div>
-      <div><label>分成 %</label><input name="share_rate" type="number" step="0.1" value="57.6"></div>
-      <div><label>封面文件名</label><input name="cover_file" placeholder="cover_3x4.jpg"></div>
-    </div>
-    <div class="actions">
-      <button class="btn primary" type="submit">登记剧集</button>
-      <span class="tag">剧 ID 已存在时只保存我的王牌链接，不会重复建剧</span>
-    </div>
-  </form>
+  <div class="sub" style="margin-bottom:12px">完整登记共享剧资料：剧名、剧 ID、上游、剧方、分成、内容描述 / 推广文案、我的王牌链接与 APP 链接，并可同时上传封面图和多集视频（自动编号 EP01、EP02…）。</div>
+  <div class="actions" style="margin-top:0">
+    <a class="btn primary" href="/episodes/new">进入登记新剧 →</a>
+    <span class="tag">剧 ID 已存在时只保存我的王牌链接，不会重复建剧</span>
+  </div>
 </div>
 ${
   eps.results.length
@@ -2127,6 +2177,204 @@ ${
 </script>
 `;
   return page("选剧与素材", "/episodes", body, user);
+}
+
+// ---------------------------------------------------------------- 服务端登记新剧（完整资料 + 素材上传）
+export function viewNewEpisode(user: User, msg = ""): string {
+  const languageOptions = ["英语", "繁体中文", "中文", "阿拉伯语", "日语", "西班牙语", "韩语", "泰语"]
+    .map((x) => `<option value="${e(x)}"></option>`)
+    .join("");
+  const body = `
+<div style="margin-bottom:14px"><a class="btn sm" href="/episodes">← 返回剧列表</a></div>
+<h1>登记新剧</h1>
+<div class="sub">在服务端完整登记一部共享剧：填写基础资料、内容描述 / 推广文案与链接，并直接上传封面图和多集视频。素材上传到全平台共享 R2 目录，发布程序会自动按 EP 编号取用。剧 ID 已存在时不会重复建剧，只保存你的王牌链接；修改已有剧共享资料请进入详情页。</div>
+${msg ? `<div class="card" style="color:var(--gold)">${e(msg)}</div>` : ""}
+<form id="newEpisodeForm" method="post" action="/episodes/add">
+  <div class="card">
+    <h2>基础信息</h2>
+    <div class="formrow">
+      <div><label>剧 ID（上游剧集 ID，可选）</label><input name="external_id" placeholder="462421" pattern="[A-Za-z0-9_.\\-]{1,64}" title="仅支持字母、数字、下划线、短横线、点，最长 64 位"></div>
+      <div><label>剧名（必填）</label><input name="title" required maxlength="200" placeholder="Fated to Be the Alpha King's Family"></div>
+      <div><label>剧方 ID</label><input name="publisher_id" placeholder="28512"></div>
+      <div><label>上游平台</label><input name="upstream" placeholder="StardustTV"></div>
+    </div>
+    <div class="formrow">
+      <div><label>系列 / 来源</label><input name="series_name" placeholder="例如：官方短剧 / 翻译剧"></div>
+      <div><label>语言（留空自动识别）</label><input name="language" list="wp-langs" placeholder="英语 / 繁体中文 / 中文…"></div>
+      <div><label>分成 %</label><input name="share_rate" type="number" step="0.1" min="0" max="100" value="57.6"></div>
+      <div><label>内部备注</label><input name="note" placeholder="可选"></div>
+    </div>
+    <datalist id="wp-langs">${languageOptions}</datalist>
+  </div>
+  <div class="card">
+    <h2>内容描述与链接</h2>
+    <div class="formrow">
+      <div style="grid-column:1 / span 2"><label>我的王牌推广链接（必填）</label><input name="promo_url" type="url" required placeholder="https://abroad.yd126.com/ab_short/..."></div>
+      <div style="grid-column:3 / span 2"><label>我的 APP 链接（可选）</label><input name="app_url" type="url" placeholder="https://abroad.yd126.com/ab_short/..."></div>
+    </div>
+    <div>
+      <label>内容描述 / 官方推广文案模板</label>
+      <textarea name="promo_copy" rows="8" maxlength="5000" placeholder="填写剧情简介或发帖文案；可带王牌推广链接和 APP 链接，系统会自动替换为占位符。"></textarea>
+      <div class="muted" style="font-size:12px;margin-top:6px">发布时作为帖子内容描述使用；文中的王牌推广链接和 APP 链接会自动替换为当前账号各主页的归因短链（模板占位符 {{PROMO_LINK}} / {{APP_LINK}}）。留空则使用系统默认文案。最多 5000 字。</div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>上传封面与剧集</h2>
+    <div class="scope-grid">
+      <div>
+        <label>封面图片（JPG / PNG / WebP，≤10MB）</label>
+        <input id="coverInput" type="file" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp">
+        <div id="coverPicked" class="filelist"></div>
+      </div>
+      <div>
+        <label>分集视频（可多选，MP4 / MOV / WebM / M4V，单文件≤90MB）</label>
+        <input id="videosInput" type="file" multiple accept=".mp4,.mov,.webm,.m4v,video/mp4,video/quicktime,video/webm,video/x-m4v">
+        <div id="videosPicked" class="filelist"></div>
+      </div>
+    </div>
+    <div class="muted" style="font-size:12px;margin-top:8px">视频会按文件名自然顺序自动编号为 ep01、ep02…；已有分集时自动接着编号。封面会写入共享剧的 cover_file，发布前请确保已上传封面。</div>
+    <div id="newUploadBox" class="uploadbox" style="display:none">
+      <div style="display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:6px">
+        <span id="newUploadStatus" class="muted" style="font-size:12px"></span>
+        <span id="newUploadPct" class="tag">0%</span>
+      </div>
+      <div class="progress"><span id="newUploadBar"></span></div>
+    </div>
+  </div>
+  <div class="actions">
+    <button id="newEpSubmit" class="btn primary" type="submit">登记新剧并上传素材</button>
+    <span class="tag">登记完成后自动进入剧集详情页，可继续补传或修改资料</span>
+  </div>
+</form>
+<script>${EPISODE_UPLOAD_JS}
+(function () {
+  var form = document.getElementById('newEpisodeForm');
+  if (!form) return;
+  var coverInput = document.getElementById('coverInput');
+  var videosInput = document.getElementById('videosInput');
+  var coverPicked = document.getElementById('coverPicked');
+  var videosPicked = document.getElementById('videosPicked');
+  var box = document.getElementById('newUploadBox');
+  var statusEl = document.getElementById('newUploadStatus');
+  var pctEl = document.getElementById('newUploadPct');
+  var bar = document.getElementById('newUploadBar');
+  var submitBtn = document.getElementById('newEpSubmit');
+  function show(pct, text, isErr) {
+    box.style.display = 'block';
+    var p = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+    bar.style.width = p + '%';
+    pctEl.textContent = p + '%';
+    statusEl.textContent = text || '';
+    statusEl.style.color = isErr ? 'var(--red)' : '';
+  }
+  function renderPicked() {
+    var cover = coverInput.files && coverInput.files[0];
+    var videos = wpSortFiles(videosInput.files);
+    coverPicked.innerHTML = cover ? '已选封面：' + wpEsc(cover.name) + '（' + wpBytes(cover.size) + '）' : '';
+    if (!videos.length) {
+      videosPicked.innerHTML = '';
+    } else {
+      videosPicked.innerHTML = '已选 ' + videos.length + ' 个视频，将按以下顺序上传：<br>' +
+        videos.map(function (f, i) {
+          return (i + 1) + '. ' + wpEsc(f.name) + '（' + wpBytes(f.size) + '）';
+        }).join('<br>');
+    }
+  }
+  coverInput.addEventListener('change', renderPicked);
+  videosInput.addEventListener('change', renderPicked);
+  form.addEventListener('submit', async function (ev) {
+    ev.preventDefault();
+    if (!form.reportValidity()) return;
+    var cover = coverInput.files && coverInput.files[0];
+    var videos = wpSortFiles(videosInput.files);
+    try {
+      wpValidatePicked(cover, videos);
+    } catch (err) {
+      show(0, err && err.message ? err.message : String(err), true);
+      return;
+    }
+    submitBtn.disabled = true;
+    try {
+      var params = new URLSearchParams();
+      for (var i = 0; i < form.elements.length; i++) {
+        var el = form.elements[i];
+        if (!el.name || el.disabled || el.type === 'file' || el.type === 'submit' || el.type === 'button') continue;
+        params.append(el.name, el.value);
+      }
+      show(0, '正在登记剧集资料…', false);
+      var resp = await fetch('/episodes/add', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Accept': 'application/json',
+          'X-Requested-With': 'fetch'
+        },
+        body: params.toString()
+      });
+      var data = null;
+      try { data = await resp.json(); } catch (err) { data = null; }
+      if (!resp.ok || !data || !data.ok) {
+        throw new Error((data && data.error) || ('登记失败（HTTP ' + resp.status + '），如登录已过期请刷新页面后重试'));
+      }
+      var id = data.id;
+      if (!id) throw new Error('登记成功但未返回剧集 ID，请返回剧集列表查看');
+      if (data.can_manage === false) {
+        var m = data.message || '已保存我的王牌链接';
+        if (cover || videos.length) m += '；当前账号不是该剧上传者或管理员，所选素材未上传';
+        window.location.href = '/episodes/' + id + '?msg=' + encodeURIComponent(m);
+        return;
+      }
+      var total = (cover ? cover.size : 0) + videos.reduce(function (s, f) { return s + f.size; }, 0);
+      var done = 0;
+      var uploaded = 0;
+      var names = [];
+      var errors = [];
+      function pctFor(loaded) {
+        if (!total) return 0;
+        return Math.min(99, Math.round(((done + loaded) / total) * 100));
+      }
+      if (cover) {
+        show(0, '正在上传封面：' + cover.name + '（' + wpBytes(cover.size) + '）', false);
+        try {
+          var cr = await wpUploadAsset(id, 'cover', cover, function (loaded, t) {
+            show(pctFor(loaded), '正在上传封面：' + cover.name + '（' + wpBytes(loaded) + ' / ' + wpBytes(t) + '）', false);
+          });
+          uploaded += 1;
+          names.push(cr.name || cover.name);
+        } catch (err) {
+          errors.push('封面 ' + cover.name + '：' + err.message);
+        }
+        done += cover.size;
+      }
+      for (var j = 0; j < videos.length; j++) {
+        var f = videos[j];
+        var label = '第 ' + (j + 1) + '/' + videos.length + ' 个视频：' + f.name;
+        show(pctFor(0), '正在上传' + label + '（' + wpBytes(f.size) + '）', false);
+        try {
+          var vr = await wpUploadAsset(id, 'video', f, function (loaded, t) {
+            show(pctFor(loaded), '正在上传' + label + '（' + wpBytes(loaded) + ' / ' + wpBytes(t) + '）', false);
+          });
+          uploaded += 1;
+          names.push(vr.name || f.name);
+        } catch (err2) {
+          errors.push('视频 ' + f.name + '：' + err2.message);
+        }
+        done += f.size;
+        show(pctFor(0), '已处理 ' + (j + 1) + '/' + videos.length + ' 个视频', false);
+      }
+      var summary = data.created ? '新剧已登记' : (data.message || '已更新剧集资料');
+      if (uploaded) summary += '，已上传 ' + uploaded + ' 个素材（' + names.join('、') + '）';
+      if (errors.length) summary += '；部分素材上传失败：' + errors.join('；');
+      show(100, summary, errors.length > 0);
+      window.location.href = '/episodes/' + id + '?msg=' + encodeURIComponent(summary);
+    } catch (err) {
+      show(0, (err && err.message ? err.message : String(err)), true);
+      submitBtn.disabled = false;
+    }
+  });
+})();
+</script>`;
+  return page("登记新剧", "/episodes", body, user);
 }
 
 // ---------------------------------------------------------------- 剧内容（单剧详情）
@@ -2223,6 +2471,138 @@ export async function viewEpisodeDetail(
       用桌面客户端拉取并上传会自动登记整部剧（剧名 / 上游 / 分成 / 推广链接 / 封面 / 视频），也可运行
       <span class="mono">npm run assets:upload</span> 后点「扫描 R2 素材」。</div>`;
   }
+
+  const uploadCard =
+    canManage && !recycled
+      ? `<div class="card" id="ep-upload">
+  <h2>上传封面 / 分集视频</h2>
+  <div class="sub" style="margin-top:0">上传文件会保存到当前剧的共享 R2 素材目录。视频按文件名自然顺序自动接着已有最大分集编号追加（当前 ${parts} 集）；单文件不超过 90MB。</div>
+  <div class="scope-grid">
+    <div>
+      <label>封面图片（JPG / PNG / WebP，≤10MB，上传后替换当前封面）</label>
+      <input id="detailCoverInput" type="file" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp">
+      <div id="detailCoverPicked" class="filelist"></div>
+    </div>
+    <div>
+      <label>分集视频（可多选，MP4 / MOV / WebM / M4V，单文件≤90MB）</label>
+      <input id="detailVideosInput" type="file" multiple accept=".mp4,.mov,.webm,.m4v,video/mp4,video/quicktime,video/webm,video/x-m4v">
+      <div id="detailVideosPicked" class="filelist"></div>
+    </div>
+  </div>
+  <div class="actions">
+    <button id="detailUploadBtn" class="btn primary" type="button">上传所选素材</button>
+    <span class="tag">已有分集 ${parts} 集；新视频自动接着已有最大编号追加</span>
+  </div>
+  <div id="detailUploadBox" class="uploadbox" style="display:none">
+    <div style="display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:6px">
+      <span id="detailUploadStatus" class="muted" style="font-size:12px"></span>
+      <span id="detailUploadPct" class="tag">0%</span>
+    </div>
+    <div class="progress"><span id="detailUploadBar"></span></div>
+  </div>
+</div>`
+      : "";
+  const uploadScript =
+    canManage && !recycled
+      ? `<script>${EPISODE_UPLOAD_JS}
+(function () {
+  var btn = document.getElementById('detailUploadBtn');
+  if (!btn) return;
+  var coverInput = document.getElementById('detailCoverInput');
+  var videosInput = document.getElementById('detailVideosInput');
+  var coverPicked = document.getElementById('detailCoverPicked');
+  var videosPicked = document.getElementById('detailVideosPicked');
+  var box = document.getElementById('detailUploadBox');
+  var statusEl = document.getElementById('detailUploadStatus');
+  var pctEl = document.getElementById('detailUploadPct');
+  var bar = document.getElementById('detailUploadBar');
+  function show(pct, text, isErr) {
+    box.style.display = 'block';
+    var p = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+    bar.style.width = p + '%';
+    pctEl.textContent = p + '%';
+    statusEl.textContent = text || '';
+    statusEl.style.color = isErr ? 'var(--red)' : '';
+  }
+  function renderPicked() {
+    var cover = coverInput.files && coverInput.files[0];
+    var videos = wpSortFiles(videosInput.files);
+    coverPicked.innerHTML = cover ? '已选封面：' + wpEsc(cover.name) + '（' + wpBytes(cover.size) + '）' : '';
+    if (!videos.length) {
+      videosPicked.innerHTML = '';
+    } else {
+      videosPicked.innerHTML = '已选 ' + videos.length + ' 个视频，将按以下顺序上传：<br>' +
+        videos.map(function (f, i) {
+          return (i + 1) + '. ' + wpEsc(f.name) + '（' + wpBytes(f.size) + '）';
+        }).join('<br>');
+    }
+  }
+  coverInput.addEventListener('change', renderPicked);
+  videosInput.addEventListener('change', renderPicked);
+  btn.addEventListener('click', async function () {
+    var cover = coverInput.files && coverInput.files[0];
+    var videos = wpSortFiles(videosInput.files);
+    if (!cover && !videos.length) {
+      show(0, '请先选择封面图片或分集视频', true);
+      return;
+    }
+    try {
+      wpValidatePicked(cover, videos);
+    } catch (err) {
+      show(0, err && err.message ? err.message : String(err), true);
+      return;
+    }
+    btn.disabled = true;
+    var total = (cover ? cover.size : 0) + videos.reduce(function (s, f) { return s + f.size; }, 0);
+    var done = 0;
+    var uploaded = 0;
+    var errors = [];
+    function pctFor(loaded) {
+      if (!total) return 0;
+      return Math.min(99, Math.round(((done + loaded) / total) * 100));
+    }
+    if (cover) {
+      show(0, '正在上传封面：' + cover.name + '（' + wpBytes(cover.size) + '）', false);
+      try {
+        await wpUploadAsset(${ep.id}, 'cover', cover, function (loaded, t) {
+          show(pctFor(loaded), '正在上传封面：' + cover.name + '（' + wpBytes(loaded) + ' / ' + wpBytes(t) + '）', false);
+        });
+        uploaded += 1;
+      } catch (err) {
+        errors.push('封面 ' + cover.name + '：' + err.message);
+      }
+      done += cover.size;
+    }
+    for (var j = 0; j < videos.length; j++) {
+      var f = videos[j];
+      var label = '第 ' + (j + 1) + '/' + videos.length + ' 个视频：' + f.name;
+      show(pctFor(0), '正在上传' + label + '（' + wpBytes(f.size) + '）', false);
+      try {
+        await wpUploadAsset(${ep.id}, 'video', f, function (loaded, t) {
+          show(pctFor(loaded), '正在上传' + label + '（' + wpBytes(loaded) + ' / ' + wpBytes(t) + '）', false);
+        });
+        uploaded += 1;
+      } catch (err2) {
+        errors.push('视频 ' + f.name + '：' + err2.message);
+      }
+      done += f.size;
+      show(pctFor(0), '已处理 ' + (j + 1) + '/' + videos.length + ' 个视频', false);
+    }
+    if (uploaded > 0) {
+      var msg = '已上传 ' + uploaded + ' 个素材';
+      if (errors.length) msg += '；部分失败：' + errors.join('；');
+      show(100, msg, errors.length > 0);
+      setTimeout(function () {
+        window.location.href = '/episodes/${ep.id}?msg=' + encodeURIComponent(msg);
+      }, 600);
+    } else {
+      show(0, errors.join('；') || '上传失败', true);
+      btn.disabled = false;
+    }
+  });
+})();
+</script>`
+      : "";
 
   const statusText = recycled ? "回收站中" : offline ? "已下线" : "发布中";
   const statusColor = recycled || offline ? "var(--red)" : "var(--green)";
@@ -2327,6 +2707,8 @@ ${msg ? `<div class="card" style="color:var(--gold)">${e(msg)}</div>` : ""}
   ${metadataHtml}
 </div>
 
+${uploadCard}
+
 <div class="card">
   <h2>R2 素材目录（全平台共享）</h2>
   ${assetHtml}
@@ -2337,6 +2719,7 @@ ${msg ? `<div class="card" style="color:var(--gold)">${e(msg)}</div>` : ""}
   <table><thead><tr><th>平台</th><th>主页</th><th>类型</th><th>路径</th><th>点击</th><th></th></tr></thead>
   <tbody>${linkRows || '<tr><td colspan="6" class="muted">还没有短链。新增主页或保存我的王牌链接后会自动生成。</td></tr>'}</tbody></table>
 </div>
+${uploadScript}
 `;
   return page(ep.title, "/episodes", body, user);
 }
