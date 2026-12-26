@@ -2,10 +2,15 @@
 import * as XLSX from "xlsx";
 import { Account, nowTs } from "./data";
 import { encryptCred } from "./creds";
+import {
+  activePagesOfProfile,
+  bindMachineIntakeAccount,
+  checkMachineCapacity,
+  claimMachineIntakeSlot,
+  listPublishMachines,
+  pickBestMachine,
+} from "./machine_limits";
 import type { Env } from "./views";
-
-/** 单台机器可承接的服务端导入个人号上限。 */
-export const PROVISION_CAP = 25;
 
 export interface AccountRow {
   line: number;
@@ -32,11 +37,24 @@ export interface ParseResult {
   errors: ParseIssue[];
 }
 
-export interface MachineInfo {
+export interface ImportSkip {
+  line: number;
+  uidTail: string;
+  reason: string;
+}
+
+export interface ImportAssignment {
+  line: number;
+  uidTail: string;
   machine: string;
-  online: boolean;
-  load: number;
-  last_seen_at: string;
+  waitlisted: boolean;
+}
+
+export interface ImportResult {
+  created: number;
+  updated: number;
+  assignments: ImportAssignment[];
+  skipped: ImportSkip[];
 }
 
 function splitCsvLine(line: string): string[] {
@@ -193,73 +211,34 @@ export function parseAccountRows(rows: AccountRow[]): ParseResult {
   return { records, errors };
 }
 
-/** 列出当前用户的客户端机器、在线状态与已承接的导入账号负载。 */
-export async function listMachines(db: D1Database, userId: number): Promise<MachineInfo[]> {
-  const clients = await db
-    .prepare("SELECT machine,last_seen_at FROM clients WHERE user_id=? ORDER BY machine")
-    .bind(userId)
-    .all<{ machine: string; last_seen_at: string }>();
-  const loads = await db
-    .prepare(
-      "SELECT CASE WHEN assigned_machine<>'' THEN assigned_machine ELSE machine END AS m," +
-        " COUNT(*) AS c FROM accounts WHERE user_id=? AND platform='facebook_profile'" +
-        " AND status IN ('pending','provisioning','active') GROUP BY m",
-    )
-    .bind(userId)
-    .all<{ m: string; c: number }>();
-  const loadMap = new Map<string, number>();
-  for (const row of loads.results) {
-    if (row.m) loadMap.set(row.m, Number(row.c ?? 0));
-  }
-  const onlineCutoff = Date.now() - 10 * 60_000;
-  return clients.results.map((row) => {
-    const t = Date.parse(row.last_seen_at || "");
-    return {
-      machine: row.machine,
-      online: Number.isFinite(t) && t >= onlineCutoff,
-      load: loadMap.get(row.machine) ?? 0,
-      last_seen_at: row.last_seen_at || "",
-    };
-  });
-}
-
-/** 把解析后的账号写入数据库（新建或更新已有个人号），凭证加密后落库。 */
+/**
+ * 把解析后的账号写入数据库（新建或更新已有个人号），凭证加密后落库。
+ * 分配机器严格遵守：每台最多 7 个个人号/21 个活跃主页、每天最多新接 1 个个人号；
+ * 自动分配无可用机器时进入待分配池（assigned_machine 为空），后续按天重试。
+ */
 export async function importFbAccounts(
   env: Env,
   userId: number,
   records: ParsedAccount[],
   requestedMachine: string,
-): Promise<{ created: number; updated: number }> {
+): Promise<ImportResult> {
   const db = env.DB;
   const now = nowTs();
-  const machines = await listMachines(db, userId);
-  const machineSet = new Set(machines.map((m) => m.machine));
+  const workingCaps = (await listPublishMachines(db, userId)).map((c) => ({ ...c }));
+  const capByMachine = new Map(workingCaps.map((c) => [c.machine, c]));
   const fixed = requestedMachine.trim();
-  if (fixed && !machineSet.has(fixed)) {
-    throw new Error(`机器「${fixed}」不存在`);
+  if (fixed && !capByMachine.has(fixed)) {
+    throw new Error(`机器「${fixed}」不存在或不是发布程序机器`);
   }
-  const loads = new Map<string, number>();
-  for (const m of machines) loads.set(m.machine, m.load);
-  const autoPick = (): string => {
-    let best = "";
-    for (const m of machines) {
-      if (!m.online) continue;
-      const load = loads.get(m.machine) ?? 0;
-      if (load >= PROVISION_CAP) continue;
-      if (!best || load < (loads.get(best) ?? 0)) best = m.machine;
-    }
-    if (best) loads.set(best, (loads.get(best) ?? 0) + 1);
-    return best;
-  };
 
   let created = 0;
   let updated = 0;
+  const assignments: ImportAssignment[] = [];
+  const skipped: ImportSkip[] = [];
   for (const rec of records) {
-    const passwordEnc = await encryptCred(env, rec.password);
-    const twofaEnc = await encryptCred(env, rec.twofa);
-    const cookieEnc = await encryptCred(env, rec.cookie);
+    const tail = rec.uid.slice(-4);
     // 优先按凭证 uid 匹配；其次按个人号 external_id / profile.php?id= 匹配
-    let account =
+    const account =
       (await db
         .prepare(
           "SELECT a.* FROM accounts a JOIN fb_credentials c" +
@@ -277,14 +256,67 @@ export async function importFbAccounts(
         .first<Account>()) ??
       null;
 
-    let accountId: number;
+    const countedStatuses = new Set(["pending", "provisioning", "active"]);
+    const currentMachine = (account?.assigned_machine ?? "").trim();
+    const alreadyCounted =
+      Boolean(account) &&
+      countedStatuses.has(account?.status ?? "") &&
+      Boolean(currentMachine) &&
+      capByMachine.has(currentMachine);
+
     let assigned = "";
+    let consumesCapacity = false;
+    let placeholderIntake = false;
+    let pagesOfAccount = 0;
+    if (fixed) {
+      if (alreadyCounted && currentMachine === fixed) {
+        assigned = fixed;
+      } else {
+        pagesOfAccount = account ? await activePagesOfProfile(db, userId, account.id) : 0;
+        const targetCap = capByMachine.get(fixed)!;
+        const check = checkMachineCapacity(targetCap, { pages: pagesOfAccount });
+        if (!check.ok) {
+          skipped.push({ line: rec.line, uidTail: tail, reason: check.reason ?? "机器不可用" });
+          continue;
+        }
+        const claim = await claimMachineIntakeSlot(db, userId, fixed, account?.id ?? 0, now);
+        if (!claim.ok) {
+          skipped.push({
+            line: rec.line,
+            uidTail: tail,
+            reason: `机器「${fixed}」今日新接个人号额度已满（每台每天 1 个）`,
+          });
+          continue;
+        }
+        assigned = fixed;
+        consumesCapacity = true;
+        placeholderIntake = claim.placeholder;
+      }
+    } else if (alreadyCounted) {
+      assigned = currentMachine;
+    } else {
+      pagesOfAccount = account ? await activePagesOfProfile(db, userId, account.id) : 0;
+      let best = pickBestMachine(workingCaps, pagesOfAccount);
+      while (best) {
+        const claim = await claimMachineIntakeSlot(db, userId, best.machine, account?.id ?? 0, now);
+        if (claim.ok) {
+          assigned = best.machine;
+          consumesCapacity = true;
+          placeholderIntake = claim.placeholder;
+          break;
+        }
+        best.intake_today = Math.max(best.intake_today, 1);
+        best = pickBestMachine(workingCaps, pagesOfAccount);
+      }
+    }
+
+    const passwordEnc = await encryptCred(env, rec.password);
+    const twofaEnc = await encryptCred(env, rec.twofa);
+    const cookieEnc = await encryptCred(env, rec.cookie);
+
+    let accountId: number;
     if (account) {
       accountId = account.id;
-      const current = (account.assigned_machine ?? "").trim();
-      if (fixed) assigned = fixed;
-      else if (current && machineSet.has(current)) assigned = current;
-      else assigned = autoPick();
       await db
         .prepare(
           "UPDATE accounts SET status='pending', page_auto=1, assigned_machine=?, machine=''," +
@@ -297,7 +329,6 @@ export async function importFbAccounts(
         .run();
       updated += 1;
     } else {
-      assigned = fixed || autoPick();
       const emailPrefix = (rec.email.split("@")[0] || "").trim();
       const name = emailPrefix || `FB账号${rec.uid.slice(-6)}`;
       const res = await db
@@ -322,6 +353,23 @@ export async function importFbAccounts(
       created += 1;
     }
     if (!accountId) continue;
+    if (consumesCapacity && assigned) {
+      if (placeholderIntake) {
+        await bindMachineIntakeAccount(db, userId, assigned, accountId);
+      }
+      const cap = capByMachine.get(assigned);
+      if (cap) {
+        cap.profiles += 1;
+        cap.pages += pagesOfAccount;
+        cap.intake_today += 1;
+      }
+    }
+    assignments.push({
+      line: rec.line,
+      uidTail: tail,
+      machine: assigned,
+      waitlisted: !assigned,
+    });
     // 重新导入视为明确恢复该账号，清掉旧的删除墓碑，避免客户端清理或拦截新账号
     await db
       .prepare(
@@ -366,5 +414,5 @@ export async function importFbAccounts(
       )
       .run();
   }
-  return { created, updated };
+  return { created, updated, assignments, skipped };
 }

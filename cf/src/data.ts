@@ -2125,6 +2125,73 @@ async function purgeNoCoverPendingTasks(db: D1Database, userId: number): Promise
 }
 
 /**
+ * 清理失效主页（非 active 的公共主页）的未发布任务与空计划：
+ * 失效主页不再发布、不占机器主页容量。返回删除的任务数量。
+ */
+export async function purgeInactiveAccountPendingTasks(
+  db: D1Database,
+  userId: number,
+  accountId = 0,
+): Promise<number> {
+  let removed = 0;
+  if (accountId > 0) {
+    const row = await db
+      .prepare(
+        "SELECT COUNT(*) AS c FROM posts p JOIN accounts a ON a.id=p.account_id AND a.user_id=p.user_id" +
+          " WHERE p.user_id=? AND p.account_id=? AND a.status<>'active'" +
+          " AND p.status IN ('draft','failed')",
+      )
+      .bind(userId, accountId)
+      .first<{ c: number }>();
+    removed = Number(row?.c ?? 0);
+    if (removed > 0) {
+      await db
+        .prepare(
+          "DELETE FROM posts WHERE user_id=? AND account_id=? AND status IN ('draft','failed')" +
+            " AND EXISTS (SELECT 1 FROM accounts a WHERE a.id=posts.account_id AND a.user_id=posts.user_id AND a.status<>'active')",
+        )
+        .bind(userId, accountId)
+        .run();
+    }
+    await db
+      .prepare(
+        "DELETE FROM plans WHERE user_id=? AND account_id=?" +
+          " AND NOT EXISTS (SELECT 1 FROM posts WHERE plan_id=plans.id)",
+      )
+      .bind(userId, accountId)
+      .run();
+    return removed;
+  }
+  const row = await db
+    .prepare(
+      "SELECT COUNT(*) AS c FROM posts p JOIN accounts a ON a.id=p.account_id AND a.user_id=p.user_id" +
+        " WHERE p.user_id=? AND a.platform IN ('facebook','facebook_page') AND a.status<>'active'" +
+        " AND p.status IN ('draft','failed')",
+    )
+    .bind(userId)
+    .first<{ c: number }>();
+  removed = Number(row?.c ?? 0);
+  if (removed > 0) {
+    await db
+      .prepare(
+        "DELETE FROM posts WHERE user_id=? AND status IN ('draft','failed')" +
+          " AND account_id IN (SELECT id FROM accounts WHERE user_id=? AND platform IN ('facebook','facebook_page') AND status<>'active')",
+      )
+      .bind(userId, userId)
+      .run();
+  }
+  await db
+    .prepare(
+      "DELETE FROM plans WHERE user_id=? AND account_id IN" +
+        " (SELECT id FROM accounts WHERE user_id=? AND platform IN ('facebook','facebook_page') AND status<>'active')" +
+        " AND NOT EXISTS (SELECT 1 FROM posts WHERE plan_id=plans.id)",
+    )
+    .bind(userId, userId)
+    .run();
+  return removed;
+}
+
+/**
  * 每 2 小时执行一次的策略同步：策略签名变化或现有计划偏离策略时，按当前策略重排未来待发布计划。
  * 计划数量仍由每日自动排期按阶段生成，这里只调整时间分布。
  */
@@ -2148,13 +2215,16 @@ export async function syncPolicySchedule(
     reason = "计划偏离策略";
   }
   const noCoverRemoved = await purgeNoCoverPendingTasks(db, userId);
+  const inactiveRemoved = await purgeInactiveAccountPendingTasks(db, userId);
+  if (!reason && inactiveRemoved > 0) reason = "清理失效主页待发任务";
   if (!reason && noCoverRemoved > 0) reason = "清理缺少封面的待发任务";
   if (!reason) {
     await db.prepare("UPDATE policy_sync SET checked_at=? WHERE user_id=?").bind(now, userId).run();
     return { changed: false, moved: 0, added: 0, trimmed: 0, reason: "" };
   }
   // 先清理超额旧草稿，再按最新策略补足今天剩余 + 次日条数，最后统一重排并错峰
-  const trimmed = (await trimExcessAutoPlans(db, userId, policy)) + noCoverRemoved;
+  const trimmed =
+    (await trimExcessAutoPlans(db, userId, policy)) + noCoverRemoved + inactiveRemoved;
   const added = await topUpPlanQuotas(db, bucket, origin, userId, policy);
   const res = await reschedulePendingPlans(db, userId, policy);
   await db

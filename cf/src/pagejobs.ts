@@ -11,6 +11,13 @@ import {
   nowTs,
   todayStr,
 } from "./data";
+import {
+  MAX_MACHINE_PAGES,
+  MAX_PAGES_PER_PROFILE,
+  checkPageJobMachineCapacity,
+  listPublishMachines,
+  profilePageAllowance,
+} from "./machine_limits";
 
 /** 新建主页统一使用的分类与时区。 */
 export const PAGE_CATEGORY = "Reels creator";
@@ -72,7 +79,7 @@ const WARMUP_MAX_HOURS = 48;
 const MAX_ATTEMPTS = 3;
 const MACHINE_DAILY_PAGES = 3;
 const DAILY_PER_ACCOUNT = 1;
-const MAX_AUTO_PAGES_PER_PROFILE = 3;
+const MAX_AUTO_PAGES_PER_PROFILE = MAX_PAGES_PER_PROFILE;
 
 export interface PageJob {
   id: number;
@@ -290,6 +297,11 @@ export async function ensurePageJobs(db: D1Database, userId: number): Promise<nu
   const machineUsed = new Map<string, number>();
   for (const u of usedRows.results) machineUsed.set(u.machine, Number(u.c ?? 0));
 
+  // 每台机器有效主页 + 建页中任务占位不能超过 21
+  const machineCaps = new Map(
+    (await listPublishMachines(db, userId)).map((cap) => [cap.machine, cap]),
+  );
+
   const rows = await db
     .prepare(
       "SELECT a.id, a.name, COALESCE(a.machine,'') AS machine, a.language" +
@@ -299,7 +311,8 @@ export async function ensurePageJobs(db: D1Database, userId: number): Promise<nu
         " AND NOT EXISTS (SELECT 1 FROM page_jobs j WHERE j.account_id=a.id" +
         " AND j.status IN ('queued','creating','verify_required'))" +
         " AND (SELECT COUNT(*) FROM accounts p WHERE p.user_id=a.user_id" +
-        " AND p.platform IN ('facebook','facebook_page') AND p.source_account_id=a.id)" +
+        " AND p.platform IN ('facebook','facebook_page') AND p.status='active'" +
+        " AND p.source_account_id=a.id)" +
         " < ?" +
         " ORDER BY a.id",
     )
@@ -310,6 +323,9 @@ export async function ensurePageJobs(db: D1Database, userId: number): Promise<nu
   for (const account of rows.results) {
     const machine = account.machine || "";
     if ((machineUsed.get(machine) ?? 0) >= MACHINE_DAILY_PAGES) continue;
+    const cap = machineCaps.get(machine);
+    if (!cap) continue;
+    if (cap.pages + cap.pending_jobs >= MAX_MACHINE_PAGES) continue;
     const mine = await db
       .prepare("SELECT COUNT(*) AS c FROM page_jobs WHERE account_id=? AND date(created_at)=?")
       .bind(account.id, today)
@@ -340,6 +356,7 @@ export async function ensurePageJobs(db: D1Database, userId: number): Promise<nu
       .bind(identity.name, userId, account.id)
       .run();
     machineUsed.set(machine, (machineUsed.get(machine) ?? 0) + 1);
+    cap.pending_jobs += 1;
     created += 1;
   }
   return created;
@@ -363,11 +380,11 @@ export async function takePageJobs(
         " FROM page_jobs j JOIN accounts a ON a.id=j.account_id" +
         " WHERE j.user_id=? AND a.status='active'" +
         " AND (a.page_block_until='' OR a.page_block_until IS NULL OR datetime(a.page_block_until)<=datetime(?))" +
-        " AND (a.machine=? OR a.machine IS NULL OR a.machine='')" +
+        " AND (a.machine=? OR (COALESCE(a.machine,'')='' AND a.assigned_machine=?))" +
         " AND (j.status='queued' OR (j.status='creating' AND datetime(j.updated_at)<datetime(?)))" +
         " ORDER BY j.id LIMIT ?",
     )
-    .bind(userId, now, machine, stale, limit)
+    .bind(userId, now, machine, machine, stale, limit)
     .all<PageJobRow>();
   for (const row of rows.results) {
     await db
@@ -393,6 +410,9 @@ export async function createPageJob(
   if (account.platform !== "facebook_profile") {
     return { ok: false, error: "只有个人主页账号可以创建公共主页" };
   }
+  if (account.status !== "active") {
+    return { ok: false, error: "个人号未启用，不能创建主页" };
+  }
   const active = await db
     .prepare(
       "SELECT 1 AS x FROM page_jobs WHERE account_id=? AND status IN ('queued','creating','verify_required')",
@@ -400,6 +420,11 @@ export async function createPageJob(
     .bind(accountId)
     .first();
   if (active) return { ok: true, deduped: true };
+  const allowance = await profilePageAllowance(db, userId, accountId);
+  if (!allowance.ok) return { ok: false, error: allowance.reason ?? "已达到建页上限" };
+  const accountMachine = (account.machine || account.assigned_machine || "").trim();
+  const machineCheck = await checkPageJobMachineCapacity(db, userId, accountMachine);
+  if (!machineCheck.ok) return { ok: false, error: machineCheck.reason ?? "机器主页容量已满" };
   // 手动建页可以选择目标语言；不选则继承个人号语言（默认英语）。
   const language =
     normalizeLanguage(languageOverride) || normalizeLanguage(account.language) || "英语";

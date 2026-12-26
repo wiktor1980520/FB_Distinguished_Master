@@ -49,6 +49,7 @@ import {
   pcTypeLabel,
   publishPost,
   publishPlan,
+  purgeInactiveAccountPendingTasks,
   reschedulePendingPlans,
   syncPolicySchedule,
   todayStr,
@@ -86,12 +87,23 @@ import {
 import { fnv1a, isSuspiciousHitlistPayload, normalizeHitRows } from "./hitlist";
 import { decryptCred, encryptCred } from "./creds";
 import {
-  PROVISION_CAP,
   fileToAccountRows,
   importFbAccounts,
   parseAccountRows,
   textToAccountRows,
 } from "./fbprovision";
+import {
+  MAX_MACHINE_PAGES,
+  MAX_MACHINE_PROFILES,
+  activePagesOfProfile,
+  assignPendingProfiles,
+  bindMachineIntakeAccount,
+  checkMachineCapacity,
+  claimMachineIntakeSlot,
+  getPublishMachineCapacity,
+  listPublishMachines,
+  pickBestMachine,
+} from "./machine_limits";
 import {
   PageJob,
   cancelPageJob,
@@ -1241,10 +1253,60 @@ app.post("/api/accounts/upsert", async (c) => {
       .bind(user.id, existing.id)
       .first<Account>();
   } else {
+    // 客户端同步新账号也执行机器容量硬校验，防止绕过导入分配限制
+    const syncMachine = (syncClient?.machine ?? "").trim();
+    if (!syncMachine) {
+      return c.json({ ok: true, skipped: true, error: "缺少发布机器凭证，无法同步新账号" });
+    }
+    const cap = await getPublishMachineCapacity(db, user.id, syncMachine);
+    if (!cap) {
+      return c.json({ ok: true, skipped: true, error: "当前机器不是发布程序机器，无法同步新账号" });
+    }
+    let placeholderProfileIntake = false;
+    if (platform === "facebook_profile") {
+      const check = checkMachineCapacity(cap, { pages: 0 });
+      if (!check.ok) return c.json({ ok: true, skipped: true, error: check.reason ?? "机器容量已满" });
+      const claim = await claimMachineIntakeSlot(db, user.id, syncMachine, 0);
+      if (!claim.ok) {
+        return c.json({
+          ok: true,
+          skipped: true,
+          error: `机器「${syncMachine}」今日新接个人号额度已满（每台每天 1 个）`,
+        });
+      }
+      placeholderProfileIntake = claim.placeholder;
+    } else {
+      if (cap.pages + cap.pending_jobs + 1 > MAX_MACHINE_PAGES) {
+        return c.json({
+          ok: true,
+          skipped: true,
+          error: `机器「${syncMachine}」主页容量已满（有效 ${cap.pages} + 建页中 ${cap.pending_jobs} / ${MAX_MACHINE_PAGES}）`,
+        });
+      }
+      const sourceUrl = normalizeProfileUrl(body.source_account_url ?? "");
+      if (sourceUrl) {
+        const owner = await db
+          .prepare(
+            "SELECT id FROM accounts WHERE user_id=? AND platform='facebook_profile' AND lower(page_url)=lower(?) LIMIT 1",
+          )
+          .bind(user.id, sourceUrl)
+          .first<{ id: number }>();
+        if (owner?.id) {
+          const ownerPages = await activePagesOfProfile(db, user.id, owner.id);
+          if (ownerPages >= 3) {
+            return c.json({
+              ok: true,
+              skipped: true,
+              error: `所属个人号 #${owner.id} 名下有效主页已达上限（3 个）`,
+            });
+          }
+        }
+      }
+    }
     const res = await db
       .prepare(
-        "INSERT INTO accounts(user_id,platform,name,handle,page_url,external_id,access_token,status,note,created_at,page_auto)" +
-          " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO accounts(user_id,platform,name,handle,page_url,external_id,access_token,status,note,created_at,page_auto,machine,assigned_machine)" +
+          " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
       )
       .bind(
         user.id,
@@ -1258,12 +1320,17 @@ app.post("/api/accounts/upsert", async (c) => {
         platform === "facebook_profile" ? "客户端同步的 FB 个人主页" : "客户端同步的 Facebook 主页",
         nowTs(),
         platform === "facebook_profile" ? 1 : 0,
+        syncMachine,
+        platform === "facebook_profile" ? syncMachine : "",
       )
       .run();
     account = await db
       .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
       .bind(user.id, Number(res.meta.last_row_id))
       .first<Account>();
+    if (account && platform === "facebook_profile" && placeholderProfileIntake) {
+      await bindMachineIntakeAccount(db, user.id, syncMachine, account.id);
+    }
   }
   // 账号已成功同步/重新登记：清理同一身份的历史删除墓碑，避免其他机器误删重建后的账号
   if (account && identConds.length) {
@@ -2064,36 +2131,21 @@ app.get("/api/agent/provision", async (c) => {
     }
   }
 
-  // 机器容量：已达上限时只接收明确分配给本机的账号
-  const loadRow = await db
+  // 待分配池先按当天额度尝试分配；机器只能领取明确分配给本机的账号，不能自助抢占未分配账号
+  try {
+    await assignPendingProfiles(db, user.id);
+  } catch (err) {
+    console.error("assign pending profiles failed", user.id, err);
+  }
+  const candidates = await db
     .prepare(
-      "SELECT COUNT(*) AS c FROM accounts WHERE user_id=? AND platform='facebook_profile'" +
-        " AND status IN ('pending','provisioning','active')" +
-        " AND (assigned_machine=? OR (assigned_machine='' AND machine=?))",
+      "SELECT a.id FROM accounts a JOIN fb_credentials cr" +
+        " ON cr.account_id=a.id AND cr.user_id=a.user_id" +
+        " WHERE a.user_id=? AND a.platform='facebook_profile' AND a.status='pending'" +
+        " AND a.assigned_machine=? ORDER BY a.id LIMIT ?",
     )
-    .bind(user.id, machine, machine)
-    .first<{ c: number }>();
-  const atCap = Number(loadRow?.c ?? 0) >= PROVISION_CAP;
-  const candidates = atCap
-    ? await db
-        .prepare(
-          "SELECT a.id FROM accounts a JOIN fb_credentials cr" +
-            " ON cr.account_id=a.id AND cr.user_id=a.user_id" +
-            " WHERE a.user_id=? AND a.platform='facebook_profile' AND a.status='pending'" +
-            " AND a.assigned_machine=? ORDER BY a.id LIMIT ?",
-        )
-        .bind(user.id, machine, limit)
-        .all<{ id: number }>()
-    : await db
-        .prepare(
-          "SELECT a.id FROM accounts a JOIN fb_credentials cr" +
-            " ON cr.account_id=a.id AND cr.user_id=a.user_id" +
-            " WHERE a.user_id=? AND a.platform='facebook_profile' AND a.status='pending'" +
-            " AND (a.assigned_machine=? OR a.assigned_machine='' OR a.assigned_machine IS NULL)" +
-            " ORDER BY CASE WHEN a.assigned_machine=? THEN 0 ELSE 1 END, a.id LIMIT ?",
-        )
-        .bind(user.id, machine, machine, limit)
-        .all<{ id: number }>();
+    .bind(user.id, machine, limit)
+    .all<{ id: number }>();
 
   const items: Array<{
     id: number;
@@ -2491,6 +2543,27 @@ app.post("/api/agent/accounts/recover", async (c) => {
     .bind(user.id, uid)
     .first<{ account_id: number }>();
   if (!cred) return c.json({ error: "未找到该 uid 对应的导入账号" }, 404);
+  const acc = await db
+    .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
+    .bind(user.id, cred.account_id)
+    .first<Account>();
+  if (!acc) return c.json({ error: "账号不存在" }, 404);
+  const countedStatuses = ["pending", "provisioning", "active"];
+  const currentMachine = (acc.assigned_machine || "").trim();
+  const alreadyCounted =
+    countedStatuses.includes(acc.status || "") &&
+    (currentMachine === client.machine || (!currentMachine && (acc.machine || "").trim() === client.machine));
+  if (!alreadyCounted) {
+    const pages = await activePagesOfProfile(db, user.id, acc.id);
+    const cap = await getPublishMachineCapacity(db, user.id, client.machine);
+    if (!cap) return c.json({ error: "当前机器不是发布程序机器，无法恢复账号" }, 409);
+    const check = checkMachineCapacity(cap, { pages });
+    if (!check.ok) return c.json({ error: check.reason ?? "机器容量不足，无法恢复账号" }, 409);
+    const claim = await claimMachineIntakeSlot(db, user.id, client.machine, acc.id);
+    if (!claim.ok) {
+      return c.json({ error: "当前机器今日新接个人号额度已满（每台每天 1 个），无法恢复账号" }, 409);
+    }
+  }
   const name = cleanFbAccountName(body.name ?? "");
   const pageUrl = normalizeProfileUrl(body.page_url ?? "");
   const handle = clipText(body.handle, 200);
@@ -4199,6 +4272,7 @@ app.post("/api/client/register", async (c) => {
   };
   const machine = clipText(body.machine, 64);
   const instanceId = clipText(body.instance_id, 64);
+  const clientRole = clipText(body.role, 16) || "publish";
   const pcType = normalizePcType(body.pc_type);
   const pcInfo = pcInfoJson(body.pc_info);
   if (!machine) return c.json({ error: "缺少 machine" }, 400);
@@ -4230,10 +4304,11 @@ app.post("/api/client/register", async (c) => {
     await db
       .prepare(
         "UPDATE clients SET last_ip=?, last_seen_at=?," +
+          " role=CASE WHEN ?<>'' THEN ? ELSE role END," +
           " pc_type=CASE WHEN ?<>'' THEN ? ELSE pc_type END," +
           " pc_info=CASE WHEN ?<>'' THEN ? ELSE pc_info END WHERE id=?",
       )
-      .bind(ip, seenAt, pcType, pcType, pcInfo, pcInfo, existing.id)
+      .bind(ip, seenAt, clientRole, clientRole, pcType, pcType, pcInfo, pcInfo, existing.id)
       .run();
     await syncCloudComputerFromClient(c, user.id, machine, pcType, pcInfo);
     return c.json({ ok: true, machine, token: existing.token, client_id: existing.id, reused: true });
@@ -4272,10 +4347,10 @@ app.post("/api/client/register", async (c) => {
   const token = randomToken(24);
   const res = await db
     .prepare(
-      "INSERT INTO clients(user_id,machine,instance_id,token,last_ip,last_seen_at,created_at,pc_type,pc_info)" +
-        " VALUES(?,?,?,?,?,?,?,?,?)",
+      "INSERT INTO clients(user_id,machine,instance_id,token,last_ip,last_seen_at,created_at,pc_type,pc_info,role)" +
+        " VALUES(?,?,?,?,?,?,?,?,?,?)",
     )
-    .bind(user.id, machine, instanceId, token, ip, seenAt, seenAt, pcType, pcInfo)
+    .bind(user.id, machine, instanceId, token, ip, seenAt, seenAt, pcType, pcInfo, clientRole)
     .run();
   await syncCloudComputerFromClient(c, user.id, machine, pcType, pcInfo);
   return c.json({
@@ -4686,9 +4761,15 @@ app.get("/admin/data", async (c) => {
   return c.html(await viewAdminData(c.env, c.get("user"), new URL(c.req.url).searchParams));
 });
 
-app.get("/accounts", async (c) =>
-  c.html(
-    await viewAccounts(c.env, c.get("user"), c.req.query("msg") ?? "", {
+app.get("/accounts", async (c) => {
+  const user = c.get("user");
+  try {
+    await assignPendingProfiles(c.env.DB, user.id);
+  } catch (err) {
+    console.error("assign pending profiles failed", user.id, err);
+  }
+  return c.html(
+    await viewAccounts(c.env, user, c.req.query("msg") ?? "", {
       q: c.req.query("q") ?? "",
       status: c.req.query("status") ?? "",
       platform: c.req.query("platform") ?? "",
@@ -4696,8 +4777,8 @@ app.get("/accounts", async (c) =>
       machine: c.req.query("machine") ?? "",
       page: c.req.query("page") ?? "",
     }),
-  ),
-);
+  );
+});
 
 app.get("/envs", async (c) =>
   c.html(await viewEnvs(c.env, c.get("user"), c.req.query("msg") ?? "")),
@@ -4713,9 +4794,15 @@ app.post("/envs/:env_id/release", async (c) => {
 });
 
 /** 服务端导入 FB 账号：上传表格或粘贴账号行，凭证加密保存并自动分配机器。 */
-app.get("/accounts/import", async (c) =>
-  c.html(await viewImportAccounts(c.env, c.get("user"))),
-);
+app.get("/accounts/import", async (c) => {
+  const user = c.get("user");
+  try {
+    await assignPendingProfiles(c.env.DB, user.id);
+  } catch (err) {
+    console.error("assign pending profiles failed", user.id, err);
+  }
+  return c.html(await viewImportAccounts(c.env, user));
+});
 
 app.post("/accounts/import", async (c) => {
   const user = c.get("user");
@@ -4755,22 +4842,31 @@ app.post("/accounts/import", async (c) => {
     );
   }
   try {
-    const { created, updated } = await importFbAccounts(
-      c.env,
-      user.id,
-      parsed.records,
-      machineField,
-    );
-    const summary = `导入完成：新建 ${created} 条，更新 ${updated} 条，跳过 ${errors.length} 行；凭证已加密保存并等待客户端自动下发校验。`;
+    const result = await importFbAccounts(c.env, user.id, parsed.records, machineField);
+    const { created, updated, assignments, skipped } = result;
+    const waitlisted = assignments.filter((a) => a.waitlisted).length;
+    const allErrors = [
+      ...errors,
+      ...skipped.map((s) => ({
+        line: s.line,
+        reason: `uid 尾号 ${s.uidTail}：${s.reason}`,
+      })),
+    ];
+    const waitlistNote = waitlisted
+      ? `，待分配 ${waitlisted} 条（今日新接额度已满或暂无可用机器，将按天自动重试）`
+      : "";
+    const summary =
+      `导入完成：新建 ${created} 条，更新 ${updated} 条${waitlistNote}，跳过 ${allErrors.length} 行；` +
+      "凭证已加密保存并等待客户端自动下发校验。";
     await audit(
       c,
       "fb_import",
       `accounts:${created}+${updated}`,
-      `新建 ${created}，更新 ${updated}，跳过 ${errors.length}，分配机器 ${machineField || "自动"}`,
+      `新建 ${created}，更新 ${updated}，待分配 ${waitlisted}，跳过 ${allErrors.length}，分配机器 ${machineField || "自动"}`,
     );
-    if (errors.length || warnings.length) {
+    if (allErrors.length || warnings.length) {
       return c.html(
-        await viewImportAccounts(c.env, user, { msg: summary, errors, warnings }),
+        await viewImportAccounts(c.env, user, { msg: summary, errors: allErrors, warnings }),
       );
     }
     return c.redirect(`/accounts?msg=${encodeURIComponent(summary)}`, 303);
@@ -4937,33 +5033,55 @@ app.post("/accounts/:id/requeue", async (c) => {
   return c.redirect(`/accounts?msg=${encodeURIComponent(`账号 #${id} 已重新加入下发队列`)}`, 303);
 });
 
-/** 改派机器：空值表示自动分配；已激活账号改派后会重新下发校验。 */
+/** 改派机器：空值表示自动分配；手动指定和自动分配都执行容量与每日接入额度校验。 */
 app.post("/accounts/:id/assign", async (c) => {
   const user = c.get("user");
   const id = Number(c.req.param("id"));
   const f = await formReader(c);
-  const machine = f("machine").trim();
+  const requested = f("machine").trim();
   const db = c.env.DB;
   const account = await db
     .prepare("SELECT * FROM accounts WHERE user_id=? AND id=?")
     .bind(user.id, id)
     .first<Account>();
   if (!account) return c.redirect(`/accounts?msg=${encodeURIComponent("账号不存在")}`, 303);
-  if (machine) {
-    const exists = await db
-      .prepare("SELECT 1 AS x FROM clients WHERE user_id=? AND machine=?")
-      .bind(user.id, machine)
-      .first();
-    if (!exists) {
+  const current = (account.assigned_machine || "").trim();
+  if (requested && requested === current) {
+    return c.redirect(`/accounts?msg=${encodeURIComponent("机器未变化")}`, 303);
+  }
+  const pages = await activePagesOfProfile(db, user.id, id);
+  let target = "";
+  if (requested) {
+    const cap = await getPublishMachineCapacity(db, user.id, requested);
+    if (!cap) {
       return c.redirect(
-        `/accounts?msg=${encodeURIComponent(`机器「${machine}」不存在`)}`,
+        `/accounts?msg=${encodeURIComponent(`机器「${requested}」不存在或不是发布程序机器`)}`,
         303,
       );
     }
+    const check = checkMachineCapacity(cap, { pages });
+    if (!check.ok) {
+      return c.redirect(
+        `/accounts?msg=${encodeURIComponent(check.reason ?? "目标机器不可用")}`,
+        303,
+      );
+    }
+    target = requested;
+  } else {
+    const caps = await listPublishMachines(db, user.id);
+    const best = pickBestMachine(caps, pages);
+    target = best?.machine ?? "";
   }
-  const current = (account.assigned_machine || "").trim();
-  if (machine === current) {
-    return c.redirect(`/accounts?msg=${encodeURIComponent("机器未变化")}`, 303);
+  if (target && target !== current) {
+    const claim = await claimMachineIntakeSlot(db, user.id, target, id);
+    if (!claim.ok) {
+      return c.redirect(
+        `/accounts?msg=${encodeURIComponent(
+          `机器「${target}」今日新接个人号额度已满（每台每天 1 个）`,
+        )}`,
+        303,
+      );
+    }
   }
   await db
     .prepare(
@@ -4971,7 +5089,7 @@ app.post("/accounts/:id/assign", async (c) => {
         " manual_note='', provision_lease_until='', provision_attempts=0" +
         " WHERE user_id=? AND id=?",
     )
-    .bind(machine, user.id, id)
+    .bind(target, user.id, id)
     .run();
   await db
     .prepare(
@@ -4980,11 +5098,16 @@ app.post("/accounts/:id/assign", async (c) => {
     )
     .bind(nowTs(), user.id, id)
     .run();
-  await audit(c, "fb_assign", `account:${id}`, machine ? `改派到 ${machine}` : "改为自动分配");
-  return c.redirect(
-    `/accounts?msg=${encodeURIComponent(`账号 #${id} 已${machine ? `改派到 ${machine}` : "改为自动分配"}并重新下发`)}`,
-    303,
+  const msg = target
+    ? `账号 #${id} 已${requested ? `改派到 ${target}` : `自动分配到 ${target}`}并重新下发`
+    : `暂无可用机器，账号 #${id} 已进入待分配池，将在次日有额度时自动分配`;
+  await audit(
+    c,
+    "fb_assign",
+    `account:${id}`,
+    requested ? `手动改派到 ${target || "待分配"}` : `自动分配 → ${target || "待分配"}`,
   );
+  return c.redirect(`/accounts?msg=${encodeURIComponent(msg)}`, 303);
 });
 
 /** 跨机器一键迁移：迁移浏览器环境（冻结指纹 + 登录态）并更新账号归属机器。 */
@@ -5069,6 +5192,34 @@ app.post("/accounts/:id/migrate", async (c) => {
   if (conflict) {
     return c.redirect(
       `/accounts?msg=${encodeURIComponent(`账号 #${conflict.id} 已在迁移中，请等待完成或取消原任务`)}`,
+      303,
+    );
+  }
+  // 迁移不占每日新接个人号额度，但目标机器仍需满足活跃个人号 ≤7、活跃主页 ≤21 容量硬限制
+  const targetCap = await getPublishMachineCapacity(db, user.id, target);
+  if (!targetCap) {
+    return c.redirect(
+      `/accounts?msg=${encodeURIComponent(`目标机器「${target}」不存在或不是发布程序机器`)}`,
+      303,
+    );
+  }
+  const movingProfiles = group.filter((acc) => acc.platform === "facebook_profile").length;
+  const movingPages = group.filter(
+    (acc) => acc.platform !== "facebook_profile" && acc.status === "active",
+  ).length;
+  if (targetCap.profiles + movingProfiles > MAX_MACHINE_PROFILES) {
+    return c.redirect(
+      `/accounts?msg=${encodeURIComponent(
+        `目标机器「${target}」活跃个人号将超过上限（${targetCap.profiles}/${MAX_MACHINE_PROFILES}）`,
+      )}`,
+      303,
+    );
+  }
+  if (targetCap.pages + movingPages > MAX_MACHINE_PAGES) {
+    return c.redirect(
+      `/accounts?msg=${encodeURIComponent(
+        `目标机器「${target}」活跃主页容量不足（当前 ${targetCap.pages} + 迁移 ${movingPages} > ${MAX_MACHINE_PAGES}）`,
+      )}`,
       303,
     );
   }
@@ -6478,23 +6629,89 @@ app.post("/accounts/:id/toggle", async (c) => {
   const id = Number(c.req.param("id"));
   const user = c.get("user");
   const db = c.env.DB;
-  const row = await db
+  const account = await db
     .prepare(
-      "SELECT a.status, (SELECT COUNT(*) FROM fb_credentials cr" +
+      "SELECT a.*, (SELECT COUNT(*) FROM fb_credentials cr" +
         " WHERE cr.user_id=a.user_id AND cr.account_id=a.id) AS has_cred" +
         " FROM accounts a WHERE a.user_id=? AND a.id=?",
     )
     .bind(user.id, id)
-    .first<{ status: string; has_cred: number }>();
-  if (row) {
-    const imported = Number(row.has_cred ?? 0) > 0;
+    .first<Account & { has_cred: number }>();
+  if (account) {
+    const imported = Number(account.has_cred ?? 0) > 0;
     let next: string;
-    if (row.status === "active") next = "disabled";
-    else if (row.status === "manual") next = imported ? "pending" : "active";
-    else if (row.status === "disabled" || row.status === "inactive") {
+    if (account.status === "active") next = "disabled";
+    else if (account.status === "manual") next = imported ? "pending" : "active";
+    else if (account.status === "disabled" || account.status === "inactive") {
       next = imported ? "pending" : "active";
-    } else if (row.status === "pending" || row.status === "provisioning") next = "disabled";
+    } else if (account.status === "pending" || account.status === "provisioning") next = "disabled";
     else next = "active";
+
+    const countedStatuses = ["pending", "provisioning", "active"];
+    const reviving =
+      !countedStatuses.includes(account.status || "") && countedStatuses.includes(next);
+    if (reviving) {
+      if (account.platform === "facebook_profile") {
+        const targetMachine = (account.assigned_machine || account.machine || "").trim();
+        if (targetMachine) {
+          const cap = await getPublishMachineCapacity(db, user.id, targetMachine);
+          if (!cap) {
+            return c.redirect(
+              `/accounts?msg=${encodeURIComponent(`机器「${targetMachine}」不存在或不是发布程序机器，无法启用`)}`,
+              303,
+            );
+          }
+          const pagesOfAccount = await activePagesOfProfile(db, user.id, id);
+          const check = checkMachineCapacity(cap, {
+            newProfiles: 1,
+            pages: pagesOfAccount,
+            requireOnline: false,
+            requireIntake: false,
+          });
+          if (!check.ok) {
+            return c.redirect(`/accounts?msg=${encodeURIComponent(check.reason ?? "机器容量不足")}`, 303);
+          }
+        } else if (next === "active") {
+          return c.redirect(
+            `/accounts?msg=${encodeURIComponent("个人号未绑定机器，请先指定机器后再启用")}`,
+            303,
+          );
+        }
+      } else if (account.platform === "facebook" || account.platform === "facebook_page") {
+        const targetMachine = (account.machine || account.assigned_machine || "").trim();
+        if (!targetMachine) {
+          return c.redirect(`/accounts?msg=${encodeURIComponent("主页未绑定机器，无法启用")}`, 303);
+        }
+        const cap = await getPublishMachineCapacity(db, user.id, targetMachine);
+        if (!cap) {
+          return c.redirect(
+            `/accounts?msg=${encodeURIComponent(`机器「${targetMachine}」不存在或不是发布程序机器，无法启用`)}`,
+            303,
+          );
+        }
+        if (cap.pages >= MAX_MACHINE_PAGES) {
+          return c.redirect(
+            `/accounts?msg=${encodeURIComponent(
+              `机器「${targetMachine}」活跃主页已达上限（${cap.pages}/${MAX_MACHINE_PAGES}），无法再启用`,
+            )}`,
+            303,
+          );
+        }
+        const ownerId = Number(account.source_account_id || 0);
+        if (ownerId) {
+          const ownerPages = await activePagesOfProfile(db, user.id, ownerId);
+          if (ownerPages >= 3) {
+            return c.redirect(
+              `/accounts?msg=${encodeURIComponent(
+                `所属个人号 #${ownerId} 名下有效主页已达上限（3 个），无法再启用`,
+              )}`,
+              303,
+            );
+          }
+        }
+      }
+    }
+
     if (next === "pending") {
       await db
         .prepare(
@@ -6517,7 +6734,24 @@ app.post("/accounts/:id/toggle", async (c) => {
         .bind(next, user.id, id)
         .run();
     }
-    await audit(c, next === "disabled" ? "account_disable" : "account_enable", `account:${id}`, next);
+    if (next === "disabled") {
+      if (account.platform === "facebook_profile") {
+        await db
+          .prepare(
+            "UPDATE page_jobs SET status='cancelled', updated_at=? WHERE user_id=? AND account_id=?" +
+              " AND status IN ('queued','creating','verify_required')",
+          )
+          .bind(nowTs(), user.id, id)
+          .run();
+      }
+      await purgeInactiveAccountPendingTasks(db, user.id, id);
+    }
+    await audit(
+      c,
+      next === "disabled" ? "account_disable" : "account_enable",
+      `account:${id}`,
+      next === "disabled" ? "停用并取消未发布草稿、释放机器容量" : next,
+    );
   }
   return c.redirect("/accounts", 303);
 });

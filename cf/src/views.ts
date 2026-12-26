@@ -34,6 +34,14 @@ import {
 import type { User } from "./auth";
 import { hitSeriesKey, normalizeHitKey } from "./hitlist";
 import {
+  MAX_MACHINE_PAGES,
+  MAX_MACHINE_PROFILES,
+  MAX_NEW_PROFILES_PER_DAY,
+  MachineCapacity,
+  checkMachineCapacity,
+  listPublishMachines,
+} from "./machine_limits";
+import {
   AgentGrantRow,
   CloudComputerRow,
   SubscriptionOrderRow,
@@ -1143,6 +1151,39 @@ export interface AccountListFilters {
   page?: string;
 }
 
+/** 发布机器容量卡片：展示每台机器个人号/活跃主页/建页占位与今日新接额度。 */
+function machineCapacityCard(caps: MachineCapacity[], waitlisted = 0): string {
+  const rows = caps
+    .map((cap) => {
+      const check = checkMachineCapacity(cap, { pages: 0 });
+      const state = check.ok
+        ? '<span class="badge published">可接新号</span>'
+        : `<span class="muted" style="font-size:11px">${e(check.reason ?? "不可用")}</span>`;
+      return (
+        `<tr><td class="mono">${e(cap.machine)}</td>` +
+        `<td>${cap.online ? '<span class="dot on"></span>在线' : '<span class="dot off"></span>离线'}</td>` +
+        `<td>${cap.profiles}/${MAX_MACHINE_PROFILES}</td>` +
+        `<td>${cap.pages}/${MAX_MACHINE_PAGES}` +
+        `${cap.pending_jobs ? `<span class="muted" style="font-size:11px">（建页中 ${cap.pending_jobs}）</span>` : ""}</td>` +
+        `<td>${cap.intake_today}/${MAX_NEW_PROFILES_PER_DAY}</td>` +
+        `<td>${state}</td></tr>`
+      );
+    })
+    .join("");
+  const waitNote = waitlisted
+    ? `<span class="badge" style="background:#fef3c7;color:#92400e">待分配账号 ${waitlisted} 个</span> ` +
+      '<span class="muted" style="font-size:11px">每天 00:00 重置额度后自动分配</span>'
+    : "";
+  return (
+    '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
+    `<strong>发布机器容量</strong><span class="muted" style="font-size:12px">每台最多 ${MAX_MACHINE_PROFILES} 个个人号 / ${MAX_MACHINE_PAGES} 个活跃主页 / 每天新接 ${MAX_NEW_PROFILES_PER_DAY} 个个人号（失效主页不计入、不发布）</span>${waitNote}</div>` +
+    '<div class="card nopad" style="margin-bottom:10px"><table><thead><tr><th>机器</th><th>状态</th><th>活跃个人号</th><th>活跃主页</th><th>今日新接</th><th>分配状态</th></tr></thead><tbody>' +
+    (rows ||
+      '<tr><td colspan="6" class="muted">暂无发布机器；注册发布客户端后这里会显示容量与今日额度。</td></tr>') +
+    "</tbody></table></div>"
+  );
+}
+
 export async function viewAccounts(
   env: Env,
   user: User,
@@ -1387,6 +1428,15 @@ export async function viewAccounts(
     pending: "凭证待校验",
     failed: "凭证校验失败",
   };
+  const machineCaps = await listPublishMachines(env.DB, user.id);
+  const waitlistedRow = await env.DB.prepare(
+    "SELECT COUNT(*) AS c FROM accounts a WHERE a.user_id=? AND a.platform='facebook_profile'" +
+      " AND a.status='pending' AND COALESCE(a.assigned_machine,'')=''" +
+      " AND EXISTS (SELECT 1 FROM fb_credentials cr WHERE cr.user_id=a.user_id AND cr.account_id=a.id)",
+  )
+    .bind(user.id)
+    .first<{ c: number }>();
+  const waitlisted = Number(waitlistedRow?.c ?? 0);
 
   const trs = rows.results
     .map((r) => {
@@ -1671,6 +1721,7 @@ export async function viewAccounts(
 </div>
 <div class="sub">个人账号 ${profCount} 个 · 公共主页 ${pageCount} 个 · 已关联所属个人号 ${linkedCount}/${pageCount}。服务端导入的 FB 账号会加密保存并自动下发给在线客户端校验 Cookie、登记主页；校验失败或登录异常会转为「待人工处理」并停止分发。公共主页仍由绑定机器的客户端浏览器自动发布；个人账号只用于创建公共主页，不参与发布。每个账号 1 条独立短链，点击自动归因。</div>
 ${msg ? `<div class="banner"><div><strong>${e(msg)}</strong></div></div>` : ""}
+${machineCapacityCard(machineCaps, waitlisted)}
 ${failedMigCard}
 ${filterForm}
 <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">${listSummary}</div>
@@ -1797,13 +1848,25 @@ export async function viewImportAccounts(
   user: User,
   state: ImportViewState = {},
 ): Promise<string> {
-  const machineRows = await env.DB.prepare(
-    "SELECT machine FROM clients WHERE user_id=? ORDER BY machine",
+  const machineCaps = await listPublishMachines(env.DB, user.id);
+  const waitRow = await env.DB.prepare(
+    "SELECT COUNT(*) AS c FROM accounts a WHERE a.user_id=? AND a.platform='facebook_profile'" +
+      " AND a.status='pending' AND COALESCE(a.assigned_machine,'')=''" +
+      " AND EXISTS (SELECT 1 FROM fb_credentials cr WHERE cr.user_id=a.user_id AND cr.account_id=a.id)",
   )
     .bind(user.id)
-    .all<{ machine: string }>();
-  const options = machineRows.results
-    .map((r) => `<option value="${e(r.machine)}">${e(r.machine)}</option>`)
+    .first<{ c: number }>();
+  const waitlisted = Number(waitRow?.c ?? 0);
+  const options = machineCaps
+    .map((cap) => {
+      const check = checkMachineCapacity(cap, { pages: 0 });
+      const stateText = check.ok ? "可接新号" : check.reason ?? "不可用";
+      return (
+        `<option value="${e(cap.machine)}">${e(cap.machine)}（${cap.online ? "在线" : "离线"}` +
+        ` · 个人号 ${cap.profiles}/${MAX_MACHINE_PROFILES} · 活跃主页 ${cap.pages}/${MAX_MACHINE_PAGES}` +
+        ` · 今日新接 ${cap.intake_today}/${MAX_NEW_PROFILES_PER_DAY} · ${e(stateText)}）</option>`
+      );
+    })
     .join("");
   const msg = state.msg
     ? `<div class="banner"><div><strong>${e(state.msg)}</strong></div></div>`
@@ -1832,17 +1895,20 @@ export async function viewImportAccounts(
   <div class="muted" style="font-size:12px;line-height:1.9">
     · access_token 只占位不会保存；Cookie 会注入客户端独立浏览器环境校验登录态。<br>
     · 密码、2FA、Cookie 使用 AES-GCM 加密存入 D1，仅下发给被分配的机器，页面不回显明文。<br>
-    · 导入后自动分配给在线且负载最低的机器；校验失败会进入「待人工处理」。
+    · 每台发布机最多 ${MAX_MACHINE_PROFILES} 个个人号 / ${MAX_MACHINE_PAGES} 个活跃主页，每天最多新接 ${MAX_NEW_PROFILES_PER_DAY} 个个人号；每个个人号最多 3 个有效主页、每天最多新建 1 个主页。<br>
+    · 自动分配选择在线且容量、今日额度均满足的机器（主页/个人号少者优先）；无可用机器时进入待分配池，次日按额度自动重试；手动指定机器不满足条件会直接拒绝。<br>
+    · 失效/停用主页不再发布、不计入容量，其未发布草稿会被取消；校验失败会进入「待人工处理」。
   </div>
 </div>
 ${msg}
+${machineCapacityCard(machineCaps, waitlisted)}
 ${errorHtml}
 ${warnHtml}
 <div class="card">
   <form method="post" action="/accounts/import" enctype="multipart/form-data">
     <div class="formrow" style="grid-template-columns:1.4fr 1fr">
       <div><label>上传账号表格</label><input type="file" name="file" accept=".xls,.xlsx,.csv,.txt"></div>
-      <div><label>分配给机器</label><select name="machine"><option value="">自动分配（在线且负载最低）</option>${options}</select></div>
+      <div><label>分配给机器</label><select name="machine"><option value="">自动判断（在线且容量/今日额度可用，主页少者优先）</option>${options}</select></div>
     </div>
     <div style="margin-top:10px"><label>或粘贴账号行（每行一条）</label><textarea name="text" rows="12" placeholder="uid|密码|2FA密钥|Cookie|access_token|邮箱"></textarea></div>
     <div class="actions" style="margin-top:10px">
@@ -5183,7 +5249,7 @@ export async function viewPageJobs(env: Env, user: User, msg = ""): Promise<stri
     .prepare(
       "SELECT a.id,a.name,a.page_url,a.page_auto,a.page_status,a.language," +
         " (SELECT COUNT(*) FROM page_jobs j WHERE j.account_id=a.id AND j.status IN ('queued','creating','verify_required')) AS active_jobs," +
-        " (SELECT COUNT(*) FROM accounts p WHERE p.user_id=a.user_id AND p.source_account_id=a.id) AS pages" +
+        " (SELECT COUNT(*) FROM accounts p WHERE p.user_id=a.user_id AND p.source_account_id=a.id AND p.status='active') AS pages" +
         " FROM accounts a WHERE a.user_id=? AND a.platform='facebook_profile' AND a.status='active' ORDER BY a.id",
     )
     .bind(user.id)
@@ -5294,13 +5360,13 @@ export async function viewPageJobs(env: Env, user: User, msg = ""): Promise<stri
     <div class="kpi"><div class="label">失败</div><div class="val${failedCount ? " bad" : " zero"}">${failedCount}</div></div>
   </div>
   <div class="muted" style="font-size:12px;margin-top:8px">
-    自动建页全天 0-24 点执行，每台机器每天最多 3 个、单号每天最多 1 个、用户不限总量；每个个人号累计最多自动创建 3 个主页，超出需手动点「创建公共主页」触发；个人号在客户端激活后 30 分钟内即可开始建页，需要发布客户端在线。
+    自动建页全天 0-24 点执行，每台机器每天最多 3 个、单号每天最多 1 个；每个个人号最多 3 个有效主页（自动与手动共用上限，失效主页不计入、其未发布草稿会自动取消）；每台机器活跃主页 + 建页中占位最多 21 个；个人号在客户端激活后 30 分钟内即可开始建页，需要发布客户端在线。
   </div>
 </div>
 <div class="card">
   <h2>个人号</h2>
   <div class="muted" style="font-size:12px;margin-bottom:8px">自动建页继承个人号的语言设置；个人号语言在「主页账号」列表修改。手动点「创建公共主页」时可临时选择目标语言，不必等自动窗口。已有公共主页的个人号会显示已建数量。</div>
-  <table><thead><tr><th>账号</th><th>建页语言</th><th>建页方式</th><th>主页状态</th><th>已建主页（自动最多 3）</th><th>操作</th></tr></thead>
+  <table><thead><tr><th>账号</th><th>建页语言</th><th>建页方式</th><th>主页状态</th><th>有效主页（上限 3）</th><th>操作</th></tr></thead>
   <tbody>${profileRows}</tbody></table>
 </div>
 <div class="card">
