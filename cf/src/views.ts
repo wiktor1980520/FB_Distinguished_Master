@@ -41,7 +41,7 @@ import {
   checkMachineCapacity,
   listPublishMachines,
 } from "./machine_limits";
-import { WANGPAI_ZHIMEI_QR_DATA_URI } from "./qr_assets";
+import { WANGPAI_ZHIMEI_QR_DATA_URI, WHATSAPP_SUPPORT_QR_DATA_URI } from "./qr_assets";
 import {
   AgentGrantRow,
   CloudComputerRow,
@@ -99,8 +99,6 @@ export interface Env {
   AI?: Ai;
 }
 
-const FB_SUPPORT_GROUP_URL = "https://www.facebook.com/share/g/1EWbFmZiKR/?mibextid=wwXIfr";
-
 const NAV: Array<[string, string]> = [
   ["/", "看板"],
   ["/accounts", "主页账号"],
@@ -110,7 +108,7 @@ const NAV: Array<[string, string]> = [
   ["/queue", "发布队列"],
   ["/logs", "运行日志"],
   ["/manual", "操作手册"],
-  [FB_SUPPORT_GROUP_URL, "FB 技术支持群"],
+  ["/manual#support-group", "WhatsApp 技术支持群"],
 ];
 
 const IMG_EXT = [".jpg", ".jpeg", ".png", ".webp"];
@@ -544,9 +542,7 @@ export function page(title: string, active: string, body: string, user?: User | 
     ? ""
     : NAV.map(
         ([href, label]) =>
-          `<a class="navlink${href === active ? " active" : ""}" href="${href}"${
-            href.startsWith("http") ? ' target="_blank" rel="noopener noreferrer"' : ""
-          }>${label}</a>`,
+          `<a class="navlink${href === active ? " active" : ""}" href="${href}">${label}</a>`,
       ).join("");
   const roleLinks = isAdmin
       ? `<a class="navlink${active === "/admin/data" ? " active" : ""}" href="/admin/data">全部数据</a>` +
@@ -4820,7 +4816,7 @@ export function viewManual(user: User): string {
     <a class="lv2" href="#m-policy">运营计划与策略</a>
     <a class="lv2" href="#m-client">客户端</a>
     <a class="lv2" href="#m-faq">故障排查</a>
-    <a class="lv2" href="#fb-support">FB 技术支持群</a>
+    <a class="lv2" href="#support-group">WhatsApp 技术支持群</a>
     <a href="#ops">四、运营方案</a>
     <a href="#notice">五、注意事项</a>
     <a href="#fb">六、Facebook 养号规范</a>
@@ -5008,10 +5004,16 @@ export function viewManual(user: User): string {
           <tr><td>发布后账号被限流或要求验证</td><td>操作频率过高或环境异常</td><td>立即暂停自动化，按养号规范降频并人工完成验证</td></tr>
         </tbody>
       </table>
-      <h3 id="fb-support">Facebook 技术支持群</h3>
-      <p>遇到 Facebook 账号、公共主页、商务管理平台或发布限制等技术问题时，可加入 Facebook 技术支持群交流：</p>
-      <p><a href="${FB_SUPPORT_GROUP_URL}" target="_blank" rel="noopener noreferrer" style="color:var(--gold);text-decoration:underline;word-break:break-all">${FB_SUPPORT_GROUP_URL}</a></p>
-      <div class="docnote">群内信息为交流参考，账号安全、平台规则与具体处理结果以 Facebook 官方为准。</div>
+      <h3 id="support-group">WhatsApp 技术支持群</h3>
+      <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin:10px 0 6px">
+        <img src="${WHATSAPP_SUPPORT_QR_DATA_URI}" alt="fastdrama支持 WhatsApp 群二维码" width="220" height="220" style="width:220px;height:220px;flex:0 0 auto;background:#fff;border-radius:10px;padding:6px;box-sizing:border-box;border:1px solid #4a3a1c">
+        <div style="min-width:240px;flex:1">
+          <p style="margin:0 0 6px"><strong>群组：</strong>fastdrama支持（WhatsApp 群组）</p>
+          <p style="margin:0 0 6px">遇到 Facebook 账号、公共主页、商务管理平台或发布限制等技术问题时，可使用 WhatsApp 扫描左侧二维码加入群组交流。</p>
+          <p style="margin:0;color:#e7d3ab">保存二维码后，在 WhatsApp 中打开「扫描二维码」即可加入群组。</p>
+        </div>
+      </div>
+      <div class="docnote">群内信息为交流参考，账号安全、平台规则与具体处理结果以对应平台官方为准。</div>
     </div>
 
     <div class="docsec" id="ops">
