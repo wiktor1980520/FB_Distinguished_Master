@@ -79,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-27.74"
+CLIENT_VERSION = "2026-12-27.75"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
@@ -747,11 +747,10 @@ def permalink_of(url: str) -> str:
     return ""
 
 
-# 帖子页互动数据：正文 + aria-label + 图片 alt 三处文本一起匹配，
-# 同时覆盖「1.2K views」与「All reactions: 34」两种数字位置
+# 帖子页互动数据 v3：优先锁定 Reel 弹窗内的主操作栏，
+# 修复外层 feed 卡片干扰导致评论数抓成 1、点赞/评论不同源的问题；
+# 播放量同时从整页可见文本、aria-label、title、弹窗文本与页面内嵌 JSON 多路提取。
 METRICS_JS = r"""() => {
-  // 结构化提取当前 Reel 页互动数据：锁定主视频附近的操作栏，
-  // 不再从整页文本里抓第一个数字，避免抓到推荐视频或评论区。
   const clean = (s) => String(s || "").replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
   const compact = (s) => clean(s).replace(/\s+/g, "");
   const units = {k: 1e3, m: 1e6, b: 1e9, "千": 1e3, "萬": 1e4, "万": 1e4, "億": 1e8, "亿": 1e8};
@@ -768,7 +767,7 @@ METRICS_JS = r"""() => {
   const pureNum = (s) => /^[0-9][0-9.,]*\s*[KkMmBb千萬万億亿]?$/.test(clean(s));
   const NUM = "([0-9][0-9.,]*\\s*[KkMmBb千萬万億亿]?)";
   const WORDS = {
-    views: "(?:views?|plays?|次觀看|次观看|觀看次數|观看次数|播放次數|播放次数|觀看|观看|播放)",
+    views: "(?:views?|plays?|viewed|watched|streams?|次觀看|次观看|觀看次數|观看次数|播放次數|播放次数|觀看人數|观看人数|人觀看|人观看|次播放|觀看|观看|播放量|播放)",
     likes: "(?:reactions?|likes?|個讚|个赞|人讚|人赞|讚|赞)",
     comments: "(?:comments?|則留言|则留言|則評論|则评论|留言|評論|评论)",
     shares: "(?:shares?|次分享|分享)",
@@ -797,21 +796,33 @@ METRICS_JS = r"""() => {
     const st = getComputedStyle(el);
     return st.visibility !== "hidden" && st.display !== "none";
   };
-  const labelOf = (el) => clean(el && el.getAttribute ? (el.getAttribute("aria-label") || "") : "");
+  const attrOf = (el, name) => clean(el && el.getAttribute ? (el.getAttribute(name) || "") : "");
+  const labelOf = (el) => clean(attrOf(el, "aria-label") + " " + attrOf(el, "title"));
   const textOf = (el) => clean(el && el.innerText ? el.innerText : "");
   const main = document.querySelector('[role="main"]') || document.body;
-  const video = main.querySelector("video") || document.querySelector("video");
+  const video = (main && main.querySelector("video")) || document.querySelector("video");
   const vRect = video && visible(video) ? video.getBoundingClientRect() : null;
   const center = (r) => [r.left + r.width / 2, r.top + r.height / 2];
   const distToVideo = (el) => {
-    if (!vRect) return 0;
+    if (!vRect || !el || !el.getBoundingClientRect) return 0;
     const r = el.getBoundingClientRect();
     const [cx, cy] = center(r);
     const [vx, vy] = center(vRect);
     return Math.hypot(cx - vx, cy - vy);
   };
+  const distBetween = (a, b) => {
+    if (!a || !b || !a.getBoundingClientRect || !b.getBoundingClientRect) return 1e9;
+    const ra = a.getBoundingClientRect();
+    const rb = b.getBoundingClientRect();
+    const [ax, ay] = center(ra);
+    const [bx, by] = center(rb);
+    return Math.hypot(ax - bx, ay - by);
+  };
+  const dialog = (video && video.closest && video.closest('[role="dialog"]')) ||
+    Array.from(document.querySelectorAll('[role="dialog"]')).find((d) => d.querySelector("video")) || null;
+  const scope = dialog || main;
   const BTN_SEL = '[role="button"],[role="link"],button,a[href]';
-  const allBtns = Array.from(main.querySelectorAll(BTN_SEL)).filter(visible);
+  const allBtns = Array.from(scope.querySelectorAll(BTN_SEL)).filter(visible);
   const MATCH = {
     likes: (s) => /(^|[^a-z])(like|reaction|reactions)([^a-z]|$)|讚|赞/i.test(s) &&
       !/(comment|留言|評論|评论|share|分享|send)/i.test(s),
@@ -825,37 +836,11 @@ METRICS_JS = r"""() => {
     const txt = textOf(el);
     return MATCH[kind](lab) || (txt.length <= 30 && MATCH[kind](txt));
   };
-  // 先定位分享按钮，再沿祖先向上找同时包含赞、评论、分享的主操作栏
-  const shareCands = allBtns
-    .filter((el) => isKind(el, "shares"))
-    .sort((a, b) => {
-      const sa = /^share$/i.test(labelOf(a)) ? 0 : 1;
-      const sb = /^share$/i.test(labelOf(b)) ? 0 : 1;
-      return sa - sb || distToVideo(a) - distToVideo(b);
-    });
-  let bar = null;
-  const topShare = shareCands[0] || null;
-  if (topShare) {
-    let node = topShare.parentElement;
-    for (let i = 0; i < 6 && node; i++, node = node.parentElement) {
-      const kids = Array.from(node.querySelectorAll(BTN_SEL)).filter(visible);
-      if (kids.length > 40) break;
-      const hasLike = kids.some((el) => isKind(el, "likes"));
-      const hasCmt = kids.some((el) => isKind(el, "comments"));
-      const txtLen = textOf(node).length;
-      if (hasLike && hasCmt && txtLen <= 600) {
-        bar = node;
-        break;
-      }
-    }
-  }
-  const barBtns = bar ? Array.from(bar.querySelectorAll(BTN_SEL)).filter(visible) : allBtns;
   const countOf = (el, kind) => {
     const lab = labelOf(el);
     const txt = textOf(el);
     let v = explicit(kind, lab) || explicit(kind, txt);
     if (v) return v;
-    // 「赞」按钮本身 aria-label=Like，数字在按钮文本或紧邻文本里
     if (pureNum(txt)) return toNum(txt);
     let p = el.parentElement;
     for (let i = 0; i < 2 && p; i++, p = p.parentElement) {
@@ -869,67 +854,164 @@ METRICS_JS = r"""() => {
     }
     return 0;
   };
-  const pick = (kind) => {
-    let cands = barBtns.filter((el) => isKind(el, kind));
-    if (!bar) {
-      // 没找到主操作栏时，只接受 aria-label/文本里带明确数量词的按钮，
-      // 避免误抓评论区里的 Like 按钮。
-      cands = allBtns.filter((el) => isKind(el, kind) &&
-        explicit(kind, labelOf(el) + " " + textOf(el)) > 0);
-    }
-    cands.sort((a, b) => distToVideo(a) - distToVideo(b));
-    for (const el of cands) {
-      const v = countOf(el, kind);
-      if (v) return v;
-    }
-    return 0;
-  };
-  const likes = pick("likes");
-  const comments = pick("comments");
-  const shares = pick("shares");
-  // 播放量：优先取主区域里短文本/aria-label 中「数字 + 观看/播放」且离视频最近的节点
-  let views = 0;
-  let bestScore = -1e12;
-  const viewEls = Array.from(main.querySelectorAll("[aria-label],span,div,p")).slice(0, 4000);
-  for (const el of viewEls) {
-    const lab = labelOf(el);
-    const txt = textOf(el);
-    if (!lab && !txt) continue;
-    if (lab.length > 160 || txt.length > 90) continue;
-    const v = explicit("views", lab) || explicit("views", txt);
-    if (!v) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) continue;
-    const score = -distToVideo(el) + (lab ? 60 : 0) + (txt.length <= 40 ? 30 : 0) +
-      (el.tagName === "SPAN" ? 15 : 0);
-    if (score > bestScore) {
-      bestScore = score;
-      views = v;
-    }
-  }
-  if (!views) {
-    const mainText = clean(main.innerText || "");
-    for (const re of [
-      new RegExp(NUM + "\\s*" + WORDS.views, "i"),
-      new RegExp(WORDS.views + "\\s*[:：]?\\s*" + NUM, "i"),
-    ]) {
-      const m = re.exec(mainText);
-      if (m) {
-        views = toNum(m[1]);
-        if (views) break;
+  // 兜底主操作栏：优先选自身带明确数量的分享按钮，再向上找同时含赞/评论的容器
+  let bar = null;
+  const shareWithVal = allBtns
+    .filter((el) => isKind(el, "shares") && countOf(el, "shares") > 0)
+    .sort((a, b) => distToVideo(a) - distToVideo(b));
+  const topShare = shareWithVal[0] || null;
+  if (topShare) {
+    let node = topShare.parentElement;
+    for (let i = 0; i < 10 && node; i++, node = node.parentElement) {
+      const kids = Array.from(node.querySelectorAll(BTN_SEL)).filter(visible);
+      if (kids.length > 80) break;
+      const hasLike = kids.some((el) => isKind(el, "likes"));
+      const hasCmt = kids.some((el) => isKind(el, "comments"));
+      if (hasLike && hasCmt && textOf(node).length <= 1200) {
+        bar = node;
+        break;
       }
     }
   }
-  const debugLabels = clean(Array.from(main.querySelectorAll("[aria-label]"))
-    .map((el) => el.getAttribute("aria-label") || "").filter(Boolean).slice(0, 40).join(" | "));
-  const raw = clean("bar=" + (bar ? "1" : "0") + " | labels:" + debugLabels +
-    " | text:" + (main.innerText || "")).slice(0, 1200);
+  let likeEl = null;
+  const pickKind = (kind) => {
+    const cands = allBtns.filter((el) => isKind(el, kind));
+    const withVal = cands
+      .map((el) => ({el, v: countOf(el, kind)}))
+      .filter((x) => x.v > 0);
+    if (withVal.length) {
+      withVal.sort((a, b) => {
+        if (kind !== "likes" && likeEl) return distBetween(a.el, likeEl) - distBetween(b.el, likeEl);
+        return distToVideo(a.el) - distToVideo(b.el);
+      });
+      if (kind === "likes") likeEl = withVal[0].el;
+      return withVal[0].v;
+    }
+    if (bar) {
+      const bc = Array.from(bar.querySelectorAll(BTN_SEL)).filter(visible)
+        .filter((el) => isKind(el, kind))
+        .sort((a, b) => distToVideo(a) - distToVideo(b));
+      for (const el of bc) {
+        const v = countOf(el, kind);
+        if (v) {
+          if (kind === "likes") likeEl = el;
+          return v;
+        }
+      }
+    }
+    return 0;
+  };
+  const likes = pickKind("likes");
+  const comments = pickKind("comments");
+  const shares = pickKind("shares");
+  // 播放量：全页扫描可见的 aria-label/title/文本，弹窗内且离视频越近优先；
+  // 兼容「1.2K views」「Views 1.2K」「1.2K 次觀看」「1.2K plays」等写法。
+  let views = 0;
+  let viewFrom = "";
+  let bestScore = -1e12;
+  const viewHints = [];
+  const seenHint = new Set();
+  const addHint = (s) => {
+    const t = clean(s);
+    if (!t || t.length > 160 || seenHint.has(t) || viewHints.length >= 14) return;
+    seenHint.add(t);
+    viewHints.push(t);
+  };
+  const viewEls = Array.from(
+    document.querySelectorAll("[aria-label],[title],span,div,p,strong,b,abbr,video")
+  ).slice(0, 7000);
+  for (const el of viewEls) {
+    const lab = labelOf(el);
+    const rawTxt = textOf(el);
+    if (!lab && !rawTxt) continue;
+    if (lab.length > 180 && rawTxt.length > 100) continue;
+    const txt = rawTxt.length <= 100 ? rawTxt : "";
+    const combined = clean(lab + " " + txt);
+    if (!combined) continue;
+    const hasWord = /view|play|watch|stream|觀看|观看|播放/i.test(combined);
+    const wordOnly = /^(?:views?|plays?|view count|play count|觀看次數|观看次数|播放次數|播放次数|觀看|观看|播放|播放量)$/i.test(combined);
+    let v = explicit("views", lab) || explicit("views", txt);
+    if (!v && !wordOnly && !hasWord) continue;
+    if (!visible(el)) continue;
+    if (hasWord && combined.length <= 150) addHint((lab ? "a:" : "") + combined);
+    if (!v && wordOnly) {
+      const p = el.parentElement;
+      const pt = p ? textOf(p) : "";
+      if (pt && pt.length <= 80) {
+        const toks = pt.match(/[0-9][0-9.,]*\s*[KkMmBb千萬万億亿]?/g) || [];
+        if (toks.length === 1) v = toNum(toks[0]);
+      }
+    }
+    if (!v) continue;
+    const inDialog = dialog && dialog.contains(el) ? 1 : 0;
+    const score = -distToVideo(el) + inDialog * 500 + (lab ? 60 : 0) +
+      (txt && txt.length <= 40 ? 30 : 0) + (el.tagName === "SPAN" ? 15 : 0);
+    if (score > bestScore) {
+      bestScore = score;
+      views = v;
+      viewFrom = "dom";
+    }
+  }
+  if (!views) {
+    for (const el of [scope, document.body]) {
+      if (!el) continue;
+      const t = clean(el.innerText || "");
+      for (const re of [
+        new RegExp(NUM + "\\s*" + WORDS.views, "i"),
+        new RegExp(WORDS.views + "\\s*[:：]?\\s*" + NUM, "i"),
+      ]) {
+        const m = re.exec(t);
+        if (m) {
+          const v = toNum(m[1]);
+          if (v) {
+            views = v;
+            viewFrom = "text";
+            break;
+          }
+        }
+      }
+      if (views) break;
+    }
+  }
+  if (!views) {
+    // 页面内嵌 JSON 兜底（Facebook SSR 常带 video_view_count / play_count 字段）
+    const html = document.documentElement ? document.documentElement.innerHTML : "";
+    const strong = [];
+    const reStrong = /"(?:video_view_count|video_views_count|post_video_view_count|video_play_count|play_count|video_views)"\s*:\s*(\d+)/g;
+    let m;
+    let n = 0;
+    while ((m = reStrong.exec(html)) && n < 40) {
+      const v = parseInt(m[1], 10);
+      if (v > 0) strong.push(v);
+      n++;
+    }
+    if (strong.length) {
+      views = Math.max.apply(null, strong);
+      viewFrom = "embedded";
+    } else {
+      const weak = [];
+      const reWeak = /"(?:view_count|views_count)"\s*:\s*(\d+)/g;
+      n = 0;
+      while ((m = reWeak.exec(html)) && n < 20) {
+        weak.push(parseInt(m[1], 10));
+        n++;
+      }
+      if (weak.length) addHint("weak:" + weak.slice(0, 6).join(","));
+    }
+  }
+  const debugLabels = clean(Array.from(scope.querySelectorAll("[aria-label]"))
+    .map((el) => el.getAttribute("aria-label") || "").filter(Boolean).slice(0, 25).join(" | "));
+  const raw = clean("v=3 src=" + (viewFrom || "none") + " bar=" + (bar ? "1" : "0") +
+    " scope=" + (dialog ? "dialog" : "main") +
+    " | viewhints:" + viewHints.join(" ;; ") +
+    " | labels:" + debugLabels +
+    " | text:" + (scope.innerText || "")).slice(0, 1200);
   return {
     views,
     likes,
     comments,
     shares,
-    labels: debugLabels.slice(0, 400),
+    labels: debugLabels.slice(0, 300),
     raw,
   };
 }"""
@@ -10714,13 +10796,16 @@ class App:
             self.log(f"[工作流] 机器凭证不可用：{exc}")
             return
         try:
-            res = self._api_request("GET", "/api/agent/metrics?limit=10", token=token)
+            res = self._api_request(
+                "GET", "/api/agent/metrics?limit=20&backfill=1&v=3", token=token
+            )
         except Exception as exc:
             self.log(f"[工作流] 获取互动采集目标失败：{exc}")
             return
         items = res.get("items") or []
         if not items:
             return
+        backfill_mode = str(res.get("mode") or "") == "backfill"
         groups: dict = {}
         for item in items:
             page_url = str(item.get("account_page_url") or "")
@@ -10784,7 +10869,7 @@ class App:
                         for key in ("views", "likes", "comments", "shares"):
                             row[key] = int(data.get(key) or 0)
                         row["raw_text"] = str(data.get("raw") or "")[:1200]
-                        row["source"] = "fb-reel-v2"
+                        row["source"] = "fb-reel-v3"
                         if not any(row.get(k) for k in ("views", "likes", "comments", "shares")):
                             aria = str(data.get("labels") or "")[:140]
                             self.log(
@@ -10810,6 +10895,13 @@ class App:
                 self._api_request("POST", "/api/agent/metrics", {"items": saved}, token=token)
             except Exception as exc:
                 self.log(f"[工作流] 上报互动数据失败：{exc}")
+            else:
+                # 历史补抓：本轮有实质进展且满批时，2 分钟后继续下一批，避免等满 1 小时
+                if backfill_mode and len(saved) >= max(1, len(items) // 2):
+                    self._metrics_next_at = time.time() + 120
+                    self.log(
+                        f"[工作流] 历史互动数据补抓中：本轮 {len(saved)} 条，2 分钟后继续下一批"
+                    )
 
     def _agent_repair_post_urls(self) -> None:
         """回补历史已发布帖缺失的 post_url：按主页定位对应卡片并上报永久链接。"""

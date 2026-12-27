@@ -3656,38 +3656,72 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
 });
 
 /**
- * 互动数据采集目标：已发布且有帖子链接、发布 14 天内、最近 6 小时没采到有效数据的帖子。
- * 全 0 的快照不阻塞重采，便于客户端 2 小时后自动重试。
+ * 互动数据采集目标：已发布且有帖子链接、属于本机主页的帖子。
+ * - backfill=1：补抓 21 天内还没有 fb-reel-v3 快照的帖子（按发布时间倒序），
+ *   补抓完成后自动回落到常规窗口。
+ * - 常规窗口：发布 24~72 小时且最近 36 小时没有有效快照的帖子；v=3 客户端要求
+ *   最近快照里已采到播放量，否则会持续重采，避免 views=0 的历史口径一直留着。
  * 客户端按返回的 account_page_url 找到本机登录环境，打开帖子页抓取数据。
  */
 app.get("/api/agent/metrics", async (c) => {
   const user = c.get("user");
+  const client = c.get("client");
+  const machine = (client?.machine ?? "").trim();
   const limit = Math.max(
     1,
-    Math.min(Number(c.req.query("limit") ?? 10) || 10, 20),
+    Math.min(Number(c.req.query("limit") ?? 10) || 10, 30),
   );
-  const rows = await c.env.DB.prepare(
+  const backfill = ["1", "true"].includes((c.req.query("backfill") ?? "").trim().toLowerCase());
+  const strictViews = (c.req.query("v") ?? "").trim() === "3";
+  const baseSelect =
     "SELECT p.id AS post_id, p.post_url, p.part, e.title, a.name AS account_name," +
-      " a.page_url AS account_page_url FROM posts p" +
-      " JOIN accounts a ON a.id=p.account_id JOIN episodes e ON e.id=p.episode_id" +
-      " WHERE p.user_id=? AND p.status='published' AND p.post_url<>''" +
+    " a.page_url AS account_page_url FROM posts p" +
+    " JOIN accounts a ON a.id=p.account_id JOIN episodes e ON e.id=p.episode_id" +
+    " WHERE p.user_id=? AND p.status='published' AND p.post_url<>''" +
+    " AND COALESCE(a.page_url,'')<>''" +
+    " AND (?='' OR COALESCE(a.machine,'')='' OR a.machine=?)";
+  const selectRows = async (sql: string, values: Array<string | number>) =>
+    (
+      await c.env.DB.prepare(sql)
+        .bind(...values)
+        .all<{
+          post_id: number;
+          post_url: string;
+          part: number;
+          title: string;
+          account_name: string;
+          account_page_url: string | null;
+        }>()
+    ).results;
+  if (backfill) {
+    const rows = await selectRows(
+      baseSelect +
+        " AND datetime(p.published_at)<=datetime(?)" +
+        " AND datetime(p.published_at)>=datetime(?)" +
+        " AND NOT EXISTS (SELECT 1 FROM post_metrics m WHERE m.post_id=p.id" +
+        " AND m.source='fb-reel-v3')" +
+        " ORDER BY datetime(p.published_at) DESC LIMIT ?",
+      [user.id, machine, machine, tsPlusMinutes(-30), tsPlusMinutes(-21 * 24 * 60), limit],
+    );
+    if (rows.length) {
+      return c.json({ ok: true, items: rows, mode: "backfill" });
+    }
+  }
+  const freshWhere = strictViews
+    ? " AND (m.views>0 OR m.source='fb-reel-v3')"
+    : " AND (m.views+m.likes+m.comments+m.shares)>0";
+  const rows = await selectRows(
+    baseSelect +
       " AND datetime(p.published_at)<=datetime(?)" +
       " AND datetime(p.published_at)>=datetime(?)" +
       " AND NOT EXISTS (SELECT 1 FROM post_metrics m WHERE m.post_id=p.id" +
-      " AND (m.views+m.likes+m.comments+m.shares)>0" +
-      " AND datetime(m.captured_at)>datetime(?))" +
+      " AND datetime(m.captured_at)>datetime(?)" +
+      freshWhere +
+      ")" +
       " ORDER BY datetime(p.published_at) ASC LIMIT ?",
-  )
-    .bind(user.id, tsPlusMinutes(-24 * 60), tsPlusMinutes(-72 * 60), tsPlusMinutes(-36 * 60), limit)
-    .all<{
-      post_id: number;
-      post_url: string;
-      part: number;
-      title: string;
-      account_name: string;
-      account_page_url: string | null;
-    }>();
-  return c.json({ ok: true, items: rows.results });
+    [user.id, machine, machine, tsPlusMinutes(-24 * 60), tsPlusMinutes(-72 * 60), tsPlusMinutes(-36 * 60), limit],
+  );
+  return c.json({ ok: true, items: rows, mode: "normal" });
 });
 
 /** 客户端回传帖子互动快照（浏览量/点赞/评论/分享）。 */
@@ -3696,7 +3730,7 @@ app.post("/api/agent/metrics", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as {
     items?: Array<Record<string, unknown>>;
   };
-  const items = Array.isArray(body.items) ? body.items.slice(0, 20) : [];
+  const items = Array.isArray(body.items) ? body.items.slice(0, 30) : [];
   let saved = 0;
   for (const item of items) {
     const postId = Number(item?.post_id);
@@ -3729,6 +3763,8 @@ app.post("/api/agent/metrics", async (c) => {
 /** 客户端拉取缺少永久链接的历史已发布帖，用于回补 post_url。 */
 app.get("/api/agent/post-urls", async (c) => {
   const user = c.get("user");
+  const client = c.get("client");
+  const machine = (client?.machine ?? "").trim();
   const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 4) || 4, 10));
   const rows = await c.env.DB.prepare(
     "SELECT p.id AS post_id, p.caption, p.part, p.published_at, e.title," +
@@ -3736,9 +3772,10 @@ app.get("/api/agent/post-urls", async (c) => {
       " FROM posts p JOIN accounts a ON a.id=p.account_id JOIN episodes e ON e.id=p.episode_id" +
       " WHERE p.user_id=? AND p.status='published' AND COALESCE(p.post_url,'')=''" +
       " AND COALESCE(p.caption,'')<>'' AND datetime(p.published_at)<=datetime(?)" +
+      " AND (?='' OR COALESCE(a.machine,'')='' OR a.machine=?)" +
       " ORDER BY datetime(p.published_at) DESC LIMIT ?",
   )
-    .bind(user.id, tsPlusMinutes(0), limit)
+    .bind(user.id, tsPlusMinutes(0), machine, machine, limit)
     .all<{
       post_id: number;
       caption: string;
