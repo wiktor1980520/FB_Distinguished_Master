@@ -79,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-27.78"
+CLIENT_VERSION = "2026-12-27.79"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
@@ -7200,12 +7200,15 @@ class App:
                 row=0, column=0, columnspan=4, sticky="w", padx=8, pady=(4, 2)
             )
             self.slot_vars: list[tk.StringVar] = []
+            self.slot_labels: list[ttk.Label] = []
             for i in range(MAX_AGENT_SLOTS):
                 var = tk.StringVar(value="")
                 self.slot_vars.append(var)
-                ttk.Label(slots_box, textvariable=var).grid(
+                lbl = ttk.Label(slots_box, textvariable=var)
+                lbl.grid(
                     row=1 + i // 4, column=i % 4, sticky="w", padx=8, pady=1
                 )
+                self.slot_labels.append(lbl)
             self._refresh_slot_vars()
 
         self.notebook = ttk.Notebook(self.root)
@@ -9354,13 +9357,20 @@ class App:
             cfg_slots = 3
         with self._agent_slot_lock:
             states = dict(self._agent_slot_states)
+        labels = getattr(self, "slot_labels", [])
         for idx, var in enumerate(self.slot_vars, start=1):
-            if idx > cfg_slots:
+            enabled = idx <= cfg_slots
+            if not enabled:
                 var.set(f"槽位{idx}：未启用")
             elif idx in states:
                 var.set(f"槽位{idx}：{states[idx]}")
             else:
                 var.set(f"槽位{idx}：空闲")
+            if idx - 1 < len(labels):
+                try:
+                    labels[idx - 1].configure(foreground="#222222" if enabled else "#9aa0a6")
+                except Exception:
+                    pass
 
     def _agent_plan_slots(self) -> int:
         try:
