@@ -1325,7 +1325,8 @@ export async function computeStats(db: D1Database, userId: number): Promise<Stat
     .prepare(
       "WITH ca AS (SELECT post_id, COUNT(*) AS c FROM clicks" +
         "   WHERE user_id=? AND post_id>0 GROUP BY post_id)," +
-        " ma AS (SELECT post_id, MAX(id) AS mid FROM post_metrics WHERE user_id=? GROUP BY post_id)" +
+        // 仅展示 v5 口径：旧 fb-scrape / v2 / v4 曾混入背景 Reel 卡片与错误播放量，只保留作历史备份
+        " ma AS (SELECT post_id, MAX(id) AS mid FROM post_metrics WHERE user_id=? AND source='fb-reel-v5' GROUP BY post_id)" +
         " SELECT p.id, e.title, p.part, a.name AS account_name, p.published_at, pl.scheduled_at, p.post_url," +
         " COALESCE(ca.c,0) AS clicks, m.views, m.likes, m.comments, m.shares" +
         " FROM posts p" +

@@ -79,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-27.77"
+CLIENT_VERSION = "2026-12-27.78"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
@@ -796,12 +796,28 @@ METRICS_JS = r"""() => {
     const st = getComputedStyle(el);
     return st.visibility !== "hidden" && st.display !== "none";
   };
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 720;
+  const hitTop = (el) => {
+    if (!visible(el)) return false;
+    const r = el.getBoundingClientRect();
+    const pts = [
+      [r.left + r.width / 2, r.top + r.height / 2],
+      [r.left + r.width * 0.25, r.top + r.height / 2],
+      [r.left + r.width * 0.75, r.top + r.height / 2],
+    ];
+    for (const [x, y] of pts) {
+      if (x < 0 || y < 0 || x >= vw || y >= vh) continue;
+      let t = null;
+      try { t = document.elementFromPoint(x, y); } catch (e) {}
+      if (t && (t === el || el.contains(t) || t.contains(el))) return true;
+    }
+    return false;
+  };
   const attrOf = (el, name) => clean(el && el.getAttribute ? (el.getAttribute(name) || "") : "");
   const labelOf = (el) => clean(attrOf(el, "aria-label") + " " + attrOf(el, "title"));
   const textOf = (el) => clean(el && el.innerText ? el.innerText : "");
-  const vw = window.innerWidth || 1280;
-  const vh = window.innerHeight || 720;
-  const scopeOf = (el) => {
+  const rectOf = (el) => {
     if (!el || !el.getBoundingClientRect) return null;
     try { return el.getBoundingClientRect(); } catch (e) { return null; }
   };
@@ -810,7 +826,7 @@ METRICS_JS = r"""() => {
   let vRect = null;
   let bestVScore = -1e18;
   for (const v of visibleVideos) {
-    const r = scopeOf(v);
+    const r = rectOf(v);
     if (!r) continue;
     const iw = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
     const ih = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
@@ -820,11 +836,12 @@ METRICS_JS = r"""() => {
     const centerDist = Math.hypot(cx - vw / 2, cy - vh / 2);
     let onTop = 0;
     try {
-      const topEl = document.elementFromPoint(
+      const topElAtVideo = document.elementFromPoint(
         Math.min(vw - 2, Math.max(2, cx)),
         Math.min(vh - 2, Math.max(2, cy))
       );
-      if (topEl && (topEl === v || v.contains(topEl))) onTop = 1;
+      if (topElAtVideo && (topElAtVideo === v || v.contains(topElAtVideo))) onTop = 1;
+      else if (hitTop(v)) onTop = 1;
     } catch (e) {}
     const score = cover - centerDist * 2 + onTop * 1e8;
     if (score >= bestVScore) {
@@ -835,7 +852,7 @@ METRICS_JS = r"""() => {
   }
   if (!video) {
     video = document.querySelector("video");
-    vRect = video && visible(video) ? scopeOf(video) : null;
+    vRect = video && visible(video) ? rectOf(video) : null;
   }
   const main = document.querySelector('[role="main"]') || document.body;
   const center = (r) => [r.left + r.width / 2, r.top + r.height / 2];
@@ -859,18 +876,18 @@ METRICS_JS = r"""() => {
   for (const d of dialogs) {
     if (d.querySelector("video")) dialog = d;
   }
-  if (!dialog) {
-    try {
-      let el = document.elementFromPoint(vw / 2, vh / 2);
-      let guard = 0;
-      while (el && guard++ < 16) {
-        if (el.getAttribute && el.getAttribute("role") === "dialog") {
-          dialog = el;
-          break;
-        }
-        el = el.parentElement;
+  let topEl = null;
+  try { topEl = document.elementFromPoint(vw / 2, vh / 2); } catch (e) {}
+  if (!dialog && topEl) {
+    let el = topEl;
+    let guard = 0;
+    while (el && guard++ < 16) {
+      if (el.getAttribute && el.getAttribute("role") === "dialog") {
+        dialog = el;
+        break;
       }
-    } catch (e) {}
+      el = el.parentElement;
+    }
   }
   const BTN_SEL = '[role="button"],[role="link"],button,a[href]';
   const MATCH = {
@@ -905,28 +922,6 @@ METRICS_JS = r"""() => {
     return 0;
   };
   const KINDS = ["likes", "comments", "shares"];
-  const closeRe = /close viewer|return to feed|關閉.*(?:檢視|動態|影片|返回|檢視器)|关闭.*(?:查看|动态|视频|返回|查看器)|^(?:close|關閉|关闭)$/i;
-  let overlayRoot = null;
-  const closeBtns = Array.from(document.querySelectorAll('[aria-label],[title],[role="button"],button'))
-    .filter(visible)
-    .filter((el) => closeRe.test(labelOf(el)));
-  for (const cb of closeBtns) {
-    let node = cb.parentElement;
-    for (let i = 0; i < 14 && node && node !== document.body && node !== document.documentElement; i++, node = node.parentElement) {
-      const kids = Array.from(node.querySelectorAll(BTN_SEL)).filter(visible);
-      if (kids.length > 120) continue;
-      const has = {likes: false, comments: false, shares: false};
-      for (const b of kids) {
-        for (const k of KINDS) if (!has[k] && isKind(b, k)) has[k] = true;
-        if (has.likes && has.comments && has.shares) break;
-      }
-      if (has.likes && has.comments && has.shares) {
-        overlayRoot = node;
-        break;
-      }
-    }
-    if (overlayRoot) break;
-  }
   const allBtns = Array.from(document.querySelectorAll(BTN_SEL)).filter(visible);
   const barNodes = [];
   const seenBars = new Set();
@@ -955,15 +950,16 @@ METRICS_JS = r"""() => {
   const minimalBars = barNodes.filter((n) => !barNodes.some((m) => m !== n && n.contains(m)));
   const barDatas = minimalBars.map((node, idx) => {
     const counts = {};
+    const hitKinds = {};
     for (const kind of KINDS) {
-      const cands = Array.from(node.querySelectorAll(BTN_SEL)).filter(visible)
-        .filter((el) => isKind(el, kind))
-        .map((el) => ({el, v: countOf(el, kind)}))
-        .filter((x) => x.v > 0);
+      const allKind = Array.from(node.querySelectorAll(BTN_SEL)).filter(visible)
+        .filter((el) => isKind(el, kind));
+      hitKinds[kind] = allKind.some((el) => hitTop(el));
+      const cands = allKind.map((el) => ({el, v: countOf(el, kind)})).filter((x) => x.v > 0);
       cands.sort((a, b) => (b.v - a.v) || (distToVideo(a.el) - distToVideo(b.el)));
       counts[kind] = cands.length ? cands[0].v : 0;
     }
-    return {node, idx, counts};
+    return {node, idx, counts, hitKinds};
   });
   const docOrder = (a, b) => {
     if (a.node === b.node) return 0;
@@ -973,25 +969,36 @@ METRICS_JS = r"""() => {
     return 0;
   };
   barDatas.sort(docOrder);
-  const pickBar = () => {
-    if (!barDatas.length) return null;
-    const roots = [dialog, overlayRoot].filter(Boolean);
-    for (const root of roots) {
-      const inside = barDatas.filter((b) => root.contains(b.node));
-      if (inside.length) return inside[inside.length - 1];
-    }
-    try {
-      let el = document.elementFromPoint(vw / 2, vh / 2);
-      let guard = 0;
-      while (el && guard++ < 16) {
-        const inside = barDatas.filter((b) => el.contains(b.node));
-        if (inside.length) return inside[inside.length - 1];
-        el = el.parentElement;
+  const isClickableBar = (b) => KINDS.some((k) => b.hitKinds[k]);
+  let activeScope = dialog;
+  if (!activeScope && topEl) {
+    let n = topEl;
+    while (n && n !== document.body && n !== document.documentElement) {
+      if (barDatas.some((b) => isClickableBar(b) && n.contains(b.node))) {
+        activeScope = n;
+        break;
       }
-    } catch (e) {}
-    return barDatas[barDatas.length - 1];
+      n = n.parentElement;
+    }
+  }
+  const pickPool = () => {
+    let pool = barDatas.filter(isClickableBar);
+    if (activeScope) {
+      const inside = pool.filter((b) => activeScope.contains(b.node));
+      if (inside.length) pool = inside;
+    }
+    if (!pool.length) pool = barDatas;
+    return pool;
   };
-  const activeBar = pickBar();
+  const pool = pickPool();
+  const barScore = (b) => {
+    const hit = KINDS.filter((k) => b.hitKinds[k]).length;
+    const nz = KINDS.filter((k) => b.hitKinds[k] && b.counts[k] > 0).length;
+    const r = rectOf(b.node);
+    const d = r ? Math.hypot(r.left + r.width / 2 - vw / 2, r.top + r.height / 2 - vh / 2) : 0;
+    return hit * 1e6 + nz * 1e5 - d;
+  };
+  const activeBar = pool.slice().sort((a, b) => barScore(b) - barScore(a))[0] || null;
   let likes = 0;
   let comments = 0;
   let shares = 0;
@@ -1001,22 +1008,24 @@ METRICS_JS = r"""() => {
     shares = activeBar.counts.shares;
   } else {
     const pickGlobal = (kind) => {
-      const cands = allBtns.filter((el) => isKind(el, kind))
-        .map((el) => ({el, v: countOf(el, kind)}))
-        .filter((x) => x.v > 0);
-      if (!cands.length) return 0;
-      cands.sort((a, b) => {
+      let cands = allBtns.filter((el) => isKind(el, kind));
+      const clickable = cands.filter((el) => hitTop(el));
+      if (clickable.length) cands = clickable;
+      const vals = cands.map((el) => ({el, v: countOf(el, kind)})).filter((x) => x.v > 0);
+      if (!vals.length) return 0;
+      vals.sort((a, b) => {
         const pos = a.el.compareDocumentPosition(b.el);
         if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
         if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
         return distBetween(a.el, b.el);
       });
-      return cands[cands.length - 1].v;
+      return vals[vals.length - 1].v;
     };
     likes = pickGlobal("likes");
     comments = pickGlobal("comments");
     shares = pickGlobal("shares");
   }
+  const scope = dialog || activeScope || main;
   let views = 0;
   let viewFrom = "";
   let bestScore = -1e12;
@@ -1029,7 +1038,7 @@ METRICS_JS = r"""() => {
     viewHints.push(t);
   };
   const viewEls = Array.from(
-    document.querySelectorAll("[aria-label],[title],span,div,p,strong,b,abbr,video")
+    (scope || document).querySelectorAll("[aria-label],[title],span,div,p,strong,b,abbr,video")
   ).slice(0, 7000);
   for (const el of viewEls) {
     const lab = labelOf(el);
@@ -1064,7 +1073,7 @@ METRICS_JS = r"""() => {
     }
   }
   if (!views) {
-    for (const el of [dialog || main, document.body]) {
+    for (const el of [scope, document.body]) {
       if (!el) continue;
       const t = clean(el.innerText || "");
       for (const re of [
@@ -1109,33 +1118,59 @@ METRICS_JS = r"""() => {
       if (weak.length) addHint("weak:" + weak.slice(0, 6).join(","));
     }
   }
-  const scope = dialog || overlayRoot || main;
   const debugLabels = clean(Array.from(scope.querySelectorAll("[aria-label]"))
     .map((el) => el.getAttribute("aria-label") || "").filter(Boolean).slice(0, 22).join(" | "));
-  const raw = clean("v=4 src=" + (viewFrom || "none") + " bar=" +
+  const scopeText = String(scope.innerText || "");
+  const seenIds = [];
+  const idRe = /wp\.1024byte\.net\/l\/[^\s?]*\?p=(\d+)/g;
+  let idm;
+  while ((idm = idRe.exec(scopeText)) && seenIds.length < 8) {
+    if (!seenIds.includes(idm[1])) seenIds.push(idm[1]);
+  }
+  const hitCount = activeBar ? KINDS.filter((k) => activeBar.hitKinds[k]).length : 0;
+  const raw = clean("v=5 src=" + (viewFrom || "none") + " bar=" +
     (activeBar ? (barDatas.indexOf(activeBar) + 1) : 0) + "/" + barDatas.length +
-    " scope=" + (dialog ? "dialog" : (overlayRoot ? "overlay" : "main")) +
+    " hit=" + hitCount + "/3 scope=" + (dialog ? "dialog" : (activeScope ? "active" : "main")) +
     " | labels:" + debugLabels +
     " | hints:" + viewHints.join(" ;; ") +
-    " | text:" + (scope.innerText || "")).slice(0, 820);
+    " | text:" + scopeText).slice(0, 820);
   return {
     views,
     likes,
     comments,
     shares,
     labels: debugLabels.slice(0, 300),
+    seen_ids: seenIds,
     raw,
   };
 }"""
 
 CLICK_INSIGHTS_JS = r"""() => {
   const clean = (s) => String(s || "").replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 720;
   const visible = (el) => {
     if (!el || !el.getBoundingClientRect) return false;
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return false;
     const st = getComputedStyle(el);
     return st.visibility !== "hidden" && st.display !== "none";
+  };
+  const hitTop = (el) => {
+    if (!visible(el)) return false;
+    const r = el.getBoundingClientRect();
+    const pts = [
+      [r.left + r.width / 2, r.top + r.height / 2],
+      [r.left + r.width * 0.25, r.top + r.height / 2],
+      [r.left + r.width * 0.75, r.top + r.height / 2],
+    ];
+    for (const [x, y] of pts) {
+      if (x < 0 || y < 0 || x >= vw || y >= vh) continue;
+      let t = null;
+      try { t = document.elementFromPoint(x, y); } catch (e) {}
+      if (t && (t === el || el.contains(t) || t.contains(el))) return true;
+    }
+    return false;
   };
   const attrOf = (el, name) => clean(el && el.getAttribute ? (el.getAttribute(name) || "") : "");
   const labelOf = (el) => clean(attrOf(el, "aria-label") + " " + attrOf(el, "title"));
@@ -1145,6 +1180,7 @@ CLICK_INSIGHTS_JS = r"""() => {
   const all = Array.from(document.querySelectorAll('[role="button"],[role="link"],button,a,[tabindex]')).filter(visible);
   const cands = [];
   for (const el of all) {
+    if (!hitTop(el)) continue;
     const lab = labelOf(el);
     const txt = textOf(el);
     const s = clean(lab + " " + (txt.length <= 80 ? txt : ""));
@@ -1152,8 +1188,6 @@ CLICK_INSIGHTS_JS = r"""() => {
     if (!re.test(s) || exclude.test(s)) continue;
     cands.push({el, s});
   }
-  // Prefer buttons inside a dialog that has a video; otherwise the last candidate in DOM order
-  // (the active reel viewer is appended after background feed cards).
   let chosen = null;
   const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(visible).filter((d) => d.querySelector("video"));
   if (dialogs.length) {
@@ -1170,6 +1204,7 @@ CLICK_INSIGHTS_JS = r"""() => {
   }
   if (!chosen) {
     const plain = Array.from(document.querySelectorAll("span,div")).filter(visible).filter((el) => {
+      if (!hitTop(el)) return false;
       const t = textOf(el);
       if (!t || t.length > 40) return false;
       return re.test(t) && !exclude.test(t);
@@ -1197,6 +1232,7 @@ CLICK_INSIGHTS_JS = r"""() => {
   }
   const debugCands = [];
   for (const el of all) {
+    if (!hitTop(el)) continue;
     const t = textOf(el);
     const s = clean(labelOf(el) + " " + (t.length <= 80 ? t : ""));
     if (!s || s.length > 90) continue;
@@ -1249,18 +1285,25 @@ READ_INSIGHTS_JS = r"""() => {
     text = clean(document.body ? document.body.innerText : "");
     source = "body";
   }
+  const BAD_TAIL = /^\s*(?:小時|小时|分鐘|分钟|天|日|週|周|月|年|h|hr|hrs|d|%|％)/i;
   const parse = (s, w) => {
     if (!s) return 0;
-    const pats = [
-      new RegExp(NUM + "\\s*" + w, "i"),
-      new RegExp(w + "\\s*[:：]?\\s*" + NUM, "i"),
-    ];
-    for (const re of pats) {
-      const m = re.exec(s);
-      if (m) {
-        const v = toNum(m[1]);
-        if (v) return v;
-      }
+    const re1 = new RegExp("(?:^|[^A-Za-z])" + w + "\\s*[:：]?\\s*" + NUM, "gi");
+    let m;
+    let guard = 0;
+    while ((m = re1.exec(s)) && guard++ < 60) {
+      const v = toNum(m[1]);
+      const tail = s.slice(re1.lastIndex, re1.lastIndex + 8);
+      if (v && !BAD_TAIL.test(tail)) return v;
+      if (re1.lastIndex === m.index) re1.lastIndex++;
+    }
+    const re2 = new RegExp(NUM + "\\s*" + w, "gi");
+    guard = 0;
+    while ((m = re2.exec(s)) && guard++ < 60) {
+      const v = toNum(m[1]);
+      const tail = s.slice(re2.lastIndex, re2.lastIndex + 8);
+      if (v && !BAD_TAIL.test(tail)) return v;
+      if (re2.lastIndex === m.index) re2.lastIndex++;
     }
     return 0;
   };
@@ -1275,8 +1318,8 @@ READ_INSIGHTS_JS = r"""() => {
   let sample = "";
   if (text) {
     const idx = text.search(/insights?|views?|plays?|洞察|成效|觀看|观看|播放/i);
-    if (idx >= 0) sample = text.slice(Math.max(0, idx - 40), idx + 280);
-    else sample = text.slice(0, 280);
+    if (idx >= 0) sample = text.slice(Math.max(0, idx - 40), idx + 300);
+    else sample = text.slice(0, 300);
   }
   return {
     views,
@@ -1284,7 +1327,7 @@ READ_INSIGHTS_JS = r"""() => {
     source,
     modals: modals.length,
     hasText: text.length,
-    sample: clean(sample).slice(0, 320),
+    sample: clean(sample).slice(0, 300),
   };
 }"""
 
@@ -11122,7 +11165,7 @@ class App:
             return
         try:
             res = self._api_request(
-                "GET", "/api/agent/metrics?limit=20&backfill=1&v=4", token=token
+                "GET", "/api/agent/metrics?limit=20&backfill=1&v=5", token=token
             )
         except Exception as exc:
             self.log(f"[工作流] 获取互动采集目标失败：{exc}")
@@ -11162,6 +11205,7 @@ class App:
                         page = None
                         insight_raw = ""
                         view_from = ""
+                        mismatch_seen: list[str] = []
                         try:
                             page = ctx.new_page()
                             page.goto(fb_english_url(url), wait_until="domcontentloaded", timeout=60000)
@@ -11181,11 +11225,16 @@ class App:
                                 retry = page.evaluate(METRICS_JS)
                                 if isinstance(retry, dict):
                                     data = retry
-                            if isinstance(data, dict) and not int(data.get("views") or 0):
-                                insight_raw, ins_views = self._collect_metrics_insights(page, ctx)
-                                if ins_views > 0:
-                                    data["views"] = ins_views
-                                    view_from = "insights"
+                            if isinstance(data, dict):
+                                seen = [str(x) for x in (data.get("seen_ids") or []) if str(x)]
+                                target_id = str(int(item.get("post_id") or 0))
+                                if seen and target_id not in seen:
+                                    mismatch_seen = seen
+                                elif not int(data.get("views") or 0):
+                                    insight_raw, ins_views = self._collect_metrics_insights(page, ctx)
+                                    if ins_views > 0:
+                                        data["views"] = ins_views
+                                        view_from = "insights"
                         except Exception as exc:
                             self.log(f"[工作流] 采集帖子 {item.get('post_id')} 互动失败：{exc}")
                             continue
@@ -11197,7 +11246,21 @@ class App:
                                     pass
                         if not isinstance(data, dict):
                             continue
-                        row = {"post_id": int(item.get("post_id") or 0)}
+                        post_id = int(item.get("post_id") or 0)
+                        if mismatch_seen:
+                            row = {"post_id": post_id, "views": 0, "likes": 0, "comments": 0, "shares": 0}
+                            row["raw_text"] = (
+                                f"v=5 skip=mismatch target={post_id} seen={','.join(mismatch_seen[:6])} | "
+                                + str(data.get("raw") or "").strip()
+                            )[:1200]
+                            row["source"] = "fb-reel-v5-skip"
+                            saved.append(row)
+                            self.log(
+                                f"[工作流] 帖子 {post_id} 的帖子链接指向其他内容"
+                                f"（页面为 p={','.join(mismatch_seen[:3])}），跳过互动采集"
+                            )
+                            continue
+                        row = {"post_id": post_id}
                         for key in ("views", "likes", "comments", "shares"):
                             row[key] = int(data.get(key) or 0)
                         raw_parts = [str(data.get("raw") or "").strip()]
@@ -11206,7 +11269,7 @@ class App:
                         if insight_raw:
                             raw_parts.append(insight_raw)
                         row["raw_text"] = " | ".join(raw_parts).strip()[:1200]
-                        row["source"] = "fb-reel-v4"
+                        row["source"] = "fb-reel-v5"
                         if not any(row.get(k) for k in ("views", "likes", "comments", "shares")):
                             aria = str(data.get("labels") or "")[:140]
                             self.log(
@@ -13505,9 +13568,9 @@ class App:
             tab = None
             try:
                 tab = ctx.new_page()
-                # 批量提交后主页列表有刷新延迟，等待并多次重试，失败才兜底取最新一条
+                # 批量提交后主页列表有刷新延迟，等待并多次重试；抓不到就先留空，后续回补
                 found_url = self._capture_post_url(
-                    tab, page_url, marker, attempts=3, wait_ms=12000, allow_latest=True
+                    tab, page_url, marker, attempts=3, wait_ms=12000
                 )
                 if found_url:
                     urls[pid] = found_url
@@ -17650,8 +17713,8 @@ class App:
                           allow_latest: bool = False) -> str:
         """发布后抓取这条帖子自己的链接；抓不到返回空。
 
-        批量发布后主页列表存在刷新延迟，可用 attempts/wait_ms 递增等待重试；
-        allow_latest=True 时标记匹配全部失败后兜底取页面上最新的帖子链接。
+        批量发布后主页列表存在刷新延迟，可用 attempts/wait_ms 递增等待重试。
+        只允许凭唯一标记（编号/描述片段）命中，禁止用最新链接兜底，避免把旧帖链接记到新帖上。
         """
         if not account_url:
             return ""
@@ -17698,23 +17761,19 @@ class App:
                           const ok = (a) => a && a.href && !a.href.includes('/comments/') &&
                             !a.href.includes('/reels/create');
                           const toks = String(marker || '').split('|').map(clean).filter(Boolean);
+                          const nonEp = toks.filter((x) => !/^ep0*\\d+$/i.test(x));
+                          // 只有 EP 编号时无法唯一定位，宁可先留空等回补，也不能错绑到别的帖子
+                          if (toks.length && !nonEp.length) return '';
                           const strictHit = (txt) => {
                             if (!toks.length) return true;
                             const t = norm(txt);
                             return toks.every((x) => t.includes(norm(x)));
                           };
-                          // 主页宫格卡片会截断文案，允许只命中集数标记
+                          // 主页宫格卡片会截断文案，宽松匹配只用编号/描述等唯一片段，不再用 EP 编号
                           const looseHit = (txt) => {
-                            if (!toks.length) return false;
+                            if (!nonEp.length) return false;
                             const t = norm(txt);
-                            const first = norm(toks[0]);
-                            if (!first) return false;
-                            if (t.includes(first)) return true;
-                            const m = /^ep0*(\\d+)$/.exec(first);
-                            if (m) {
-                              return new RegExp('ep\\\\s*0*' + parseInt(m[1], 10) + '(?!\\\\d)').test(t);
-                            }
-                            return false;
+                            return nonEp.some((x) => x.length >= 5 && t.includes(norm(x)));
                           };
                           const pickFrom = (root, hit) => {
                             for (const a of root.querySelectorAll(sels)) {
@@ -17743,12 +17802,6 @@ class App:
                           if (toks.length) {
                             const got = pickFrom(document, looseHit);
                             if (got) return got;
-                          }
-                          if (allowLatest) {
-                            for (const a of document.querySelectorAll(sels)) {
-                              if (!ok(a)) continue;
-                              return a.href.split('&__cft__')[0];
-                            }
                           }
                           return '';
                         }""",
@@ -19344,15 +19397,16 @@ class App:
             m = re.search(r"第\s*0*(\d+)\s*集", text)
         if m:
             tokens.append(f"EP{int(m.group(1)):02d}")
+        code_re = r"(?=[A-Za-z0-9-]*\d)[A-Za-z0-9-]{5,}"
         m = re.search(
             r'(?:look\s+up|lookup|busca(?:r)?|cerca|cherche|suche|検索|查找|搜)'
-            r'\s*["“”\'「」]?\s*([0-9]{5,})',
+            r'\s*["“”\'「」]?\s*(' + code_re + r')',
             text,
             re.I,
         )
         if not m:
             # 兜底识别带引号的编号，如西语文案 Busca "137912315"
-            m = re.search(r'["“”\'「」]\s*([0-9]{5,})\s*["“”\'「」]', text)
+            m = re.search(r'["“”\'「」]\s*(' + code_re + r')\s*["“”\'「」]', text)
         if m:
             tokens.append(m.group(1))
         else:
