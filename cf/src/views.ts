@@ -41,6 +41,7 @@ import {
   checkMachineCapacity,
   listPublishMachines,
 } from "./machine_limits";
+import { WANGPAI_ZHIMEI_QR_DATA_URI } from "./qr_assets";
 import {
   AgentGrantRow,
   CloudComputerRow,
@@ -5186,15 +5187,21 @@ export function viewManual(user: User): string {
         <li><strong>购买提示：</strong>务必先少量购买测试后再批量；建议注册网站会员下单（会员订单更安全）；卡密服务器仅保留 7 天，请及时下载备份；有质量问题时在 24 小时内联系客服处理。</li>
         <li><strong>风险提示：</strong>成品账号存在来源、平台条款与封号风险，请勿用于刷量、虚假互动或违规内容；购买与使用前请自行评估合规性与业务适配度。</li>
       </ul>
-      <h3>AI 短剧授权结佣平台（haiwai.yd126.com）</h3>
-      <p><strong>网址：</strong><a href="https://haiwai.yd126.com/h5/next/abroad/home" target="_blank" rel="noopener">https://haiwai.yd126.com/h5/next/abroad/home</a></p>
+      <h3>王牌智媒（AI 短剧授权结佣平台）</h3>
+      <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin:10px 0 6px">
+        <img src="${WANGPAI_ZHIMEI_QR_DATA_URI}" alt="王牌智媒扫码入口" width="164" height="164" style="width:164px;height:164px;flex:0 0 auto;background:#fff;border-radius:10px;padding:6px;box-sizing:border-box;border:1px solid #4a3a1c">
+        <div>
+          <p style="margin:0 0 4px"><strong>扫码查看详情：</strong>长按识别或扫码了解王牌智媒短剧出海项目及注册详情。</p>
+          <p style="margin:0;color:#e7d3ab">邀请码：<strong class="mono">4SX804</strong></p>
+        </div>
+      </div>
       <ul>
         <li><strong>介绍：</strong>面向海外市场的 AI 短剧授权与推广结佣平台，聚合 TouchShort、NetShort 等短剧平台的剧集（含小程序引入剧与海外本土剧），提供英语等语种的授权素材与推广链接，按用户充值分成结算；剧目列表展示语种、题材、所属平台与最高分佣比例（页面可见 76.8%、67.2% 等档位），选中剧集后可「去推广赚钱」。</li>
         <li><strong>适合场景：</strong>补充可推广的授权剧目与切片素材，按 CPS 充值分成变现；可与自有剧库、主页矩阵和短链归因配合，用于测试不同平台剧目的转化表现。</li>
         <li><strong>使用提示：</strong>注册后先确认具体剧集的分佣比例、结算周期、提现门槛与授权范围；只使用平台提供的授权素材与专属推广链接，先小规模测试单剧转化再放量。</li>
         <li><strong>风险提示：</strong>分佣比例与结算规则以平台条款为准且可能调整；请勿超授权范围搬运或二次分发素材，按平台要求标识推广内容并遵守各社媒平台规则。</li>
       </ul>
-      <div class="docnote">后续如有其他日常消耗品或授权渠道，将继续在本节按「网址 + 介绍」的形式补充。</div>
+      <div class="docnote">后续如有其他日常消耗品或授权渠道，将继续在本节按「入口二维码/网址 + 介绍」的形式补充。</div>
     </div>
 
     <div class="docsec" id="license">
