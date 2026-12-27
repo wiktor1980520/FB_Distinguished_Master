@@ -2924,6 +2924,8 @@ app.get("/hitlist", async (c) => {
  * 只返回本机账号名下待发布 / 失败可重试 / 租约过期的帖子，领取后置为 processing 并加 30 分钟租约。
  * ?machine=X&limit=1&daily=2（daily=0 表示不限每账号每日条数）
  */
+const planGenCheckedAt = new Map<number, number>();
+
 app.get("/api/agent/jobs", async (c) => {
   const user = c.get("user");
   const client = c.get("client");
@@ -2948,9 +2950,14 @@ app.get("/api/agent/jobs", async (c) => {
   }
   // 计划生成不再每次轮询都跑：先用一次轻量查询判断是否真有账号计划缺任务，缺了才生成；
   // 策略同步自带 2 小时节流。两者都不再读 R2，避免高频轮询把 D1 额度打满。
+  // 计划检查同样做 5 分钟内存节流，避免每次客户端轮询都扫 account_plans/accounts。
   try {
-    if (await needsPlanGeneration(c.env.DB, user.id)) {
-      await generatePlanPosts(c.env.DB, c.env.ASSETS, originOf(c), user.id);
+    const lastCheck = planGenCheckedAt.get(user.id) ?? 0;
+    if (!lastCheck || Date.now() - lastCheck > 5 * 60_000) {
+      planGenCheckedAt.set(user.id, Date.now());
+      if (await needsPlanGeneration(c.env.DB, user.id)) {
+        await generatePlanPosts(c.env.DB, c.env.ASSETS, originOf(c), user.id);
+      }
     }
   } catch (err) {
     console.error("plan generate failed", user.id, err);
@@ -2998,6 +3005,47 @@ app.get("/api/agent/jobs", async (c) => {
   const skipClause = skipIds.length
     ? ` AND a.id NOT IN (${skipIds.map(() => "?").join(",")})`
     : "";
+  // 轻量探测：没有到期任务时直接返回，跳过今日统计、错峰、批量候选与任务列表等重查询，
+  // 避免客户端按 next_due_at 轮询时反复扫描整批未来草稿，把 D1 行读取额度打满。
+  const dueProbe = await db
+    .prepare(
+      "SELECT p.id FROM posts p JOIN plans pl ON pl.id=p.plan_id" +
+        " JOIN accounts a ON a.id=p.account_id JOIN episodes e ON e.id=p.episode_id" +
+        " WHERE p.user_id=? AND a.machine=? AND a.status='active' AND a.platform='facebook'" +
+        " AND e.status='active' AND COALESCE(e.cover_file,'')<>''" +
+        " AND (p.status='draft' OR (p.status IN ('failed','processing') AND p.lease_until<?))" +
+        " AND pl.scheduled_at<=?" +
+        " AND (a.paused_until='' OR a.paused_until<=?)" +
+        " AND NOT EXISTS (SELECT 1 FROM posts lk WHERE lk.user_id=p.user_id AND lk.account_id=p.account_id" +
+        "   AND lk.status='processing' AND lk.id<>p.id AND lk.lease_until>?)" +
+        episodeScopeSql("e") +
+        skipClause +
+        " LIMIT 1",
+    )
+    .bind(user.id, machine, now, now, now, now, allowShared ? 1 : 0, user.id, user.id, ...skipIds)
+    .first<{ id: number }>();
+  if (!dueProbe) {
+    const nextRow = await db
+      .prepare(
+        "SELECT MIN(pl.scheduled_at) AS next_at FROM posts p JOIN plans pl ON pl.id=p.plan_id" +
+          " JOIN accounts a ON a.id=p.account_id JOIN episodes e ON e.id=p.episode_id" +
+          " WHERE p.user_id=? AND a.machine=? AND a.status='active' AND a.platform='facebook'" +
+          " AND e.status='active' AND COALESCE(e.cover_file,'')<>''" +
+          " AND p.status='draft' AND pl.scheduled_at>?" +
+          episodeScopeSql("e"),
+      )
+      .bind(user.id, machine, now, allowShared ? 1 : 0, user.id, user.id)
+      .first<{ next_at: string | null }>();
+    return c.json({
+      ok: true,
+      count: 0,
+      jobs: [],
+      batches: [],
+      reason: "no_due_jobs",
+      next_due_at: nextRow?.next_at ?? "",
+      env_refreshes: envRefreshes,
+    });
+  }
   // 今日已发布数改为一次分组聚合（走 user_id+status+published_at 索引），
   // 不再在每一行上跑相关子查询扫 posts。
   const todayKey = todayStr();
@@ -3025,7 +3073,7 @@ app.get("/api/agent/jobs", async (c) => {
         " COALESCE(a.source_account_id,0) AS source_account_id" +
         " FROM posts p JOIN accounts a ON a.id=p.account_id" +
         " WHERE p.user_id=? AND a.platform='facebook'" +
-        " AND ((p.status='published' AND datetime(p.published_at)>=datetime(?))" +
+        " AND ((p.status='published' AND p.published_at>=?)" +
         "   OR (p.status='processing' AND p.lease_until>?))",
     )
     .bind(user.id, tsPlusMinutes(-120), now)
@@ -3086,19 +3134,27 @@ app.get("/api/agent/jobs", async (c) => {
   const batches: Array<Record<string, unknown>> = [];
   const batchClaimedAccounts = new Set<number>();
   if (batchMode) {
-    // 批量账号的每日配额按「计划所在市场日」统计，避免跨北京时间零点的 3 集被拆成两批
-    const publishedMarketRows = await db
-      .prepare(
-        "SELECT a.id AS account_id, pl.scheduled_at," +
-          " COALESCE(t.timezone,ap.timezone,'Asia/Shanghai') AS plan_tz" +
-          " FROM posts p JOIN plans pl ON p.plan_id=pl.id JOIN accounts a ON p.account_id=a.id" +
-          " LEFT JOIN account_plans ap ON ap.account_id=a.id AND ap.user_id=p.user_id" +
-          " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
-          " WHERE p.user_id=? AND a.machine=? AND p.status='published' AND pl.scheduled_at>=?" +
-          " LIMIT 500",
-      )
-      .bind(user.id, machine, tsPlusMinutes(-3 * 1440))
-      .all<{ account_id: number; scheduled_at: string; plan_tz: string }>();
+    // 批量账号的每日配额按「计划所在市场日」统计，避免跨北京时间零点的 3 集被拆成两批。
+    // 只有真正出现可批量候选时才查询，避免每次轮询都读 500 行历史数据。
+    type MarketPublishedRow = { account_id: number; scheduled_at: string; plan_tz: string };
+    let publishedMarketCache: MarketPublishedRow[] | null = null;
+    const loadPublishedMarketRows = async (): Promise<MarketPublishedRow[]> => {
+      if (publishedMarketCache) return publishedMarketCache;
+      const res = await db
+        .prepare(
+          "SELECT a.id AS account_id, pl.scheduled_at," +
+            " COALESCE(t.timezone,ap.timezone,'Asia/Shanghai') AS plan_tz" +
+            " FROM posts p JOIN plans pl ON p.plan_id=pl.id JOIN accounts a ON p.account_id=a.id" +
+            " LEFT JOIN account_plans ap ON ap.account_id=a.id AND ap.user_id=p.user_id" +
+            " LEFT JOIN plan_templates t ON t.id=ap.template_id" +
+            " WHERE p.user_id=? AND a.machine=? AND p.status='published' AND pl.scheduled_at>=?" +
+            " LIMIT 500",
+        )
+        .bind(user.id, machine, tsPlusMinutes(-3 * 1440))
+        .all<MarketPublishedRow>();
+      publishedMarketCache = res.results;
+      return publishedMarketCache;
+    };
     const batchRows = await db
       .prepare(
         "SELECT p.id, p.plan_id, p.episode_id, p.platform, p.part, p.caption, p.first_comment, p.link_url," +
@@ -3117,6 +3173,7 @@ app.get("/api/agent/jobs", async (c) => {
           " WHERE p.user_id=? AND a.machine=? AND a.status='active' AND e.status='active'" +
           " AND COALESCE(e.cover_file,'')<>''" +
           " AND a.platform='facebook' AND p.status='draft'" +
+          " AND pl.scheduled_at<=?" +
           " AND (a.paused_until='' OR a.paused_until<=?)" +
           " AND NOT EXISTS (SELECT 1 FROM posts lk WHERE lk.user_id=p.user_id AND lk.account_id=p.account_id" +
           "   AND lk.status='processing' AND lk.lease_until>?)" +
@@ -3124,7 +3181,7 @@ app.get("/api/agent/jobs", async (c) => {
           skipClause +
           " ORDER BY pl.scheduled_at, p.part LIMIT 200",
       )
-      .bind(user.id, machine, now, now, allowShared ? 1 : 0, user.id, user.id, ...skipIds)
+      .bind(user.id, machine, now, now, now, allowShared ? 1 : 0, user.id, user.id, ...skipIds)
       .all<{
         id: number;
         plan_id: number;
@@ -3186,7 +3243,7 @@ app.get("/api/agent/jobs", async (c) => {
       const key = `${accountId}:${trigger.episode_id}`;
       const group = groups.get(key) || [];
       if (!group.length || Number(group[0].id) !== Number(trigger.id)) continue;
-      const publishedInMarketDay = publishedMarketRows.results.filter(
+      const publishedInMarketDay = (await loadPublishedMarketRows()).filter(
         (r) =>
           Number(r.account_id) === accountId &&
           beijingToMarketDate(r.scheduled_at, r.plan_tz) === target,

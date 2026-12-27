@@ -79,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-26.73"
+CLIENT_VERSION = "2026-12-27.74"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
@@ -9779,11 +9779,11 @@ class App:
         self.set_status("工作流：当前不在发布时段，等待窗口开启")
 
     @staticmethod
-    def _agent_wait_seconds(next_due_at, default: int = 60, cap: int = 300) -> int:
+    def _agent_wait_seconds(next_due_at, default: int = 300, cap: int = 600) -> int:
         """没有到期任务时，按服务端给出的下一条计划时间决定等待多久再领取。
 
         服务端时间统一为东八区字符串，这里换算成时间戳；到期前 5 秒就唤醒，
-        避免固定 5 分钟空转导致槽位长期空闲。
+        没有任务或没有下一条计划时最多等 10 分钟，减少空转轮询消耗 D1 额度。
         """
         text = str(next_due_at or "").strip()
         if not text:
@@ -9825,13 +9825,14 @@ class App:
         self._maybe_fix_agent_profiles()
         # 服务端导入的账号自动下发：领取后注入 Cookie 校验并登记到本机
         if now >= self._provision_next_at and not self._provision_running and active < slots:
-            self._provision_next_at = now + 20
+            # 空闲轮询降到 2 分钟一次；实际领到下发账号时会立即缩短到 10 秒继续领取
+            self._provision_next_at = now + 120
             self._provision_running = True
             self._spawn_agent_slot("provision", self._agent_provision_slot_worker, "自动上号")
             active += 1
         # 服务端删除账号同步：定期拉取删除指令，自动清理本机账号、凭证和浏览器环境
         if now >= self._deletions_next_at and not self._deletions_running and active < slots:
-            self._deletions_next_at = now + 60
+            self._deletions_next_at = now + 600
             self._deletions_running = True
             self._spawn_agent_slot("deletions", self._agent_deletions_slot_worker, "删除同步")
             active += 1
@@ -9842,7 +9843,7 @@ class App:
             self._spawn_agent_slot("metrics", self._agent_metrics_slot_worker, "互动采集")
             active += 1
         if now >= self._page_jobs_next_at and not self._page_jobs_running and active < slots:
-            self._page_jobs_next_at = now + 20 * 60
+            self._page_jobs_next_at = now + 60 * 60
             self._page_jobs_running = True
             self._spawn_agent_slot("pages", self._agent_page_job_slot_worker, "创建主页")
             active += 1
@@ -10315,6 +10316,8 @@ class App:
         if not items:
             return
         item = items[0]
+        # 还有待下发队列时尽快领取下一个，避免批量导入账号久等
+        self._provision_next_at = time.time() + 10
         account_id = int(item.get("id") or 0)
         uid = str(item.get("uid") or "")
         tail = uid[-4:] if uid else "----"
