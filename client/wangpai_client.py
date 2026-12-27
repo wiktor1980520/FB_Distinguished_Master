@@ -79,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-27.75"
+CLIENT_VERSION = "2026-12-27.77"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
@@ -767,9 +767,9 @@ METRICS_JS = r"""() => {
   const pureNum = (s) => /^[0-9][0-9.,]*\s*[KkMmBb千萬万億亿]?$/.test(clean(s));
   const NUM = "([0-9][0-9.,]*\\s*[KkMmBb千萬万億亿]?)";
   const WORDS = {
-    views: "(?:views?|plays?|viewed|watched|streams?|次觀看|次观看|觀看次數|观看次数|播放次數|播放次数|觀看人數|观看人数|人觀看|人观看|次播放|觀看|观看|播放量|播放)",
-    likes: "(?:reactions?|likes?|個讚|个赞|人讚|人赞|讚|赞)",
-    comments: "(?:comments?|則留言|则留言|則評論|则评论|留言|評論|评论)",
+    views: "(?:views?|plays?|viewed|watched|streams?|次觀看|次观看|觀看次數|观看次数|觀看量|观看量|瀏覽次數|浏览次数|播放次數|播放次数|觀看人數|观看人数|人觀看|人观看|次播放|觀看|观看|播放量|播放)",
+    likes: "(?:reactions?|likes?|個?讚|个?赞|讚好|赞好|人讚|人赞|讚|赞|個?心情|个?心情)",
+    comments: "(?:comments?|則留言|则留言|則評論|则评论|個?回應|个?回应|個?留言|个?留言|條?評論|条?评论|留言|評論|评论|回應|回应)",
     shares: "(?:shares?|次分享|分享)",
   };
   const explicit = (kind, text) => {
@@ -799,9 +799,45 @@ METRICS_JS = r"""() => {
   const attrOf = (el, name) => clean(el && el.getAttribute ? (el.getAttribute(name) || "") : "");
   const labelOf = (el) => clean(attrOf(el, "aria-label") + " " + attrOf(el, "title"));
   const textOf = (el) => clean(el && el.innerText ? el.innerText : "");
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 720;
+  const scopeOf = (el) => {
+    if (!el || !el.getBoundingClientRect) return null;
+    try { return el.getBoundingClientRect(); } catch (e) { return null; }
+  };
+  const visibleVideos = Array.from(document.querySelectorAll("video")).filter(visible);
+  let video = null;
+  let vRect = null;
+  let bestVScore = -1e18;
+  for (const v of visibleVideos) {
+    const r = scopeOf(v);
+    if (!r) continue;
+    const iw = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+    const ih = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+    const cover = iw * ih;
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const centerDist = Math.hypot(cx - vw / 2, cy - vh / 2);
+    let onTop = 0;
+    try {
+      const topEl = document.elementFromPoint(
+        Math.min(vw - 2, Math.max(2, cx)),
+        Math.min(vh - 2, Math.max(2, cy))
+      );
+      if (topEl && (topEl === v || v.contains(topEl))) onTop = 1;
+    } catch (e) {}
+    const score = cover - centerDist * 2 + onTop * 1e8;
+    if (score >= bestVScore) {
+      bestVScore = score;
+      video = v;
+      vRect = r;
+    }
+  }
+  if (!video) {
+    video = document.querySelector("video");
+    vRect = video && visible(video) ? scopeOf(video) : null;
+  }
   const main = document.querySelector('[role="main"]') || document.body;
-  const video = (main && main.querySelector("video")) || document.querySelector("video");
-  const vRect = video && visible(video) ? video.getBoundingClientRect() : null;
   const center = (r) => [r.left + r.width / 2, r.top + r.height / 2];
   const distToVideo = (el) => {
     if (!vRect || !el || !el.getBoundingClientRect) return 0;
@@ -818,18 +854,32 @@ METRICS_JS = r"""() => {
     const [bx, by] = center(rb);
     return Math.hypot(ax - bx, ay - by);
   };
-  const dialog = (video && video.closest && video.closest('[role="dialog"]')) ||
-    Array.from(document.querySelectorAll('[role="dialog"]')).find((d) => d.querySelector("video")) || null;
-  const scope = dialog || main;
+  const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(visible);
+  let dialog = null;
+  for (const d of dialogs) {
+    if (d.querySelector("video")) dialog = d;
+  }
+  if (!dialog) {
+    try {
+      let el = document.elementFromPoint(vw / 2, vh / 2);
+      let guard = 0;
+      while (el && guard++ < 16) {
+        if (el.getAttribute && el.getAttribute("role") === "dialog") {
+          dialog = el;
+          break;
+        }
+        el = el.parentElement;
+      }
+    } catch (e) {}
+  }
   const BTN_SEL = '[role="button"],[role="link"],button,a[href]';
-  const allBtns = Array.from(scope.querySelectorAll(BTN_SEL)).filter(visible);
   const MATCH = {
     likes: (s) => /(^|[^a-z])(like|reaction|reactions)([^a-z]|$)|讚|赞/i.test(s) &&
-      !/(comment|留言|評論|评论|share|分享|send)/i.test(s),
-    comments: (s) => /(comment|comments|留言|評論|评论)/i.test(s) &&
+      !/(comment|留言|評論|评论|回應|回应|share|分享|send|傳送|发送)/i.test(s),
+    comments: (s) => /(comment|comments|留言|評論|评论|回應|回应)/i.test(s) &&
       !/(like|reaction|讚|赞|share|分享)/i.test(s),
     shares: (s) => /(^|[^a-z])share(s|d)?([^a-z]|$)|分享/i.test(s) &&
-      !/(like|comment|留言|評論|评论|send)/i.test(s),
+      !/(like|comment|留言|評論|评论|回應|回应|send|傳送|发送)/i.test(s),
   };
   const isKind = (el, kind) => {
     const lab = labelOf(el);
@@ -854,58 +904,119 @@ METRICS_JS = r"""() => {
     }
     return 0;
   };
-  // 兜底主操作栏：优先选自身带明确数量的分享按钮，再向上找同时含赞/评论的容器
-  let bar = null;
-  const shareWithVal = allBtns
-    .filter((el) => isKind(el, "shares") && countOf(el, "shares") > 0)
-    .sort((a, b) => distToVideo(a) - distToVideo(b));
-  const topShare = shareWithVal[0] || null;
-  if (topShare) {
-    let node = topShare.parentElement;
-    for (let i = 0; i < 10 && node; i++, node = node.parentElement) {
+  const KINDS = ["likes", "comments", "shares"];
+  const closeRe = /close viewer|return to feed|關閉.*(?:檢視|動態|影片|返回|檢視器)|关闭.*(?:查看|动态|视频|返回|查看器)|^(?:close|關閉|关闭)$/i;
+  let overlayRoot = null;
+  const closeBtns = Array.from(document.querySelectorAll('[aria-label],[title],[role="button"],button'))
+    .filter(visible)
+    .filter((el) => closeRe.test(labelOf(el)));
+  for (const cb of closeBtns) {
+    let node = cb.parentElement;
+    for (let i = 0; i < 14 && node && node !== document.body && node !== document.documentElement; i++, node = node.parentElement) {
+      const kids = Array.from(node.querySelectorAll(BTN_SEL)).filter(visible);
+      if (kids.length > 120) continue;
+      const has = {likes: false, comments: false, shares: false};
+      for (const b of kids) {
+        for (const k of KINDS) if (!has[k] && isKind(b, k)) has[k] = true;
+        if (has.likes && has.comments && has.shares) break;
+      }
+      if (has.likes && has.comments && has.shares) {
+        overlayRoot = node;
+        break;
+      }
+    }
+    if (overlayRoot) break;
+  }
+  const allBtns = Array.from(document.querySelectorAll(BTN_SEL)).filter(visible);
+  const barNodes = [];
+  const seenBars = new Set();
+  for (const el of allBtns) {
+    if (!KINDS.some((k) => isKind(el, k))) continue;
+    let node = el.parentElement;
+    for (let d = 0; d < 10 && node && node !== document.body; d++, node = node.parentElement) {
+      if (seenBars.has(node)) break;
       const kids = Array.from(node.querySelectorAll(BTN_SEL)).filter(visible);
       if (kids.length > 80) break;
-      const hasLike = kids.some((el) => isKind(el, "likes"));
-      const hasCmt = kids.some((el) => isKind(el, "comments"));
-      if (hasLike && hasCmt && textOf(node).length <= 1200) {
-        bar = node;
+      const has = {likes: false, comments: false, shares: false};
+      for (const b of kids) {
+        for (const k of KINDS) if (!has[k] && isKind(b, k)) has[k] = true;
+        if (has.likes && has.comments && has.shares) break;
+      }
+      if (has.likes && has.comments && has.shares) {
+        const tx = clean(node.innerText || "");
+        if (tx.length <= 1500) {
+          seenBars.add(node);
+          barNodes.push(node);
+        }
         break;
       }
     }
   }
-  let likeEl = null;
-  const pickKind = (kind) => {
-    const cands = allBtns.filter((el) => isKind(el, kind));
-    const withVal = cands
-      .map((el) => ({el, v: countOf(el, kind)}))
-      .filter((x) => x.v > 0);
-    if (withVal.length) {
-      withVal.sort((a, b) => {
-        if (kind !== "likes" && likeEl) return distBetween(a.el, likeEl) - distBetween(b.el, likeEl);
-        return distToVideo(a.el) - distToVideo(b.el);
-      });
-      if (kind === "likes") likeEl = withVal[0].el;
-      return withVal[0].v;
-    }
-    if (bar) {
-      const bc = Array.from(bar.querySelectorAll(BTN_SEL)).filter(visible)
+  const minimalBars = barNodes.filter((n) => !barNodes.some((m) => m !== n && n.contains(m)));
+  const barDatas = minimalBars.map((node, idx) => {
+    const counts = {};
+    for (const kind of KINDS) {
+      const cands = Array.from(node.querySelectorAll(BTN_SEL)).filter(visible)
         .filter((el) => isKind(el, kind))
-        .sort((a, b) => distToVideo(a) - distToVideo(b));
-      for (const el of bc) {
-        const v = countOf(el, kind);
-        if (v) {
-          if (kind === "likes") likeEl = el;
-          return v;
-        }
-      }
+        .map((el) => ({el, v: countOf(el, kind)}))
+        .filter((x) => x.v > 0);
+      cands.sort((a, b) => (b.v - a.v) || (distToVideo(a.el) - distToVideo(b.el)));
+      counts[kind] = cands.length ? cands[0].v : 0;
     }
+    return {node, idx, counts};
+  });
+  const docOrder = (a, b) => {
+    if (a.node === b.node) return 0;
+    const pos = a.node.compareDocumentPosition(b.node);
+    if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+    if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
     return 0;
   };
-  const likes = pickKind("likes");
-  const comments = pickKind("comments");
-  const shares = pickKind("shares");
-  // 播放量：全页扫描可见的 aria-label/title/文本，弹窗内且离视频越近优先；
-  // 兼容「1.2K views」「Views 1.2K」「1.2K 次觀看」「1.2K plays」等写法。
+  barDatas.sort(docOrder);
+  const pickBar = () => {
+    if (!barDatas.length) return null;
+    const roots = [dialog, overlayRoot].filter(Boolean);
+    for (const root of roots) {
+      const inside = barDatas.filter((b) => root.contains(b.node));
+      if (inside.length) return inside[inside.length - 1];
+    }
+    try {
+      let el = document.elementFromPoint(vw / 2, vh / 2);
+      let guard = 0;
+      while (el && guard++ < 16) {
+        const inside = barDatas.filter((b) => el.contains(b.node));
+        if (inside.length) return inside[inside.length - 1];
+        el = el.parentElement;
+      }
+    } catch (e) {}
+    return barDatas[barDatas.length - 1];
+  };
+  const activeBar = pickBar();
+  let likes = 0;
+  let comments = 0;
+  let shares = 0;
+  if (activeBar) {
+    likes = activeBar.counts.likes;
+    comments = activeBar.counts.comments;
+    shares = activeBar.counts.shares;
+  } else {
+    const pickGlobal = (kind) => {
+      const cands = allBtns.filter((el) => isKind(el, kind))
+        .map((el) => ({el, v: countOf(el, kind)}))
+        .filter((x) => x.v > 0);
+      if (!cands.length) return 0;
+      cands.sort((a, b) => {
+        const pos = a.el.compareDocumentPosition(b.el);
+        if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+        if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+        return distBetween(a.el, b.el);
+      });
+      return cands[cands.length - 1].v;
+    };
+    likes = pickGlobal("likes");
+    comments = pickGlobal("comments");
+    shares = pickGlobal("shares");
+  }
   let views = 0;
   let viewFrom = "";
   let bestScore = -1e12;
@@ -953,7 +1064,7 @@ METRICS_JS = r"""() => {
     }
   }
   if (!views) {
-    for (const el of [scope, document.body]) {
+    for (const el of [dialog || main, document.body]) {
       if (!el) continue;
       const t = clean(el.innerText || "");
       for (const re of [
@@ -974,7 +1085,6 @@ METRICS_JS = r"""() => {
     }
   }
   if (!views) {
-    // 页面内嵌 JSON 兜底（Facebook SSR 常带 video_view_count / play_count 字段）
     const html = document.documentElement ? document.documentElement.innerHTML : "";
     const strong = [];
     const reStrong = /"(?:video_view_count|video_views_count|post_video_view_count|video_play_count|play_count|video_views)"\s*:\s*(\d+)/g;
@@ -999,13 +1109,15 @@ METRICS_JS = r"""() => {
       if (weak.length) addHint("weak:" + weak.slice(0, 6).join(","));
     }
   }
+  const scope = dialog || overlayRoot || main;
   const debugLabels = clean(Array.from(scope.querySelectorAll("[aria-label]"))
-    .map((el) => el.getAttribute("aria-label") || "").filter(Boolean).slice(0, 25).join(" | "));
-  const raw = clean("v=3 src=" + (viewFrom || "none") + " bar=" + (bar ? "1" : "0") +
-    " scope=" + (dialog ? "dialog" : "main") +
-    " | viewhints:" + viewHints.join(" ;; ") +
+    .map((el) => el.getAttribute("aria-label") || "").filter(Boolean).slice(0, 22).join(" | "));
+  const raw = clean("v=4 src=" + (viewFrom || "none") + " bar=" +
+    (activeBar ? (barDatas.indexOf(activeBar) + 1) : 0) + "/" + barDatas.length +
+    " scope=" + (dialog ? "dialog" : (overlayRoot ? "overlay" : "main")) +
     " | labels:" + debugLabels +
-    " | text:" + (scope.innerText || "")).slice(0, 1200);
+    " | hints:" + viewHints.join(" ;; ") +
+    " | text:" + (scope.innerText || "")).slice(0, 820);
   return {
     views,
     likes,
@@ -1013,6 +1125,166 @@ METRICS_JS = r"""() => {
     shares,
     labels: debugLabels.slice(0, 300),
     raw,
+  };
+}"""
+
+CLICK_INSIGHTS_JS = r"""() => {
+  const clean = (s) => String(s || "").replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  const visible = (el) => {
+    if (!el || !el.getBoundingClientRect) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const st = getComputedStyle(el);
+    return st.visibility !== "hidden" && st.display !== "none";
+  };
+  const attrOf = (el, name) => clean(el && el.getAttribute ? (el.getAttribute(name) || "") : "");
+  const labelOf = (el) => clean(attrOf(el, "aria-label") + " " + attrOf(el, "title"));
+  const textOf = (el) => clean(el && el.innerText ? el.innerText : "");
+  const re = /(?:view|see|open|check)\s+insights?|insights?|查看.*(?:洞察|成效|數據|数据|分析|報告|报告)|檢視.*(?:洞察|成效|數據|数据|分析|報告|报告)|(?:洞察|成效)(?:報告|报告|分析)?|查看洞察|查看成效|查看數據|查看数据|查看分析|貼文成效|貼文洞察|帖子成效|帖子洞察|數據分析|数据分析|查看貼文成效|查看貼文洞察/i;
+  const exclude = /boost|promote|推廣|推广|廣告|广告|建立|create|移除|remove|delete|關閉|关闭|close/i;
+  const all = Array.from(document.querySelectorAll('[role="button"],[role="link"],button,a,[tabindex]')).filter(visible);
+  const cands = [];
+  for (const el of all) {
+    const lab = labelOf(el);
+    const txt = textOf(el);
+    const s = clean(lab + " " + (txt.length <= 80 ? txt : ""));
+    if (!s || s.length > 100) continue;
+    if (!re.test(s) || exclude.test(s)) continue;
+    cands.push({el, s});
+  }
+  // Prefer buttons inside a dialog that has a video; otherwise the last candidate in DOM order
+  // (the active reel viewer is appended after background feed cards).
+  let chosen = null;
+  const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(visible).filter((d) => d.querySelector("video"));
+  if (dialogs.length) {
+    const lastDlg = dialogs[dialogs.length - 1];
+    const inDlg = cands.filter((c) => lastDlg.contains(c.el));
+    if (inDlg.length) chosen = inDlg[inDlg.length - 1];
+  }
+  if (!chosen) {
+    for (const c of cands) {
+      if (!chosen || (chosen.el.compareDocumentPosition(c.el) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+        chosen = c;
+      }
+    }
+  }
+  if (!chosen) {
+    const plain = Array.from(document.querySelectorAll("span,div")).filter(visible).filter((el) => {
+      const t = textOf(el);
+      if (!t || t.length > 40) return false;
+      return re.test(t) && !exclude.test(t);
+    });
+    plain.sort((a, b) => {
+      const pos = a.compareDocumentPosition(b);
+      if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+      if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+      return 0;
+    });
+    if (plain.length) {
+      const el = plain[plain.length - 1];
+      chosen = {el, s: textOf(el)};
+    }
+  }
+  if (chosen) {
+    const desc = chosen.s.slice(0, 70);
+    try { chosen.el.scrollIntoView({block: "center"}); } catch (e) {}
+    try {
+      chosen.el.click();
+      return {clicked: true, how: desc, total: cands.length};
+    } catch (e) {
+      return {clicked: false, err: String(e).slice(0, 80), how: desc, total: cands.length};
+    }
+  }
+  const debugCands = [];
+  for (const el of all) {
+    const t = textOf(el);
+    const s = clean(labelOf(el) + " " + (t.length <= 80 ? t : ""));
+    if (!s || s.length > 90) continue;
+    if (/insight|洞察|成效|查看|檢視|數據|数据|分析|boost|推廣|推广|更多|more options/i.test(s)) {
+      if (!debugCands.includes(s)) debugCands.push(s);
+      if (debugCands.length >= 8) break;
+    }
+  }
+  return {clicked: false, cands: debugCands};
+}"""
+
+READ_INSIGHTS_JS = r"""() => {
+  const clean = (s) => String(s || "").replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  const compact = (s) => clean(s).replace(/\s+/g, "");
+  const visible = (el) => {
+    if (!el || !el.getBoundingClientRect) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const st = getComputedStyle(el);
+    return st.visibility !== "hidden" && st.display !== "none";
+  };
+  const units = {k: 1e3, m: 1e6, b: 1e9, "千": 1e3, "萬": 1e4, "万": 1e4, "億": 1e8, "亿": 1e8};
+  const toNum = (raw) => {
+    const s = compact(raw);
+    if (!s) return 0;
+    const m = /^([0-9][0-9.,]*)([KkMmBb千萬万億亿]?)$/.exec(s);
+    if (!m) return 0;
+    const base = parseFloat(m[1].replace(/,/g, ""));
+    if (!isFinite(base)) return 0;
+    const u = units[(m[2] || "").toLowerCase()] || units[m[2]] || 1;
+    return Math.round(base * u);
+  };
+  const NUM = "([0-9][0-9.,]*\\s*[KkMmBb千萬万億亿]?)";
+  const modals = Array.from(document.querySelectorAll('[role="dialog"],[aria-modal="true"]')).filter(visible);
+  const texts = [];
+  for (const d of modals) {
+    const t = clean(d.innerText || "");
+    if (t && !texts.includes(t)) texts.push(t);
+  }
+  let text = "";
+  let source = "dialog";
+  if (texts.length) {
+    texts.sort((a, b) => {
+      const sa = /insight|views?|plays?|洞察|成效|觀看|观看|播放/i.test(a) ? 10000 + a.length : a.length;
+      const sb = /insight|views?|plays?|洞察|成效|觀看|观看|播放/i.test(b) ? 10000 + b.length : b.length;
+      return sb - sa;
+    });
+    text = texts[0];
+  } else {
+    text = clean(document.body ? document.body.innerText : "");
+    source = "body";
+  }
+  const parse = (s, w) => {
+    if (!s) return 0;
+    const pats = [
+      new RegExp(NUM + "\\s*" + w, "i"),
+      new RegExp(w + "\\s*[:：]?\\s*" + NUM, "i"),
+    ];
+    for (const re of pats) {
+      const m = re.exec(s);
+      if (m) {
+        const v = toNum(m[1]);
+        if (v) return v;
+      }
+    }
+    return 0;
+  };
+  const W_VIEW = "(?:views?|觀看次數|观看次数|觀看量|观看量|瀏覽次數|浏览次数|內容瀏覽|内容浏览)";
+  const W_PLAY = "(?:plays?|播放次數|播放次数|播放量|次播放)";
+  let views = parse(text, W_VIEW);
+  let kind = views ? "views" : "";
+  if (!views) {
+    views = parse(text, W_PLAY);
+    if (views) kind = "plays";
+  }
+  let sample = "";
+  if (text) {
+    const idx = text.search(/insights?|views?|plays?|洞察|成效|觀看|观看|播放/i);
+    if (idx >= 0) sample = text.slice(Math.max(0, idx - 40), idx + 280);
+    else sample = text.slice(0, 280);
+  }
+  return {
+    views,
+    kind,
+    source,
+    modals: modals.length,
+    hasText: text.length,
+    sample: clean(sample).slice(0, 320),
   };
 }"""
 
@@ -10784,6 +11056,59 @@ class App:
                         except Exception:
                             pass
 
+    def _collect_metrics_insights(self, page, ctx) -> tuple:
+        """播放量兜底：点击「查看洞察」并读取弹窗中的观看/播放次数。"""
+        try:
+            before_pages = list(ctx.pages)
+            click_res = page.evaluate(CLICK_INSIGHTS_JS)
+            if not isinstance(click_res, dict) or not click_res.get("clicked"):
+                cands = click_res.get("cands") if isinstance(click_res, dict) else []
+                sample = " | ".join(str(x) for x in (cands or [])[:6])[:200]
+                return (f"ins:nobtn {sample}", 0)
+        except Exception as exc:
+            return (f"ins:clickerr {str(exc)[:100]}", 0)
+        clicked_desc = str(click_res.get("how") or "")[:50]
+        new_pages = []
+        try:
+            page.wait_for_timeout(2600)
+            read_page = page
+            new_pages = [pg for pg in ctx.pages if pg not in before_pages]
+            if new_pages:
+                read_page = new_pages[-1]
+                try:
+                    read_page.wait_for_load_state("domcontentloaded", timeout=5000)
+                except Exception:
+                    pass
+            ins = None
+            for attempt in range(2):
+                try:
+                    ins = read_page.evaluate(READ_INSIGHTS_JS)
+                except Exception:
+                    page.wait_for_timeout(1200)
+                    continue
+                if isinstance(ins, dict) and int(ins.get("views") or 0):
+                    break
+                if attempt == 0:
+                    page.wait_for_timeout(1600)
+            if isinstance(ins, dict):
+                views = int(ins.get("views") or 0)
+                kind = str(ins.get("kind") or "")[:16]
+                src = str(ins.get("source") or "")[:16]
+                sample = str(ins.get("sample") or "")[:190]
+                return (
+                    f"ins:click={clicked_desc} v={views} kind={kind} src={src} sample={sample}",
+                    views,
+                )
+            return (f"ins:click={clicked_desc} noread", 0)
+        except Exception as exc:
+            return (f"ins:readerr {str(exc)[:100]}", 0)
+        finally:
+            for pg in new_pages:
+                try:
+                    pg.close()
+                except Exception:
+                    pass
+
     def _agent_collect_metrics(self) -> None:
         """批量抓取已发布帖子互动数据：同一主页合并到同一个浏览器会话。"""
         from playwright.sync_api import sync_playwright
@@ -10797,7 +11122,7 @@ class App:
             return
         try:
             res = self._api_request(
-                "GET", "/api/agent/metrics?limit=20&backfill=1&v=3", token=token
+                "GET", "/api/agent/metrics?limit=20&backfill=1&v=4", token=token
             )
         except Exception as exc:
             self.log(f"[工作流] 获取互动采集目标失败：{exc}")
@@ -10835,6 +11160,8 @@ class App:
                             continue
                         data = None
                         page = None
+                        insight_raw = ""
+                        view_from = ""
                         try:
                             page = ctx.new_page()
                             page.goto(fb_english_url(url), wait_until="domcontentloaded", timeout=60000)
@@ -10854,6 +11181,11 @@ class App:
                                 retry = page.evaluate(METRICS_JS)
                                 if isinstance(retry, dict):
                                     data = retry
+                            if isinstance(data, dict) and not int(data.get("views") or 0):
+                                insight_raw, ins_views = self._collect_metrics_insights(page, ctx)
+                                if ins_views > 0:
+                                    data["views"] = ins_views
+                                    view_from = "insights"
                         except Exception as exc:
                             self.log(f"[工作流] 采集帖子 {item.get('post_id')} 互动失败：{exc}")
                             continue
@@ -10868,8 +11200,13 @@ class App:
                         row = {"post_id": int(item.get("post_id") or 0)}
                         for key in ("views", "likes", "comments", "shares"):
                             row[key] = int(data.get(key) or 0)
-                        row["raw_text"] = str(data.get("raw") or "")[:1200]
-                        row["source"] = "fb-reel-v3"
+                        raw_parts = [str(data.get("raw") or "").strip()]
+                        if view_from:
+                            raw_parts.append("vsrc=" + view_from)
+                        if insight_raw:
+                            raw_parts.append(insight_raw)
+                        row["raw_text"] = " | ".join(raw_parts).strip()[:1200]
+                        row["source"] = "fb-reel-v4"
                         if not any(row.get(k) for k in ("views", "likes", "comments", "shares")):
                             aria = str(data.get("labels") or "")[:140]
                             self.log(

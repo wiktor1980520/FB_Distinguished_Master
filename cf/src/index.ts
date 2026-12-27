@@ -3657,10 +3657,11 @@ app.post("/api/agent/jobs/:id/result", async (c) => {
 
 /**
  * 互动数据采集目标：已发布且有帖子链接、属于本机主页的帖子。
- * - backfill=1：补抓 21 天内还没有 fb-reel-v3 快照的帖子（按发布时间倒序），
+ * - backfill=1：补抓 21 天内还没有 fb-reel-v4 快照的帖子（按发布时间倒序），
  *   补抓完成后自动回落到常规窗口。
- * - 常规窗口：发布 24~72 小时且最近 36 小时没有有效快照的帖子；v=3 客户端要求
- *   最近快照里已采到播放量，否则会持续重采，避免 views=0 的历史口径一直留着。
+ * - 常规窗口：发布 24~72 小时且最近 36 小时没有有效快照的帖子；v=4 客户端要求
+ *   最近快照来自 fb-reel-v4（或已采到播放量），避免旧的 views=0 口径一直留着。
+ * - v=3 客户端曾出现评论数解析异常，不再下发采集目标。
  * 客户端按返回的 account_page_url 找到本机登录环境，打开帖子页抓取数据。
  */
 app.get("/api/agent/metrics", async (c) => {
@@ -3672,7 +3673,12 @@ app.get("/api/agent/metrics", async (c) => {
     Math.min(Number(c.req.query("limit") ?? 10) || 10, 30),
   );
   const backfill = ["1", "true"].includes((c.req.query("backfill") ?? "").trim().toLowerCase());
-  const strictViews = (c.req.query("v") ?? "").trim() === "3";
+  const clientV = (c.req.query("v") ?? "").trim();
+  if (clientV === "3") {
+    return c.json({ ok: true, items: [], mode: "normal" });
+  }
+  const strictViews = clientV === "4";
+  const doneSource = clientV === "4" ? "fb-reel-v4" : "fb-reel-v3";
   const baseSelect =
     "SELECT p.id AS post_id, p.post_url, p.part, e.title, a.name AS account_name," +
     " a.page_url AS account_page_url FROM posts p" +
@@ -3699,17 +3705,35 @@ app.get("/api/agent/metrics", async (c) => {
         " AND datetime(p.published_at)<=datetime(?)" +
         " AND datetime(p.published_at)>=datetime(?)" +
         " AND NOT EXISTS (SELECT 1 FROM post_metrics m WHERE m.post_id=p.id" +
-        " AND m.source='fb-reel-v3')" +
+        " AND m.source=?)" +
         " ORDER BY datetime(p.published_at) DESC LIMIT ?",
-      [user.id, machine, machine, tsPlusMinutes(-30), tsPlusMinutes(-21 * 24 * 60), limit],
+      [
+        user.id,
+        machine,
+        machine,
+        tsPlusMinutes(-30),
+        tsPlusMinutes(-21 * 24 * 60),
+        doneSource,
+        limit,
+      ],
     );
     if (rows.length) {
       return c.json({ ok: true, items: rows, mode: "backfill" });
     }
   }
   const freshWhere = strictViews
-    ? " AND (m.views>0 OR m.source='fb-reel-v3')"
+    ? " AND (m.views>0 OR m.source=?)"
     : " AND (m.views+m.likes+m.comments+m.shares)>0";
+  const normalValues: Array<string | number> = [
+    user.id,
+    machine,
+    machine,
+    tsPlusMinutes(-24 * 60),
+    tsPlusMinutes(-72 * 60),
+    tsPlusMinutes(-36 * 60),
+  ];
+  if (strictViews) normalValues.push(doneSource);
+  normalValues.push(limit);
   const rows = await selectRows(
     baseSelect +
       " AND datetime(p.published_at)<=datetime(?)" +
@@ -3719,7 +3743,7 @@ app.get("/api/agent/metrics", async (c) => {
       freshWhere +
       ")" +
       " ORDER BY datetime(p.published_at) ASC LIMIT ?",
-    [user.id, machine, machine, tsPlusMinutes(-24 * 60), tsPlusMinutes(-72 * 60), tsPlusMinutes(-36 * 60), limit],
+    normalValues,
   );
   return c.json({ ok: true, items: rows, mode: "normal" });
 });
@@ -3739,6 +3763,9 @@ app.post("/api/agent/metrics", async (c) => {
       .bind(user.id, postId)
       .first();
     if (!owned) continue;
+    // v3 互动采集评论解析有误，已由 v4 取代；丢弃旧快照避免覆盖看板
+    const source = clipText(item.source, 32) || "fb-scrape";
+    if (source === "fb-reel-v3") continue;
     await c.env.DB.prepare(
       "INSERT INTO post_metrics(user_id,post_id,captured_at,views,likes,comments,shares,source,raw_text)" +
         " VALUES(?,?,?,?,?,?,?,?,?)",
@@ -3751,7 +3778,7 @@ app.post("/api/agent/metrics", async (c) => {
         clampInt(item.likes),
         clampInt(item.comments),
         clampInt(item.shares),
-        clipText(item.source, 32) || "fb-scrape",
+        source,
         clipText(item.raw_text, 1200),
       )
       .run();
