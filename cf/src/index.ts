@@ -750,7 +750,7 @@ async function applyEpisodeMeta(
   const drama = input.drama;
   const isPlaceholder = (v: string | null) => !v || v === drama;
   let ep = await db
-    .prepare("SELECT * FROM episodes WHERE external_id=?")
+    .prepare("SELECT * FROM episodes WHERE external_id=? AND external_id IS NOT NULL AND external_id<>''")
     .bind(drama)
     .first<Episode>();
   let created = false;
@@ -862,7 +862,9 @@ app.get("/api/assets/stat", async (c) => {
     return c.json({ error: "文件名或剧 ID 非法" }, 400);
   }
   // 共享素材：已有剧沿用其素材前缀（存量 u<上传者>/<剧ID>，新剧 shared/<剧ID>）
-  const existing = await c.env.DB.prepare("SELECT * FROM episodes WHERE external_id=?")
+  const existing = await c.env.DB.prepare(
+    "SELECT * FROM episodes WHERE external_id=? AND external_id IS NOT NULL AND external_id<>''",
+  )
     .bind(drama)
     .first<Episode>();
   const prefix = existing ? episodeAssetPrefix(existing) : `shared/${drama}`;
@@ -942,7 +944,9 @@ app.post("/api/assets/upload", async (c) => {
   }
 
   // 全平台共享素材只存一份：已有剧用其素材前缀，新剧统一 shared/<剧ID>
-  const existingEp = await c.env.DB.prepare("SELECT * FROM episodes WHERE external_id=?")
+  const existingEp = await c.env.DB.prepare(
+    "SELECT * FROM episodes WHERE external_id=? AND external_id IS NOT NULL AND external_id<>''",
+  )
     .bind(drama)
     .first<Episode>();
   const assetPrefix = existingEp ? episodeAssetPrefix(existingEp) : `shared/${drama}`;
@@ -3013,6 +3017,7 @@ app.get("/api/agent/jobs", async (c) => {
         " JOIN accounts a ON a.id=p.account_id JOIN episodes e ON e.id=p.episode_id" +
         " WHERE p.user_id=? AND a.machine=? AND a.status='active' AND a.platform='facebook'" +
         " AND e.status='active' AND COALESCE(e.cover_file,'')<>''" +
+        " AND p.status IN ('draft','failed','processing')" +
         " AND (p.status='draft' OR (p.status IN ('failed','processing') AND p.lease_until<?))" +
         " AND pl.scheduled_at<=?" +
         " AND (a.paused_until='' OR a.paused_until<=?)" +
@@ -3338,6 +3343,7 @@ app.get("/api/agent/jobs", async (c) => {
         " WHERE p.user_id=? AND a.machine=? AND a.status='active'" +
         " AND e.status='active' AND COALESCE(e.cover_file,'')<>''" +
         " AND a.platform='facebook'" +
+        " AND p.status IN ('draft','failed','processing')" +
         " AND (p.status='draft' OR (p.status IN ('failed','processing') AND p.lease_until<?))" +
         " AND pl.scheduled_at<=?" +
         " AND (a.paused_until='' OR a.paused_until<=?)" +
@@ -3957,7 +3963,7 @@ app.post("/api/agent/auto-select-claim", async (c) => {
   if (!drama) return c.json({ ok: false, error: "缺少 drama_id" }, 400);
   const db = c.env.DB;
   const existing = await db
-    .prepare("SELECT id FROM episodes WHERE external_id=? LIMIT 1")
+    .prepare("SELECT id FROM episodes WHERE external_id=? AND external_id IS NOT NULL AND external_id<>'' LIMIT 1")
     .bind(drama)
     .first<{ id: number }>();
   if (existing) return c.json({ ok: false, reason: "exists" });
@@ -6961,7 +6967,12 @@ app.post("/episodes/add", async (c) => {
 
   // 共享库：同剧 ID 已存在时不再重复建剧，只保存当前用户自己的王牌链接并补全空缺资料
   const existing = externalId
-    ? await db.prepare("SELECT * FROM episodes WHERE external_id=?").bind(externalId).first<Episode>()
+    ? await db
+        .prepare(
+          "SELECT * FROM episodes WHERE external_id=? AND external_id IS NOT NULL AND external_id<>''",
+        )
+        .bind(externalId)
+        .first<Episode>()
     : null;
   if (existing) {
     await upsertUserDramaLink(db, user.id, existing.id, promo, appUrl);
