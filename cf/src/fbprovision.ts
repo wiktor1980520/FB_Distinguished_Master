@@ -152,7 +152,35 @@ const HEADER_WORDS = ["uid", "账号", "密码", "password", "cookie"];
 function looksLikeHeader(raw: string): boolean {
   const low = raw.toLowerCase();
   if (/^https?:\/\//i.test(raw)) return true;
-  return HEADER_WORDS.some((w) => low.includes(w));
+  const hits = HEADER_WORDS.filter((w) => low.includes(w)).length;
+  if (hits >= 2) return true;
+  return /^(?:uid|账号|帐户|账户|account|用户名)[\s,|;\t]/.test(low);
+}
+
+/** 兼容供应商导出的 Base64 整段 Cookie，统一还原成 c_user/xs 明文。 */
+function normalizeCookie(raw: string): string {
+  let c = String(raw ?? "")
+    .trim()
+    .replace(/^cookie\s*[:：]\s*/i, "")
+    .replace(/^["']+|["']+$/g, "")
+    .trim();
+  if (!c) return "";
+  if (!c.includes("c_user=") || !/(?:^|;\s*)xs=/.test(c)) {
+    const compact = c.replace(/\s+/g, "");
+    if (/^[A-Za-z0-9+/_-]+={0,2}$/.test(compact) && compact.length >= 16) {
+      try {
+        const base = compact.replace(/-/g, "+").replace(/_/g, "/");
+        const padded = base + "=".repeat((4 - (base.length % 4)) % 4);
+        const decoded = atob(padded);
+        if (decoded.includes("c_user=") && /(?:^|;\s*)xs=/.test(decoded)) {
+          c = decoded;
+        }
+      } catch {
+        // 不是合法 Base64，保留原文走后续校验
+      }
+    }
+  }
+  return c.replace(/\r?\n+/g, "; ").replace(/\s*;\s*/g, "; ").trim();
 }
 
 /** 解析并校验账号行；同一批内按 uid 去重，日志与错误不包含密码/Cookie。 */
@@ -165,12 +193,21 @@ export function parseAccountRows(rows: AccountRow[]): ParseResult {
     if (!raw) continue;
     const parts = splitAccountRow(raw);
     if (!parts.length || !parts[0]) continue;
-    if (parts.length < 6) {
-      if (line === 1 || looksLikeHeader(raw)) continue;
-      errors.push({ line, reason: `字段数不足（${parts.length}/6）` });
+    if (looksLikeHeader(raw)) continue;
+    if (parts.length < 2) {
+      errors.push({ line, reason: `字段数不足（至少需要 uid|密码）` });
       continue;
     }
-    const [uid, password, twofa, cookieRaw, , email] = parts.slice(0, 6);
+    const uid = parts[0];
+    const password = parts[1];
+    const twofaRaw = parts[2] ?? "";
+    const cookieRaw = parts[3] ?? "";
+    // 末尾字段兼容两种写法：标准 6 列（access_token 在第 5 列、邮箱在第 6 列）或省略可选列
+    const extra = parts.slice(4);
+    let email = "";
+    for (const item of extra) {
+      if (item && item.includes("@") && !email) email = item;
+    }
     const tail = uid ? uid.slice(-4) : "----";
     if (!/^\d{5,20}$/.test(uid)) {
       errors.push({ line, reason: `uid 格式不正确（尾号 ${tail}）` });
@@ -180,7 +217,7 @@ export function parseAccountRows(rows: AccountRow[]): ParseResult {
       errors.push({ line, reason: `密码为空（尾号 ${tail}）` });
       continue;
     }
-    const cookie = cookieRaw.trim();
+    const cookie = normalizeCookie(cookieRaw);
     // 允许不带 Cookie 导入：客户端会用账号密码 + 2FA 自动登录并回传登录态
     if (cookie && (!cookie.includes(`c_user=${uid}`) || !/(?:^|;\s*)xs=/.test(cookie))) {
       errors.push({ line, reason: `Cookie 缺少 c_user/xs 或与 uid 不一致（尾号 ${tail}）` });
@@ -192,13 +229,14 @@ export function parseAccountRows(rows: AccountRow[]): ParseResult {
     }
     seen.add(uid);
     const warnings: string[] = [];
-    const twofaClean = (twofa || "").trim();
+    const twofaClean = (twofaRaw || "").replace(/[\s-]+/g, "").trim();
     if (twofaClean && !/^[A-Z2-7]{16,64}=*$/i.test(twofaClean)) {
       warnings.push("2FA 密钥格式异常，已保留原文，登录失效时可能需要人工确认");
-    } else if (twofaClean && twofaClean.length !== 32) {
-      warnings.push(`2FA 密钥长度为 ${twofaClean.length}（常见为 32 位）`);
+    } else if (twofaClean && twofaClean.length !== 16 && twofaClean.length !== 32) {
+      warnings.push(`2FA 密钥长度为 ${twofaClean.length}（常见为 16 或 32 位）`);
     }
-    if (!(email || "").includes("@")) warnings.push("邮箱格式不完整");
+    const emailClean = (email || "").trim();
+    if (emailClean && !emailClean.includes("@")) warnings.push("邮箱格式不完整");
     if (!cookie) {
       warnings.push(
         twofaClean
@@ -206,7 +244,7 @@ export function parseAccountRows(rows: AccountRow[]): ParseResult {
           : "未提供 Cookie 且无 2FA 密钥，客户端自动登录可能需人工确认",
       );
     }
-    records.push({ line, uid, password, twofa: twofaClean, cookie, email: (email || "").trim(), warnings });
+    records.push({ line, uid, password, twofa: twofaClean, cookie, email: emailClean, warnings });
   }
   return { records, errors };
 }

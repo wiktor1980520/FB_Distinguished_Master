@@ -1893,7 +1893,7 @@ export async function viewImportAccounts(
   const body = `
 <div class="card">
   <h1>导入 FB 账号</h1>
-  <div class="sub">支持上传供应商表格（.xls / .xlsx / .csv / .txt）或直接粘贴账号行。每行格式：uid|密码|2FA密钥|Cookie|access_token|邮箱。</div>
+  <div class="sub">支持上传供应商表格（.xls / .xlsx / .csv / .txt）或直接粘贴账号行。每行格式：uid|密码|2FA密钥|Cookie|access_token|邮箱；最后的 access_token 和邮箱可留空，Cookie 支持 Base64 编码。</div>
   <div class="muted" style="font-size:12px;line-height:1.9">
     · access_token 只占位不会保存；Cookie 会注入客户端独立浏览器环境校验登录态。<br>
     · 密码、2FA、Cookie 使用 AES-GCM 加密存入 D1，仅下发给被分配的机器，页面不回显明文。<br>
@@ -1912,7 +1912,7 @@ ${warnHtml}
       <div><label>上传账号表格</label><input type="file" name="file" accept=".xls,.xlsx,.csv,.txt"></div>
       <div><label>分配给机器</label><select name="machine"><option value="">自动判断（在线且容量/今日额度可用，主页少者优先）</option>${options}</select></div>
     </div>
-    <div style="margin-top:10px"><label>或粘贴账号行（每行一条）</label><textarea name="text" rows="12" placeholder="uid|密码|2FA密钥|Cookie|access_token|邮箱"></textarea></div>
+    <div style="margin-top:10px"><label>或粘贴账号行（每行一条）</label><textarea name="text" rows="12" placeholder="uid|密码|2FA密钥|Cookie（可 Base64）|access_token（可空）|邮箱（可空）"></textarea></div>
     <div class="actions" style="margin-top:10px">
       <button class="btn primary" type="submit">开始导入</button>
       <a class="btn" href="/accounts">返回主页账号</a>
