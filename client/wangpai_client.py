@@ -79,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-27.79"
+CLIENT_VERSION = "2026-12-28.80"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
@@ -5665,7 +5665,9 @@ def _save_first_comment_queue(tasks: list) -> None:
 
 
 def _first_comment_queue_enqueue(task: dict) -> None:
-    if not isinstance(task, dict) or not task.get("key") or not task.get("first_comment"):
+    if not isinstance(task, dict) or not task.get("key"):
+        return
+    if not str(task.get("first_comment") or "").strip() and not int(task.get("post_id") or 0):
         return
     with _FIRST_COMMENT_QUEUE_LOCK:
         tasks = _load_first_comment_queue()
@@ -10955,16 +10957,17 @@ class App:
                                      account_page_url: str, account_name: str,
                                      due_ts: float, post_url: str = "") -> None:
         comment = str(post.get("first_comment") or "").strip()
-        if not comment:
+        pid = int(post.get("id") or 0)
+        if not comment and not pid:
             return
         task = {
             "key": key,
-            "post_id": int(post.get("id") or 0),
+            "post_id": pid,
             "account_page_url": account_page_url,
             "account_name": account_name,
             "caption": str(post.get("caption") or ""),
+            "link_url": str(post.get("link_url") or ""),
             "first_comment": comment,
-            "marker": self._caption_marker(str(post.get("caption") or "")),
             "post_url": str(post_url or ""),
             "due_ts": float(due_ts),
             "attempts": 0,
@@ -10985,7 +10988,7 @@ class App:
             self._comments_next_at = time.time() + 45
 
     def _process_first_comment_queue(self) -> None:
-        """到期的首评任务：定位帖子永久链接并自动发一条首评；定时帖到点后也会自动处理。"""
+        """到期的链接/首评任务：先按 ?p=<post_id> 定位并回写链接，再自动发首评。"""
         from playwright.sync_api import sync_playwright
 
         due = _first_comment_queue_due(time.time())
@@ -10994,7 +10997,7 @@ class App:
         cfg = load_config()
         headless = bool(cfg.get("agent_headless", True))
         batch = due[:6]
-        self.log(f"[首评] 开始处理待发首评 {len(batch)} 条…")
+        self.log(f"[首评] 开始处理待发链接/首评任务 {len(batch)} 条…")
         groups: dict[str, list] = {}
         for task in batch:
             page_url = str(task.get("account_page_url") or "")
@@ -11030,26 +11033,78 @@ class App:
                 ctx = None
                 try:
                     ctx = launch_fb_context(p, env_dir, account, headless=headless)
+                    # 1) 尚未拿到链接的任务：按唯一短链 p=<post_id> 批量扫描主页最新 Reels
+                    need_link = [
+                        t for t in tasks
+                        if int(t.get("post_id") or 0) > 0 and not str(t.get("post_url") or "").strip()
+                    ]
+                    if need_link:
+                        cap_tab = None
+                        captured: dict = {}
+                        try:
+                            cap_tab = ctx.new_page()
+                            captured = self._capture_post_urls_by_pids(
+                                cap_tab, page_url,
+                                [{"id": int(t.get("post_id") or 0)} for t in need_link],
+                                attempts=2, wait_ms=6000,
+                                max_open=min(25, max(10, len(need_link) * 4)),
+                            )
+                        except Exception as exc:
+                            self.log(f"[首评] 按唯一短链捕获帖子链接异常：{exc}")
+                        finally:
+                            if cap_tab is not None:
+                                try:
+                                    cap_tab.close()
+                                except Exception:
+                                    pass
+                        report_items = []
+                        for task in need_link:
+                            pid = int(task.get("post_id") or 0)
+                            url = str(captured.get(pid) or "")
+                            if not url:
+                                continue
+                            task["post_url"] = url
+                            _first_comment_queue_update(str(task.get("key") or ""), {"post_url": url})
+                            report_items.append({"post_id": pid, "post_url": url, "force": True})
+                            self.log(
+                                f"[首评] 已按 p={pid} 捕获并回写帖子链接："
+                                f"{task.get('account_name') or ''} {url[:100]}"
+                            )
+                        if report_items:
+                            self._report_post_urls(report_items)
+                    # 2) 逐条发首评；没有首评内容的任务在链接回写后直接完成
                     for task in tasks:
                         key = str(task.get("key") or "")
                         comment = str(task.get("first_comment") or "").strip()
+                        attempts = int(task.get("attempts") or 0)
+                        found_url = str(task.get("post_url") or "").strip()
+                        if not found_url:
+                            attempts += 1
+                            err = "未能按唯一短链 ?p=<post_id> 定位帖子链接"
+                            if attempts >= 6:
+                                _first_comment_queue_update(key, remove=True)
+                                self.log(
+                                    f"[首评] 多次未定位到链接，标记 unresolved："
+                                    f"{task.get('account_name') or ''} post_id={task.get('post_id')}"
+                                )
+                            else:
+                                delay = 180 * min(attempts, 6)
+                                _first_comment_queue_update(key, {
+                                    "attempts": attempts,
+                                    "due_ts": time.time() + delay,
+                                    "last_error": err,
+                                })
+                                self.log(
+                                    f"[首评] 第 {attempts} 次未定位到链接，"
+                                    f"{delay // 60} 分钟后重试：post_id={task.get('post_id')}"
+                                )
+                            continue
                         if not comment:
                             _first_comment_queue_update(key, remove=True)
                             continue
-                        attempts = int(task.get("attempts") or 0)
-                        found_url = str(task.get("post_url") or "").strip()
                         tab = None
                         try:
                             tab = ctx.new_page()
-                            marker = str(task.get("marker") or "") or self._caption_marker(
-                                str(task.get("caption") or "")
-                            )
-                            if not found_url:
-                                found_url = self._capture_post_url(
-                                    tab, page_url, marker, attempts=2, wait_ms=15000
-                                )
-                            if not found_url:
-                                raise RuntimeError("未能在主页定位到帖子永久链接")
                             ok = self._fb_post_first_comment(
                                 tab, found_url, comment,
                                 page_url=page_url,
@@ -11313,14 +11368,29 @@ class App:
                         f"[工作流] 历史互动数据补抓中：本轮 {len(saved)} 条，2 分钟后继续下一批"
                     )
 
+    def _report_post_urls(self, items: list | None = None, token: str = "",
+                          unresolved: list | None = None) -> int:
+        if not items and not unresolved:
+            return 0
+        try:
+            token = token or self._client_token()
+            payload: dict = {"items": items or []}
+            if unresolved:
+                payload["unresolved"] = unresolved
+            res = self._api_request("POST", "/api/agent/post-urls", payload, token=token)
+            return int(res.get("saved") or 0)
+        except Exception as exc:
+            self.log(f"[工作流] 上报帖子链接失败：{exc}")
+            return 0
+
     def _agent_repair_post_urls(self) -> None:
-        """回补历史已发布帖缺失的 post_url：按主页定位对应卡片并上报永久链接。"""
+        """按 ?p=<post_id> 唯一短链重扫主页：回补缺失/纠错并记录未解决。"""
         try:
             token = self._client_token()
         except Exception:
             return
         try:
-            res = self._api_request("GET", "/api/agent/post-urls?limit=4", token=token)
+            res = self._api_request("GET", "/api/agent/post-urls?limit=30", token=token)
         except Exception as exc:
             self.log(f"[工作流] 获取待补链接帖子失败：{exc}")
             return
@@ -11330,7 +11400,7 @@ class App:
         groups: dict = {}
         for item in items:
             page_url = str(item.get("account_page_url") or "")
-            if not page_url or not item.get("caption"):
+            if not page_url or not int(item.get("post_id") or 0):
                 continue
             groups.setdefault(page_url, []).append(item)
         if not groups:
@@ -11339,7 +11409,8 @@ class App:
 
         cfg = load_config()
         headless = bool(cfg.get("agent_headless", True))
-        saved = []
+        saved: list = []
+        unresolved: list = []
         with sync_playwright() as p:
             for page_url, group in groups.items():
                 account = self._agent_find_account(page_url)
@@ -11355,20 +11426,25 @@ class App:
                     continue
                 try:
                     page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                    got = self._capture_post_urls_by_pids(
+                        page, page_url,
+                        [{"id": int(it.get("post_id") or 0)} for it in group],
+                        attempts=1, wait_ms=3500,
+                        max_open=min(45, max(15, len(group) * 4)),
+                    )
                     for item in group:
-                        marker = self._caption_marker(str(item.get("caption") or ""))
-                        if not marker:
-                            continue
-                        url = self._capture_post_url(page, page_url, marker)
+                        pid = int(item.get("post_id") or 0)
+                        url = str(got.get(pid) or "")
                         if not url:
+                            unresolved.append({"post_id": pid})
                             self.log(
-                                f"[工作流] 帖子 {item.get('post_id')} 暂未定位到永久链接"
+                                f"[工作流] 帖子 {pid} 暂未按 p={pid} 定位到链接，标记 unresolved"
                                 f"（{item.get('title') or ''} EP{int(item.get('part') or 1):02d}）"
                             )
                             continue
-                        saved.append({"post_id": int(item.get("post_id") or 0), "post_url": url})
+                        saved.append({"post_id": pid, "post_url": url, "force": True})
                         self.log(
-                            f"[工作流] 补齐帖子链接：{item.get('title') or ''} "
+                            f"[工作流] 链接校验回写：{item.get('title') or ''} "
                             f"EP{int(item.get('part') or 1):02d} → {url[:120]}"
                         )
                 finally:
@@ -11376,11 +11452,14 @@ class App:
                         ctx.close()
                     except Exception:
                         pass
-        if saved:
-            try:
-                self._api_request("POST", "/api/agent/post-urls", {"items": saved}, token=token)
-            except Exception as exc:
-                self.log(f"[工作流] 上报补齐链接失败：{exc}")
+        if saved or unresolved:
+            saved_ok = self._report_post_urls(saved, token=token, unresolved=unresolved)
+            self.log(
+                f"[工作流] 帖子链接本轮处理完成：回写 {saved_ok} 条，"
+                f"暂未定位 {len(unresolved)} 条"
+            )
+        if saved or len(items) >= 30:
+            self._metrics_next_at = time.time() + 120
 
     def _agent_process_page_jobs(self) -> None:
         """按服务端下发的建页任务创建公共主页。"""
@@ -13547,17 +13626,19 @@ class App:
         return result
 
     def _mbs_after_publish_first_comments(self, ctx, batch: dict, posts: list,
-                                          result_sched: dict) -> dict:
-        """批量提交后的首评：立即发布的帖现在定位链接并评论；定时帖入队到发布时刻后自动评论。"""
+                                          result_sched: dict, token: str = "") -> dict:
+        """批量提交后的链接捕获与首评：
+        - 即时发布帖：按 ?p=<post_id> 唯一短链扫描主页最新 Reels 并回写链接，再发首评；
+        - 定时帖：到发布时间后由到期队列统一捕获链接、回写服务端并发首评。
+        """
         urls: dict = {}
         page_url = str(batch.get("account_page_url") or "")
         page_name = str(batch.get("account_name") or "")
+        immediate: list = []
         for p in posts:
-            comment = str(p.get("first_comment") or "").strip()
-            if not comment:
-                continue
             pid = int(p.get("id") or 0)
             part = int(p.get("part") or 1)
+            comment = str(p.get("first_comment") or "").strip()
             publish_at = str((result_sched or {}).get(pid, "") or "")
             if publish_at:
                 try:
@@ -13570,28 +13651,67 @@ class App:
                     f"post:{pid}", p, account_page_url=page_url, account_name=page_name,
                     due_ts=due, post_url="",
                 )
-                self.log(f"[批量] EP{part:02d} 为定时发布，首评将在 {publish_at} 后自动发送")
+                self.log(
+                    f"[批量] EP{part:02d} 为定时发布，到时自动按 p={pid} 捕获帖子链接"
+                    + ("并发送首评" if comment else "")
+                    + f"（{publish_at} 后）"
+                )
                 continue
-            marker = self._caption_marker(str(p.get("caption") or ""))
-            found_url = ""
+            immediate.append(p)
+        if not immediate:
+            return urls
+        tab = None
+        try:
+            tab = ctx.new_page()
+            urls.update(
+                self._capture_post_urls_by_pids(
+                    tab, page_url, immediate,
+                    attempts=2, wait_ms=6000,
+                    max_open=min(20, max(8, len(immediate) * 4)),
+                )
+            )
+        except Exception as exc:
+            self.log(f"[批量] 批量捕获帖子链接异常：{exc}")
+        finally:
+            if tab is not None:
+                try:
+                    tab.close()
+                except Exception:
+                    pass
+        if urls:
+            self._report_post_urls(
+                [
+                    {"post_id": int(pid), "post_url": str(url), "force": True}
+                    for pid, url in urls.items()
+                ],
+                token=token,
+            )
+        for p in immediate:
+            pid = int(p.get("id") or 0)
+            part = int(p.get("part") or 1)
+            comment = str(p.get("first_comment") or "").strip()
+            found_url = str(urls.get(pid) or "")
+            if not found_url:
+                self.log(
+                    f"[批量] EP{part:02d} 暂未按唯一短链 p={pid} 定位到帖子链接，稍后自动重试"
+                )
+                self._agent_enqueue_first_comment(
+                    f"post:{pid}", p, account_page_url=page_url, account_name=page_name,
+                    due_ts=time.time() + 180, post_url="",
+                )
+                continue
+            self.log(f"[批量] EP{part:02d} 已定位帖子链接：{found_url[:110]}")
+            if not comment:
+                continue
+            self.log(f"[批量] EP{part:02d} 发布成功，开始自动发首评…")
             ok = False
             tab = None
             try:
                 tab = ctx.new_page()
-                # 批量提交后主页列表有刷新延迟，等待并多次重试；抓不到就先留空，后续回补
-                found_url = self._capture_post_url(
-                    tab, page_url, marker, attempts=3, wait_ms=12000
+                ok = self._fb_post_first_comment(
+                    tab, found_url, comment,
+                    page_url=page_url, page_name=page_name,
                 )
-                if found_url:
-                    urls[pid] = found_url
-                    self.log(f"[批量] EP{part:02d} 已定位帖子链接：{found_url[:110]}")
-                    self.log(f"[批量] EP{part:02d} 发布成功，开始自动发首评…")
-                    ok = self._fb_post_first_comment(
-                        tab, found_url, comment,
-                        page_url=page_url, page_name=page_name,
-                    )
-                else:
-                    self.log(f"[批量] EP{part:02d} 暂未定位到帖子链接，首评稍后自动重试")
             except Exception as exc:
                 self.log(f"[批量] EP{part:02d} 自动首评异常（不影响主帖）：{exc}")
             finally:
@@ -13673,7 +13793,7 @@ class App:
                 result_sched = self._mbs_publish_batch(ctx, page, batch, posts, videos)
                 try:
                     immediate_urls = self._mbs_after_publish_first_comments(
-                        ctx, batch, posts, result_sched
+                        ctx, batch, posts, result_sched, token=token
                     )
                 except Exception as exc:
                     self.log(f"[批量] 自动首评处理异常（不影响主帖）：{exc}")
@@ -13793,34 +13913,53 @@ class App:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             try:
                 marker = self._caption_marker(post["caption"])
+                pid = int(post.get("id") or 0)
                 if video is not None:
                     self._last_reel_url = ""
                     self._fb_post_reel(page, post, video)
                     if self._last_reel_url:
                         # 发布后已跳到 Reel 永久链接，直接算成功，避免误判为失败后重复发布
                         post_url = self._last_reel_url
-                    elif marker and not self._verify_reel_post(page, page_url, marker):
+                    if not post_url:
+                        try:
+                            got = self._capture_post_urls_by_pids(
+                                page, page_url, [post], attempts=2, wait_ms=6000, max_open=12
+                            )
+                            post_url = str(got.get(pid) or "")
+                        except Exception as exc:
+                            self.log(f"[工作流] 按 p={pid} 定位帖子链接异常：{exc}")
+                    if not post_url and not self._last_reel_url and marker and not self._verify_reel_post(
+                        page, page_url, marker
+                    ):
                         # 对话框已正常关闭说明提交成功；列表校验可能因 Reels 卡片延迟/懒加载漏检，
-                        # 不再误判失败导致恢复后重复发布，链接留给后续回补任务抓取
+                        # 不再误判失败导致恢复后重复发布，链接留给到期任务按唯一短链重试
                         self.log(
                             "[工作流] Reel 已提交，但暂未在主页列表定位到（可能仍在处理），"
-                            "按已提交记录并稍后自动回补链接"
+                            "按已提交记录并稍后自动重试链接"
                         )
-                        post_url = ""
-                    else:
-                        post_url = self._last_reel_url or self._capture_post_url(page, page_url, marker)
                 else:
                     self._fb_post_one(page, post, None)
                     if marker and not self._verify_post_visible(page, page_url, marker):
                         raise RuntimeError("已点发布，但主页上找不到这条帖子")
-                    post_url = self._capture_post_url(page, page_url, marker)
-                # 发布成功后自动发一条首评（带推广短链/APP 下载链接）；首评失败不影响主帖结果
-                if str(post.get("first_comment") or "").strip():
+                    try:
+                        got = self._capture_post_urls_by_pids(
+                            page, page_url, [post], attempts=2, wait_ms=6000, max_open=12
+                        )
+                        post_url = str(got.get(pid) or "")
+                    except Exception as exc:
+                        self.log(f"[工作流] 按 p={pid} 定位帖子链接异常：{exc}")
+                if post_url:
+                    self._report_post_urls(
+                        [{"post_id": pid, "post_url": post_url, "force": True}], token=token
+                    )
+                comment = str(post.get("first_comment") or "").strip()
+                if comment and post_url:
+                    # 发布成功后自动发一条首评（带推广短链/APP 下载链接）；首评失败不影响主帖结果
                     self.log("[工作流] 发布完成，自动发送首评…")
                     comment_ok = False
                     try:
                         comment_ok = self._fb_post_first_comment(
-                            page, post_url, str(post.get("first_comment") or ""),
+                            page, post_url, comment,
                             page_url=page_url,
                             page_name=str(post.get("account_name") or ""),
                         )
@@ -13837,6 +13976,15 @@ class App:
                             due_ts=time.time() + 180,
                             post_url=post_url,
                         )
+                elif not post_url:
+                    self.log(f"[工作流] 暂未按 p={pid} 定位到帖子链接，稍后自动重试")
+                    self._agent_enqueue_first_comment(
+                        f"job:{int(job.get('id') or 0)}", post,
+                        account_page_url=page_url,
+                        account_name=str(post.get("account_name") or ""),
+                        due_ts=time.time() + 180,
+                        post_url="",
+                    )
             except Exception as exc:
                 try:
                     shot_dir = BASE_DIR / ".state" / "screenshots"
@@ -17598,6 +17746,7 @@ class App:
                     try:
                         account_url = post.get("account_page_url") or ""
                         marker = self._caption_marker(post.get("caption") or "")
+                        local_pid = int(post.get("id") or 0)
                         if video is not None:
                             if not post.get("cover_path"):
                                 try:
@@ -17621,17 +17770,23 @@ class App:
                             if self._last_reel_url:
                                 post_url = self._last_reel_url
                                 self.log("[FB] 已确认 Reel 发布成功（已跳转到帖子页）")
-                            elif marker and not self._verify_reel_post(page, account_url, marker):
-                                post_url = ""
-                                self.log(
-                                    "[FB] Reel 已提交，但暂未在主页列表定位到（可能仍在处理），"
-                                    "按已提交记录并稍后回补链接"
-                                )
                             else:
-                                self.log("[FB] 已确认 Reel 出现在主页")
-                                post_url = self._last_reel_url or self._capture_post_url(
-                                    page, account_url, marker
-                                )
+                                try:
+                                    got = self._capture_post_urls_by_pids(
+                                        page, account_url, [post],
+                                        attempts=2, wait_ms=6000, max_open=12,
+                                    )
+                                    post_url = str(got.get(local_pid) or "")
+                                except Exception as exc:
+                                    post_url = ""
+                                    self.log(f"[FB] 按 p={local_pid} 定位帖子链接异常：{exc}")
+                                if post_url:
+                                    self.log("[FB] 已确认 Reel 出现在主页")
+                                elif marker and not self._verify_reel_post(page, account_url, marker):
+                                    self.log(
+                                        "[FB] Reel 已提交，但暂未在主页列表定位到（可能仍在处理），"
+                                        "按已提交记录并稍后回补链接"
+                                    )
                         else:
                             self._fb_post_one(page, post, None)
                             if marker and not self._verify_post_visible(
@@ -17641,7 +17796,15 @@ class App:
                                     f"已点「發佈」，但主页上找不到这条帖子（{marker[:20]}…）。"
                                     "可能被 Facebook 风控拦截，请在浏览器里人工确认"
                                 )
-                            post_url = self._capture_post_url(page, account_url, marker)
+                            try:
+                                got = self._capture_post_urls_by_pids(
+                                    page, account_url, [post],
+                                    attempts=2, wait_ms=6000, max_open=12,
+                                )
+                                post_url = str(got.get(local_pid) or "")
+                            except Exception as exc:
+                                post_url = ""
+                                self.log(f"[FB] 按 p={local_pid} 定位帖子链接异常：{exc}")
                         mark_local_post(int(post["id"]), "published", post_url=post_url)
                         self.log(f"[FB] 已发布：{post.get('ep_title', '')} EP{ep_no:02d}")
                         if post_url:
@@ -17718,110 +17881,164 @@ class App:
         return False
 
     @staticmethod
-    def _capture_post_url(page, account_url: str, marker: str = "",
-                          attempts: int = 1, wait_ms: int = 0,
-                          allow_latest: bool = False) -> str:
-        """发布后抓取这条帖子自己的链接；抓不到返回空。
+    def _extract_post_link_pids(text: str) -> list[str]:
+        """从页面文本/链接中提取文案短链的 p=<post_id>，作为帖子唯一身份。"""
+        raw = str(text or "")
+        out: list[str] = []
+        for chunk in (raw, urllib.parse.unquote(raw)):
+            for m in re.finditer(r"wp\.1024byte\.net/l/[^\s?\"'<>]*\?p=(\d{1,10})", chunk, re.I):
+                pid = m.group(1)
+                if pid not in out:
+                    out.append(pid)
+        return out
 
-        批量发布后主页列表存在刷新延迟，可用 attempts/wait_ms 递增等待重试。
-        只允许凭唯一标记（编号/描述片段）命中，禁止用最新链接兜底，避免把旧帖链接记到新帖上。
-        """
-        if not account_url:
-            return ""
-        # 发布完成后若已停在帖子详情页，直接取当前地址
+    @staticmethod
+    def _page_link_pids(page) -> list[str]:
+        """读取当前帖子页展示的主文案/链接里的 p=<post_id>，优先当前 Reel 弹窗。"""
         try:
-            current = permalink_of(page.url or "")
-            if current and (not marker or App._marker_in_text(marker, page.inner_text("body"))):
-                return current
+            raw = page.evaluate(
+                """() => {
+                  const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]'))
+                    .filter((d) => d.querySelector('video'));
+                  const parts = [];
+                  if (dialogs.length) {
+                    const d = dialogs[dialogs.length - 1];
+                    parts.push(d.innerText || '');
+                    parts.push(Array.from(d.querySelectorAll('a[href]'))
+                      .map((a) => a.getAttribute('href') || '').join(' '));
+                  }
+                  const main = document.querySelector('div[role="main"]');
+                  if (main) {
+                    parts.push(main.innerText || '');
+                    parts.push(Array.from(main.querySelectorAll('a[href]'))
+                      .map((a) => a.getAttribute('href') || '').join(' '));
+                  }
+                  parts.push(Array.from(document.querySelectorAll('a[href]'))
+                    .map((a) => a.getAttribute('href') || '').join(' '));
+                  return parts.join('\\n');
+                }"""
+            )
         except Exception:
-            pass
-        sels = (
-            'a[href*="/reel/"], a[href*="/posts/"], a[href*="/videos/"],'
-            'a[href*="permalink"], a[href*="story_fbid"], a[href*="story.php"],'
-            'a[href*="fbid="]'
-        )
+            try:
+                raw = page.inner_text("body")
+            except Exception:
+                raw = ""
+        return App._extract_post_link_pids(str(raw or ""))
+
+    @staticmethod
+    def _capture_post_urls_by_pids(page, account_url: str, posts: list,
+                                   attempts: int = 1, wait_ms: int = 6000,
+                                   max_open: int = 20) -> dict:
+        """按每条帖文案里唯一的 ?p=<post_id> 定位永久链接，批量扫描主页最新 Reels。
+
+        返回 {post_id: 永久链接}。找不到的帖子不猜测、不兜底，交给后续任务继续重试。
+        """
+        targets: dict[str, int] = {}
+        for p in posts or []:
+            try:
+                pid = int(p.get("id") or p.get("post_id") or 0)
+            except Exception:
+                pid = 0
+            if pid > 0:
+                targets[str(pid)] = pid
+        found: dict[int, str] = {}
+        if not account_url or not targets:
+            return found
+
+        def scan_current() -> None:
+            try:
+                pids = App._page_link_pids(page)
+                url = permalink_of(page.url or "")
+            except Exception:
+                return
+            if not url or not pids:
+                return
+            for pid in pids:
+                if pid in targets and targets[pid] not in found:
+                    found[targets[pid]] = url
+
+        scan_current()
+        if len(found) >= len(targets):
+            return found
         sep = "&" if "?" in account_url else "?"
-        targets = [account_url, f"{account_url}{sep}sk=reels_tab"]
+        targets_urls = [account_url, f"{account_url}{sep}sk=reels_tab"]
         reels_path = account_url.rstrip("/") + "/reels/"
-        if reels_path not in targets:
-            targets.append(reels_path)
+        if reels_path not in targets_urls:
+            targets_urls.append(reels_path)
+        tried_links: set = set()
         for attempt in range(max(1, int(attempts or 1))):
             if attempt and wait_ms:
                 try:
                     page.wait_for_timeout(int(wait_ms) * attempt)
                 except Exception:
                     pass
-                try:
-                    current = permalink_of(page.url or "")
-                    if current and (not marker or App._marker_in_text(marker, page.inner_text("body"))):
-                        return current
-                except Exception:
-                    pass
-            for target in targets:
+                scan_current()
+                if len(found) >= len(targets):
+                    return found
+            for target in targets_urls:
+                if len(found) >= len(targets):
+                    return found
                 try:
                     page.goto(fb_english_url(target), wait_until="domcontentloaded", timeout=60000)
-                    page.wait_for_timeout(4500)
+                    page.wait_for_timeout(4200)
                     for _ in range(3):
                         page.mouse.wheel(0, 1400)
-                        page.wait_for_timeout(1200)
-                    href = page.evaluate(
-                        """([sels, marker, allowLatest]) => {
-                          const clean = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
-                          const norm = (s) => clean(s).toLowerCase();
-                          const ok = (a) => a && a.href && !a.href.includes('/comments/') &&
-                            !a.href.includes('/reels/create');
-                          const toks = String(marker || '').split('|').map(clean).filter(Boolean);
-                          const nonEp = toks.filter((x) => !/^ep0*\\d+$/i.test(x));
-                          // 只有 EP 编号时无法唯一定位，宁可先留空等回补，也不能错绑到别的帖子
-                          if (toks.length && !nonEp.length) return '';
-                          const strictHit = (txt) => {
-                            if (!toks.length) return true;
-                            const t = norm(txt);
-                            return toks.every((x) => t.includes(norm(x)));
+                        page.wait_for_timeout(900)
+                    links = page.evaluate(
+                        """() => {
+                          const isPost = (href) => {
+                            const u = String(href || '');
+                            if (!u || u.includes('/comments/') || u.includes('/reels/create')) return false;
+                            if (u.includes('/login') || u.includes('/help/')) return false;
+                            if (/\\/reel\\/[^/?#]+/.test(u)) return true;
+                            if (/\\/share\\/[rp]\\/[^/?#]+/.test(u)) return true;
+                            if (/\\/posts\\/[^/?#]+/.test(u)) return true;
+                            if (/\\/videos\\/(?:\\d+|permalink\\/)/.test(u)) return true;
+                            if (/permalink\\.php\\?/.test(u) || /story\\.php\\?/.test(u)) return true;
+                            if (/[?&](?:fbid|v)=\\d+/.test(u)) return true;
+                            return false;
                           };
-                          // 主页宫格卡片会截断文案，宽松匹配只用编号/描述等唯一片段，不再用 EP 编号
-                          const looseHit = (txt) => {
-                            if (!nonEp.length) return false;
-                            const t = norm(txt);
-                            return nonEp.some((x) => x.length >= 5 && t.includes(norm(x)));
-                          };
-                          const pickFrom = (root, hit) => {
-                            for (const a of root.querySelectorAll(sels)) {
-                              if (!ok(a)) continue;
-                              let p = a, txt = '';
-                              for (let i = 0; i < 4 && p; i++, p = p.parentElement) {
-                                txt += ' ' + (p.innerText || '') + ' ' + (p.getAttribute('aria-label') || '');
-                              }
-                              if (hit(txt)) return a.href.split('&__cft__')[0];
-                            }
-                            return '';
-                          };
-                          const arts = [...document.querySelectorAll('div[role="article"]')];
-                          for (const art of arts) {
-                            const txt = (art.innerText || '') + ' ' + (art.getAttribute('aria-label') || '');
-                            if (!strictHit(txt)) continue;
-                            const got = pickFrom(art, () => true);
-                            if (got) return got;
+                          const out = [];
+                          const seen = new Set();
+                          for (const a of Array.from(document.querySelectorAll('a[href]'))) {
+                            const href = String(a.href || '');
+                            if (!isPost(href)) continue;
+                            const clean = href.split('&__cft__')[0];
+                            if (seen.has(clean)) continue;
+                            seen.add(clean);
+                            out.push(clean);
+                            if (out.length >= 100) break;
                           }
-                          for (const art of arts) {
-                            const txt = (art.innerText || '') + ' ' + (art.getAttribute('aria-label') || '');
-                            if (!looseHit(txt)) continue;
-                            const got = pickFrom(art, () => true);
-                            if (got) return got;
-                          }
-                          if (toks.length) {
-                            const got = pickFrom(document, looseHit);
-                            if (got) return got;
-                          }
-                          return '';
-                        }""",
-                        [sels, marker, bool(allow_latest)],
+                          return out;
+                        }"""
                     )
-                    if isinstance(href, str) and href.startswith("http"):
-                        return href
                 except Exception:
                     continue
-        return ""
+                if not isinstance(links, list):
+                    continue
+                opened = 0
+                for link in links:
+                    if len(found) >= len(targets) or opened >= max(1, int(max_open or 20)):
+                        break
+                    link_s = str(link or "")
+                    if not link_s or link_s in tried_links:
+                        continue
+                    tried_links.add(link_s)
+                    opened += 1
+                    try:
+                        page.goto(link_s, wait_until="domcontentloaded", timeout=60000)
+                        page.wait_for_timeout(2400)
+                        pids = App._page_link_pids(page)
+                        if not pids:
+                            page.wait_for_timeout(1600)
+                            pids = App._page_link_pids(page)
+                        perm = permalink_of(page.url or "") or link_s
+                        for pid in pids:
+                            if pid in targets and targets[pid] not in found and perm:
+                                found[targets[pid]] = perm
+                    except Exception:
+                        continue
+        return found
 
     def _find_composer(self, page):
         patterns = [

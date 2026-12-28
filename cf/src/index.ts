@@ -3795,27 +3795,38 @@ app.post("/api/agent/metrics", async (c) => {
   return c.json({ ok: true, saved });
 });
 
-/** 客户端拉取缺少永久链接的历史已发布帖，用于回补 post_url。 */
+/** 客户端拉取待回补/纠错的已发布帖：缺链接或最近一次互动采集判定链接错配。 */
 app.get("/api/agent/post-urls", async (c) => {
   const user = c.get("user");
   const client = c.get("client");
   const machine = (client?.machine ?? "").trim();
-  const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 4) || 4, 10));
+  const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 10) || 10, 30));
   const rows = await c.env.DB.prepare(
-    "SELECT p.id AS post_id, p.caption, p.part, p.published_at, e.title," +
-      " a.name AS account_name, a.page_url AS account_page_url" +
+    "SELECT p.id AS post_id, p.caption, p.link_url, p.post_url, p.part, p.published_at," +
+      " p.post_url_tries, e.title, a.name AS account_name, a.page_url AS account_page_url" +
       " FROM posts p JOIN accounts a ON a.id=p.account_id JOIN episodes e ON e.id=p.episode_id" +
-      " WHERE p.user_id=? AND p.status='published' AND COALESCE(p.post_url,'')=''" +
-      " AND COALESCE(p.caption,'')<>'' AND datetime(p.published_at)<=datetime(?)" +
+      " WHERE p.user_id=? AND p.status='published' AND COALESCE(p.caption,'')<>''" +
+      " AND datetime(p.published_at)<=datetime(?)" +
       " AND (?='' OR COALESCE(a.machine,'')='' OR a.machine=?)" +
+      " AND (" +
+      "   COALESCE(p.post_url,'')=''" +
+      "   OR EXISTS (SELECT 1 FROM post_metrics sm WHERE sm.post_id=p.id" +
+      "     AND sm.source='fb-reel-v5-skip'" +
+      "     AND sm.id=(SELECT MAX(sm2.id) FROM post_metrics sm2 WHERE sm2.post_id=p.id))" +
+      " )" +
+      " AND COALESCE(p.post_url_tries,0)<5" +
+      " AND (COALESCE(p.post_url_checked_at,'')='' OR datetime(p.post_url_checked_at)<=datetime(?))" +
       " ORDER BY datetime(p.published_at) DESC LIMIT ?",
   )
-    .bind(user.id, tsPlusMinutes(0), machine, machine, limit)
+    .bind(user.id, tsPlusMinutes(0), machine, machine, tsPlusMinutes(-20), limit)
     .all<{
       post_id: number;
       caption: string;
+      link_url: string | null;
+      post_url: string | null;
       part: number;
       published_at: string;
+      post_url_tries: number;
       title: string;
       account_name: string;
       account_page_url: string | null;
@@ -3823,32 +3834,70 @@ app.get("/api/agent/post-urls", async (c) => {
   return c.json({ ok: true, items: rows.results });
 });
 
-/** 客户端回传补齐后的帖子永久链接。 */
+/** 客户端回传补齐/纠错后的帖子永久链接；force=1 时允许覆盖旧链接并清理错配快照。 */
 app.post("/api/agent/post-urls", async (c) => {
   const user = c.get("user");
   const body = (await c.req.json().catch(() => ({}))) as {
     items?: Array<Record<string, unknown>>;
+    unresolved?: unknown[];
   };
-  const items = Array.isArray(body.items) ? body.items.slice(0, 20) : [];
+  const items = Array.isArray(body.items) ? body.items.slice(0, 40) : [];
+  const unresolved = Array.isArray(body.unresolved) ? body.unresolved.slice(0, 40) : [];
+  const now = nowTs();
   let saved = 0;
   for (const item of items) {
     const postId = Number(item?.post_id);
     const url = normalizePostUrl(clipText(item?.post_url, 500));
+    const force = item?.force === true || item?.force === 1 || item?.force === "1";
     if (!Number.isInteger(postId) || postId <= 0 || !url) continue;
-    const owned = await c.env.DB.prepare(
-      "SELECT 1 AS x FROM posts WHERE user_id=? AND id=?",
+    const existing = await c.env.DB.prepare(
+      "SELECT post_url FROM posts WHERE user_id=? AND id=?",
     )
       .bind(user.id, postId)
-      .first();
-    if (!owned) continue;
+      .first<{ post_url: string | null }>();
+    if (!existing) continue;
+    const oldUrl = String(existing.post_url ?? "").trim();
+    const changed = oldUrl !== url;
+    if (!changed) {
+      await c.env.DB.prepare(
+        "UPDATE posts SET post_url_tries=0, post_url_checked_at=? WHERE user_id=? AND id=?",
+      )
+        .bind(now, user.id, postId)
+        .run();
+      if (force) {
+        await c.env.DB.prepare(
+          "DELETE FROM post_metrics WHERE post_id=? AND source='fb-reel-v5-skip'",
+        )
+          .bind(postId)
+          .run();
+      }
+      continue;
+    }
+    if (oldUrl && !force) continue;
     await c.env.DB.prepare(
-      "UPDATE posts SET post_url=? WHERE user_id=? AND id=? AND COALESCE(post_url,'')=''",
+      "UPDATE posts SET post_url=?, post_url_tries=0, post_url_checked_at=? WHERE user_id=? AND id=?",
     )
-      .bind(url, user.id, postId)
+      .bind(url, now, user.id, postId)
+      .run();
+    // 链接修正后删除旧的错配记录，让互动采集重新抓取这条帖
+    await c.env.DB.prepare(
+      "DELETE FROM post_metrics WHERE post_id=? AND source='fb-reel-v5-skip'",
+    )
+      .bind(postId)
       .run();
     saved += 1;
   }
-  return c.json({ ok: true, saved });
+  for (const raw of unresolved) {
+    const postId = Number((raw as { post_id?: unknown } | null)?.post_id ?? raw);
+    if (!Number.isInteger(postId) || postId <= 0) continue;
+    await c.env.DB.prepare(
+      "UPDATE posts SET post_url_tries=COALESCE(post_url_tries,0)+1, post_url_checked_at=?" +
+        " WHERE user_id=? AND id=?",
+    )
+      .bind(now, user.id, postId)
+      .run();
+  }
+  return c.json({ ok: true, saved, unresolved: unresolved.length });
 });
 
 /** 自动选剧动态配额：全平台活跃主页未来 7 天计划需求 ÷ 3集/部，今天全平台已入库的新剧消耗配额。 */

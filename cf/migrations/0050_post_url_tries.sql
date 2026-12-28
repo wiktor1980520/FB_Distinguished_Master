@@ -1,0 +1,2 @@
+ALTER TABLE posts ADD COLUMN post_url_tries INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE posts ADD COLUMN post_url_checked_at TEXT NOT NULL DEFAULT '';
