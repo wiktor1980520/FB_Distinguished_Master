@@ -79,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-28.81"
+CLIENT_VERSION = "2026-12-28.82"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
@@ -11047,7 +11047,7 @@ class App:
                                 cap_tab, page_url,
                                 [{"id": int(t.get("post_id") or 0)} for t in need_link],
                                 attempts=2, wait_ms=6000,
-                                max_open=min(25, max(10, len(need_link) * 4)),
+                                max_open=min(30, max(15, len(need_link) * 3 + 8)),
                             )
                         except Exception as exc:
                             self.log(f"[首评] 按唯一短链捕获帖子链接异常：{exc}")
@@ -11432,7 +11432,7 @@ class App:
                         page, page_url,
                         [{"id": int(it.get("post_id") or 0)} for it in group],
                         attempts=1, wait_ms=3500,
-                        max_open=min(30, max(10, len(group) + 8)),
+                        max_open=min(40, max(15, len(group) + 10)),
                         debug=diag,
                     )
                     group_saved: list = []
@@ -18051,10 +18051,11 @@ class App:
         if len(found) >= len(targets):
             return found
         sep = "&" if "?" in account_url else "?"
-        targets_urls = [account_url, f"{account_url}{sep}sk=reels_tab"]
-        reels_path = account_url.rstrip("/") + "/reels/"
-        if reels_path not in targets_urls:
-            targets_urls.append(reels_path)
+        if "profile.php" in account_url:
+            targets_urls = [f"{account_url}{sep}sk=reels_tab", account_url]
+        else:
+            reels_path = account_url.rstrip("/") + "/reels/"
+            targets_urls = [reels_path, account_url, f"{account_url}{sep}sk=reels_tab"]
         tried_links: set = set()
         for attempt in range(max(1, int(attempts or 1))):
             if attempt and wait_ms:
@@ -18089,28 +18090,46 @@ class App:
                             const u = String(href || '');
                             const low = u.toLowerCase();
                             if (!low.includes('facebook.com')) return false;
-                            if (u.includes('/comments/') || u.includes('/reels/create')) return false;
+                            if (low.includes('/comments/') || low.includes('/reels/create')) return false;
                             if (low.includes('/login') || low.includes('/help/')) return false;
+                            if (low.includes('/photo/') || low.includes('/photo.php')) return false;
                             if (/\\/reels?\\/[^/?#]+/.test(u)) return true;
                             if (/\\/share\\/[rvp]\\/[^/?#]+/.test(u)) return true;
                             if (/\\/posts\\/[^/?#]+/.test(u)) return true;
                             if (/\\/videos\\/(?:\\d+|permalink\\/)/.test(u)) return true;
                             if (/permalink\\.php\\?/.test(u) || /story\\.php\\?/.test(u)) return true;
-                            if (/[?&](?:fbid|v)=\\d+/.test(u)) return true;
+                            if (/watch\\/\\?(?:[^#]*&)?v=\\d+/.test(u)) return true;
                             return false;
                           };
-                          const out = [];
-                          const seen = new Set();
+                          const normKey = (href) => {
+                            const u = String(href || '').split('&__cft__')[0];
+                            let m = u.match(/\\/reels?\\/([^/?#]+)/i);
+                            if (m) return 'reel:' + m[1];
+                            m = u.match(/\\/share\\/([rvp])\\/([^/?#]+)/i);
+                            if (m) return 'share:' + m[1] + ':' + m[2];
+                            m = u.match(/\\/posts\\/([^/?#]+)/i);
+                            if (m) return 'post:' + m[1];
+                            m = u.match(/\\/videos\\/(?:permalink\\/)?(\\d+)/i);
+                            if (m) return 'video:' + m[1];
+                            m = u.match(/[?&](?:story_fbid|v)=(\\d+)/i);
+                            if (m) return 'fbid:' + m[1];
+                            return u.split('?')[0];
+                          };
+                          const picked = new Map();
                           for (const a of Array.from(document.querySelectorAll('a[href]'))) {
-                            const href = String(a.href || '');
+                            const href = String(a.href || '').split('&__cft__')[0];
                             if (!isPost(href)) continue;
-                            const clean = href.split('&__cft__')[0];
-                            if (seen.has(clean)) continue;
-                            seen.add(clean);
-                            out.push(clean);
-                            if (out.length >= 120) break;
+                            const key = normKey(href);
+                            if (!key || picked.has(key)) continue;
+                            const pri = /\\/reels?\\//i.test(href) ? 0
+                              : (/\\/share\\/r\\//i.test(href) ? 1
+                              : (/\\/videos\\//i.test(href) ? 2 : 3));
+                            picked.set(key, { href, pri });
                           }
-                          return out;
+                          return Array.from(picked.values())
+                            .sort((a, b) => a.pri - b.pri)
+                            .map((x) => x.href)
+                            .slice(0, 80);
                         }"""
                     )
                 except Exception:
