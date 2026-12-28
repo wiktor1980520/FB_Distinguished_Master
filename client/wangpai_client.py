@@ -79,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-28.80"
+CLIENT_VERSION = "2026-12-28.81"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"
@@ -11409,8 +11409,9 @@ class App:
 
         cfg = load_config()
         headless = bool(cfg.get("agent_headless", True))
-        saved: list = []
-        unresolved: list = []
+        saved_total = 0
+        unresolved_total = 0
+        saved_any = False
         with sync_playwright() as p:
             for page_url, group in groups.items():
                 account = self._agent_find_account(page_url)
@@ -11426,39 +11427,57 @@ class App:
                     continue
                 try:
                     page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                    diag: dict = {}
                     got = self._capture_post_urls_by_pids(
                         page, page_url,
                         [{"id": int(it.get("post_id") or 0)} for it in group],
                         attempts=1, wait_ms=3500,
-                        max_open=min(45, max(15, len(group) * 4)),
+                        max_open=min(30, max(10, len(group) + 8)),
+                        debug=diag,
                     )
+                    group_saved: list = []
+                    group_unresolved: list = []
                     for item in group:
                         pid = int(item.get("post_id") or 0)
                         url = str(got.get(pid) or "")
                         if not url:
-                            unresolved.append({"post_id": pid})
+                            group_unresolved.append({"post_id": pid})
                             self.log(
                                 f"[工作流] 帖子 {pid} 暂未按 p={pid} 定位到链接，标记 unresolved"
                                 f"（{item.get('title') or ''} EP{int(item.get('part') or 1):02d}）"
                             )
                             continue
-                        saved.append({"post_id": pid, "post_url": url, "force": True})
+                        group_saved.append({"post_id": pid, "post_url": url, "force": True})
                         self.log(
                             f"[工作流] 链接校验回写：{item.get('title') or ''} "
                             f"EP{int(item.get('part') or 1):02d} → {url[:120]}"
                         )
+                    self.log(
+                        f"[工作流] 链接扫描摘要：{account.get('name') or page_url} "
+                        f"目标 {len(group)}，命中 {len(group_saved)}，"
+                        f"卡片 {diag.get('cards', 0)}，候选 {diag.get('links', 0)}，"
+                        f"已见 p={','.join(diag.get('seen_pids') or [])[:80]}，"
+                        f"样例 {(diag.get('samples') or [''])[0][:90]}"
+                    )
+                    if group_saved or group_unresolved:
+                        saved_ok = self._report_post_urls(
+                            group_saved, token=token, unresolved=group_unresolved
+                        )
+                        saved_total += saved_ok
+                        unresolved_total += len(group_unresolved)
+                        if saved_ok:
+                            saved_any = True
                 finally:
                     try:
                         ctx.close()
                     except Exception:
                         pass
-        if saved or unresolved:
-            saved_ok = self._report_post_urls(saved, token=token, unresolved=unresolved)
+        if saved_total or unresolved_total:
             self.log(
-                f"[工作流] 帖子链接本轮处理完成：回写 {saved_ok} 条，"
-                f"暂未定位 {len(unresolved)} 条"
+                f"[工作流] 帖子链接本轮处理完成：回写 {saved_total} 条，"
+                f"暂未定位 {unresolved_total} 条"
             )
-        if saved or len(items) >= 30:
+        if saved_any or len(items) >= 30:
             self._metrics_next_at = time.time() + 120
 
     def _agent_process_page_jobs(self) -> None:
@@ -17894,27 +17913,35 @@ class App:
 
     @staticmethod
     def _page_link_pids(page) -> list[str]:
-        """读取当前帖子页展示的主文案/链接里的 p=<post_id>，优先当前 Reel 弹窗。"""
+        """读取当前帖子页主文案里的 p=<post_id>，严格限定当前 Reel 弹窗/主区域，避免背景卡片污染。"""
         try:
             raw = page.evaluate(
                 """() => {
-                  const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]'))
-                    .filter((d) => d.querySelector('video'));
+                  const visible = (el) => !!(el && el.getClientRects && el.getClientRects().length);
+                  const anchorText = (root) => Array.from(root.querySelectorAll('a[href]'))
+                    .filter(visible)
+                    .map((a) => a.getAttribute('href') || '')
+                    .join(' ');
                   const parts = [];
+                  const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]'))
+                    .filter((d) => d.querySelector('video') && visible(d));
                   if (dialogs.length) {
                     const d = dialogs[dialogs.length - 1];
                     parts.push(d.innerText || '');
-                    parts.push(Array.from(d.querySelectorAll('a[href]'))
-                      .map((a) => a.getAttribute('href') || '').join(' '));
+                    parts.push(anchorText(d));
+                  } else {
+                    const main = document.querySelector('div[role="main"]');
+                    if (main) {
+                      parts.push(main.innerText || '');
+                      parts.push(anchorText(main));
+                    } else if (document.body) {
+                      parts.push(document.body.innerText || '');
+                    }
                   }
-                  const main = document.querySelector('div[role="main"]');
-                  if (main) {
-                    parts.push(main.innerText || '');
-                    parts.push(Array.from(main.querySelectorAll('a[href]'))
-                      .map((a) => a.getAttribute('href') || '').join(' '));
-                  }
-                  parts.push(Array.from(document.querySelectorAll('a[href]'))
-                    .map((a) => a.getAttribute('href') || '').join(' '));
+                  const metas = Array.from(document.querySelectorAll(
+                    'meta[property="og:description"],meta[name="description"]'
+                  )).map((m) => m.content || '').join('\\n');
+                  parts.push(metas);
                   return parts.join('\\n');
                 }"""
             )
@@ -17926,12 +17953,67 @@ class App:
         return App._extract_post_link_pids(str(raw or ""))
 
     @staticmethod
+    def _page_card_pid_links(page) -> list:
+        """在主页卡片列表里直接把 p=<post_id> 对应到该卡片的帖子链接（优先，无需逐条打开）。"""
+        try:
+            rows = page.evaluate(
+                """() => {
+                  const isPost = (href) => {
+                    const u = String(href || '');
+                    const low = u.toLowerCase();
+                    if (!low.includes('facebook.com')) return false;
+                    if (u.includes('/comments/') || u.includes('/reels/create')) return false;
+                    if (low.includes('/login') || low.includes('/help/')) return false;
+                    if (/\\/reels?\\/[^/?#]+/.test(u)) return true;
+                    if (/\\/share\\/[rvp]\\/[^/?#]+/.test(u)) return true;
+                    if (/\\/posts\\/[^/?#]+/.test(u)) return true;
+                    if (/\\/videos\\/(?:\\d+|permalink\\/)/.test(u)) return true;
+                    if (/permalink\\.php\\?/.test(u) || /story\\.php\\?/.test(u)) return true;
+                    if (/[?&](?:fbid|v)=\\d+/.test(u)) return true;
+                    return false;
+                  };
+                  const pidsOf = (txt) => {
+                    const out = [];
+                    const re = /wp\\.1024byte\\.net\\/l\\/[^\\s?"'<>]*\\?p=(\\d{1,10})/gi;
+                    let m;
+                    while ((m = re.exec(txt)) && out.length < 8) {
+                      if (!out.includes(m[1])) out.push(m[1]);
+                    }
+                    return out;
+                  };
+                  const out = [];
+                  const seen = new Set();
+                  for (const a of Array.from(document.querySelectorAll('a[href]'))) {
+                    if (!isPost(a.href)) continue;
+                    const href = String(a.href).split('&__cft__')[0];
+                    let p = a, found = '';
+                    for (let i = 0; i < 6 && p; i++, p = p.parentElement) {
+                      const txt = (p.innerText || '') + ' ' + (p.getAttribute ? (p.getAttribute('aria-label') || '') : '');
+                      const ids = pidsOf(txt);
+                      if (ids.length === 1) { found = ids[0]; break; }
+                      if (ids.length > 1) break;
+                    }
+                    if (found && !seen.has(found)) {
+                      seen.add(found);
+                      out.push([found, href]);
+                    }
+                  }
+                  return out;
+                }"""
+            )
+        except Exception:
+            return []
+        return rows if isinstance(rows, list) else []
+
+    @staticmethod
     def _capture_post_urls_by_pids(page, account_url: str, posts: list,
                                    attempts: int = 1, wait_ms: int = 6000,
-                                   max_open: int = 20) -> dict:
-        """按每条帖文案里唯一的 ?p=<post_id> 定位永久链接，批量扫描主页最新 Reels。
+                                   max_open: int = 20, debug: dict | None = None) -> dict:
+        """按每条帖文案里唯一的 ?p=<post_id> 定位永久链接。
 
-        返回 {post_id: 永久链接}。找不到的帖子不猜测、不兜底，交给后续任务继续重试。
+        1) 先在主页/Reels 卡片的 DOM 内直接按 p= 匹配链接；
+        2) 再打开候选 Reel，只认当前弹窗主文案里的第一个 p=，避免背景推荐帖污染；
+        3) 文案折叠时先点“更多/See more”再读取；找不到不猜测、不兜底。
         """
         targets: dict[str, int] = {}
         for p in posts or []:
@@ -17945,17 +18027,25 @@ class App:
         if not account_url or not targets:
             return found
 
+        def record_pair(pid_s, url_s) -> None:
+            if not url_s:
+                return
+            try:
+                pid = int(pid_s)
+            except Exception:
+                return
+            key = str(pid)
+            if key in targets and targets[key] not in found:
+                found[targets[key]] = str(url_s)
+
         def scan_current() -> None:
             try:
                 pids = App._page_link_pids(page)
                 url = permalink_of(page.url or "")
             except Exception:
                 return
-            if not url or not pids:
-                return
-            for pid in pids:
-                if pid in targets and targets[pid] not in found:
-                    found[targets[pid]] = url
+            if url and pids:
+                record_pair(pids[0], url)
 
         scan_current()
         if len(found) >= len(targets):
@@ -17981,17 +18071,28 @@ class App:
                 try:
                     page.goto(fb_english_url(target), wait_until="domcontentloaded", timeout=60000)
                     page.wait_for_timeout(4200)
-                    for _ in range(3):
+                    for _ in range(4):
                         page.mouse.wheel(0, 1400)
-                        page.wait_for_timeout(900)
+                        page.wait_for_timeout(800)
+                    pairs = App._page_card_pid_links(page)
+                    if isinstance(pairs, list):
+                        if debug is not None:
+                            debug["cards"] = max(int(debug.get("cards") or 0), len(pairs))
+                        for pair in pairs:
+                            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                                record_pair(pair[0], pair[1])
+                    if len(found) >= len(targets):
+                        return found
                     links = page.evaluate(
                         """() => {
                           const isPost = (href) => {
                             const u = String(href || '');
-                            if (!u || u.includes('/comments/') || u.includes('/reels/create')) return false;
-                            if (u.includes('/login') || u.includes('/help/')) return false;
-                            if (/\\/reel\\/[^/?#]+/.test(u)) return true;
-                            if (/\\/share\\/[rp]\\/[^/?#]+/.test(u)) return true;
+                            const low = u.toLowerCase();
+                            if (!low.includes('facebook.com')) return false;
+                            if (u.includes('/comments/') || u.includes('/reels/create')) return false;
+                            if (low.includes('/login') || low.includes('/help/')) return false;
+                            if (/\\/reels?\\/[^/?#]+/.test(u)) return true;
+                            if (/\\/share\\/[rvp]\\/[^/?#]+/.test(u)) return true;
                             if (/\\/posts\\/[^/?#]+/.test(u)) return true;
                             if (/\\/videos\\/(?:\\d+|permalink\\/)/.test(u)) return true;
                             if (/permalink\\.php\\?/.test(u) || /story\\.php\\?/.test(u)) return true;
@@ -18007,7 +18108,7 @@ class App:
                             if (seen.has(clean)) continue;
                             seen.add(clean);
                             out.push(clean);
-                            if (out.length >= 100) break;
+                            if (out.length >= 120) break;
                           }
                           return out;
                         }"""
@@ -18016,6 +18117,10 @@ class App:
                     continue
                 if not isinstance(links, list):
                     continue
+                if debug is not None:
+                    if len(links) > int(debug.get("links") or 0):
+                        debug["links"] = len(links)
+                        debug["samples"] = [str(x)[:90] for x in links[:3]]
                 opened = 0
                 for link in links:
                     if len(found) >= len(targets) or opened >= max(1, int(max_open or 20)):
@@ -18030,12 +18135,42 @@ class App:
                         page.wait_for_timeout(2400)
                         pids = App._page_link_pids(page)
                         if not pids:
-                            page.wait_for_timeout(1600)
+                            try:
+                                clicked = page.evaluate(
+                                    """() => {
+                                      const visible = (el) => !!(el && el.getClientRects && el.getClientRects().length);
+                                      const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]'))
+                                        .filter((d) => d.querySelector('video') && visible(d));
+                                      const scope = dialogs.length ? dialogs[dialogs.length - 1]
+                                        : (document.querySelector('div[role="main"]') || document.body);
+                                      if (!scope) return false;
+                                      for (const el of Array.from(scope.querySelectorAll('[role="button"],span,div'))) {
+                                        if (!visible(el)) continue;
+                                        const t = (el.innerText || '').trim();
+                                        if (!t || t.length > 24) continue;
+                                        if (/^(see more|show more|更多|顯示更多|显示更多|…\\s*更多|\\.\\.\\.\\s*更多)$/i.test(t)) {
+                                          try { el.click(); return true; } catch (e) {}
+                                        }
+                                      }
+                                      return false;
+                                    }"""
+                                )
+                                if clicked:
+                                    page.wait_for_timeout(900)
+                                    pids = App._page_link_pids(page)
+                            except Exception:
+                                pass
+                        if not pids:
+                            page.wait_for_timeout(1200)
                             pids = App._page_link_pids(page)
                         perm = permalink_of(page.url or "") or link_s
-                        for pid in pids:
-                            if pid in targets and targets[pid] not in found and perm:
-                                found[targets[pid]] = perm
+                        if debug is not None and pids:
+                            seen_pids = debug.setdefault("seen_pids", [])
+                            for pid in pids[:2]:
+                                if pid not in seen_pids and len(seen_pids) < 8:
+                                    seen_pids.append(pid)
+                        if pids and perm:
+                            record_pair(pids[0], perm)
                     except Exception:
                         continue
         return found
