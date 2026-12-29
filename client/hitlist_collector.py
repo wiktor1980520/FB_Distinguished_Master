@@ -734,10 +734,8 @@ LOGIN_TEXT_HINTS = (
 ACCESS_HINTS = (
     ("无权限访问", "企业微信文档无权限访问"),
     ("没有访问权限", "企业微信文档无权限访问"),
-    ("没有权限", "企业微信文档无权限访问"),
-    ("无权限", "企业微信文档无权限访问"),
+    ("暂无权限", "企业微信文档无权限访问"),
     ("权限不足", "企业微信文档权限不足"),
-    ("申请权限", "企业微信文档需要申请权限"),
     ("访问受限", "企业微信文档访问受限"),
     ("已被删除", "企业微信文档已被删除"),
     ("文档不存在", "企业微信文档不存在"),
@@ -751,36 +749,27 @@ def _clean_snippet(text, limit: int) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip()[:limit]
 
 
-def _page_text(page, limit: int = 2000) -> str:
-    try:
-        text = page.evaluate(
-            "(limit) => ((document.body && document.body.innerText) || '').slice(0, limit)",
-            limit,
-        )
-        return _clean_snippet(text, limit)
-    except Exception:
-        try:
-            return _clean_snippet(page.locator("body").inner_text(timeout=3000), limit)
-        except Exception:
-            return ""
-
-
 def _page_access_problem(page) -> str:
+    info = _page_info(page)
     try:
         url = (page.url or "").lower()
     except Exception:
         url = ""
     if any(k in url for k in LOGIN_URL_HINTS):
         return "企业微信文档登录态已失效，需要重新登录"
-    text = _page_text(page)
+    text = _clean_snippet(info.get("body") or "", 1000)
+    canvas = int(info.get("canvas") or 0)
     for k in LOGIN_TEXT_HINTS:
         if k in text:
             return "企业微信文档登录态已失效，需要重新登录"
     if len(text) < 200 and ("登录" in text or "扫码" in text):
         return "企业微信文档登录态已失效，需要重新登录"
-    for k, label in ACCESS_HINTS:
-        if k in text:
-            return f"{label}，请检查分享链接权限（页面提示：{text[:50]}）"
+    # 正常智能表有画布；只有页面没渲染出表格且正文很短时才按权限/删除提示处理，
+    # 避免把只读文档工具栏里的「申请权限」等字样误判成无法访问。
+    if canvas == 0 and len(text) <= 300:
+        for k, label in ACCESS_HINTS:
+            if k in text:
+                return f"{label}，请检查分享链接权限（页面提示：{text[:50]}）"
     return ""
 
 
