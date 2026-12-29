@@ -3499,13 +3499,13 @@ export async function viewHitlist(env: Env, user: User): Promise<string> {
       created_at: string;
     }>();
   const lastErr = await db
-    .prepare("SELECT error, created_at FROM hit_snapshots WHERE user_id=? AND status='error' ORDER BY id DESC LIMIT 1")
+    .prepare("SELECT error, fetched_at, created_at FROM hit_snapshots WHERE user_id=? AND status='error' ORDER BY id DESC LIMIT 1")
     .bind(user.id)
-    .first<{ error: string; created_at: string }>();
+    .first<{ error: string; fetched_at: string; created_at: string }>();
   const snaps = await db
     .prepare(
       "SELECT id, status, fetched_at, row_count, error, created_at FROM hit_snapshots" +
-        " WHERE user_id=? ORDER BY id DESC LIMIT 10",
+        " WHERE user_id=? ORDER BY fetched_at DESC, id DESC LIMIT 10",
     )
     .bind(user.id)
     .all<{
@@ -3563,11 +3563,18 @@ export async function viewHitlist(env: Env, user: User): Promise<string> {
         `<td>${e((s.error || "").slice(0, 120) || "-")}</td></tr>`,
     )
     .join("");
+  const tsNorm = (v?: string): string => String(v || "").trim().replace("T", " ").slice(0, 19);
+  const showLastErr = Boolean(
+    lastErr &&
+      (!snap ||
+        tsNorm(lastErr.fetched_at || lastErr.created_at) >
+          tsNorm(snap.fetched_at || snap.created_at)),
+  );
   const body = `
 <h1>爆款参考</h1>
 <div class="sub">本机采集器每 30 分钟读取一次王牌官方爆款短剧列表并上传；选剧程序会自动优先选择匹配到的爆款剧。</div>
 ${
-  lastErr
+  showLastErr && lastErr
     ? `<div class="miss" style="margin-bottom:14px">最近一次采集异常：${e(lastErr.error)}（${e(lastErr.created_at || "")}）</div>`
     : ""
 }
