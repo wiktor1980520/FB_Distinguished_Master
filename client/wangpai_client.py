@@ -79,7 +79,7 @@ PW_BROWSERS_DIR = _pick_pw_browsers_dir()
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(PW_BROWSERS_DIR)
 APP_ROLE = "publish"  # pull = 选剧程序；publish = 发布程序
 ROLE_LABELS = {"pull": "选剧程序", "publish": "发布程序"}
-CLIENT_VERSION = "2026-12-28.82"
+CLIENT_VERSION = "2026-12-29.83"
 PC_TYPE_LABELS = {"cloud_pc": "云电脑", "cloud_host": "云主机", "physical": "实体电脑"}
 PC_TYPE_BY_LABEL = {v: k for k, v in PC_TYPE_LABELS.items()}
 DEFAULT_PC_TYPE = "cloud_pc"

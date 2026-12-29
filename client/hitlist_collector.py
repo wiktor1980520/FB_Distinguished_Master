@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import json
 import os
 import re
@@ -78,6 +80,310 @@ def _looks_like_header_row(cells: list[str]) -> bool:
     return any(HEADER_STRONG_RE.search(c) for c in cells) and any(
         TITLE_HINT.search(c) or OTHER_HINT.search(c) for c in cells
     )
+
+
+DATE_CELL_RE = re.compile(r"^\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?$")
+NUM_CELL_RE = re.compile(
+    r"^[¥￥$€£]?\s*-?\d[\d,]*(?:\.\d+)?\s*(?:万|亿|千|w|k|m|%|次|元)?$", re.I
+)
+
+
+def _looks_like_language(value: str) -> bool:
+    v = str(value or "").strip()
+    if not v or len(v) > 8:
+        return False
+    if v in ("中文", "繁体中文", "简体中文", "汉语", "普通话", "粤语"):
+        return True
+    return v.endswith("语") and all("\u4e00" <= ch <= "\u9fff" for ch in v)
+
+
+def _loose_number(value) -> float | None:
+    s = str(value or "").strip().replace(",", "")
+    m = re.search(r"-?\d+(?:\.\d+)?", s)
+    if not m:
+        return None
+    try:
+        n = float(m.group(0))
+    except Exception:
+        return None
+    tail = s[m.end():].lower()
+    if "亿" in tail:
+        n *= 1e8
+    elif "万" in tail or "w" in tail:
+        n *= 1e4
+    elif "千" in tail or "k" in tail:
+        n *= 1e3
+    elif "m" in tail:
+        n *= 1e6
+    return n
+
+
+def _column_profiles(rows: list[list[str]], width: int) -> list[dict]:
+    total = max(1, len(rows))
+    profiles: list[dict] = []
+    for i in range(width):
+        vals = [str(r[i] if i < len(r) and r[i] is not None else "").strip() for r in rows]
+        vals = [v for v in vals if v]
+        cnt = len(vals)
+        if not cnt:
+            profiles.append({
+                "count": 0, "nonempty_ratio": 0.0, "date_ratio": 0.0, "num_ratio": 0.0,
+                "lang_ratio": 0.0, "url_ratio": 0.0, "text_ratio": 0.0,
+                "distinct": 0, "distinct_ratio": 0.0, "avg_len": 0.0,
+            })
+            continue
+        date_n = sum(1 for v in vals if DATE_CELL_RE.match(v))
+        num_n = sum(1 for v in vals if NUM_CELL_RE.match(v))
+        lang_n = sum(1 for v in vals if _looks_like_language(v))
+        url_n = sum(1 for v in vals if "http://" in v.lower() or "https://" in v.lower() or "www." in v.lower())
+        typed_n = min(cnt, date_n + num_n + lang_n + url_n)
+        distinct = len(set(vals))
+        profiles.append({
+            "count": cnt,
+            "nonempty_ratio": cnt / total,
+            "date_ratio": date_n / cnt,
+            "num_ratio": num_n / cnt,
+            "lang_ratio": lang_n / cnt,
+            "url_ratio": url_n / cnt,
+            "text_ratio": max(0.0, (cnt - typed_n) / cnt),
+            "distinct": distinct,
+            "distinct_ratio": distinct / cnt,
+            "avg_len": sum(len(v) for v in vals) / cnt,
+        })
+    return profiles
+
+
+def _row_mismatches_profiles(row: list[str], profiles: list[dict]) -> bool:
+    mismatch = checked = 0
+    for i, p in enumerate(profiles):
+        v = str(row[i] if i < len(row) and row[i] is not None else "").strip()
+        if not v:
+            continue
+        checked += 1
+        if p["num_ratio"] >= 0.6 and not NUM_CELL_RE.match(v):
+            mismatch += 1
+        elif p["date_ratio"] >= 0.6 and not DATE_CELL_RE.match(v):
+            mismatch += 1
+        elif p["lang_ratio"] >= 0.6 and not _looks_like_language(v):
+            mismatch += 1
+        elif p["text_ratio"] >= 0.8 and p["distinct_ratio"] >= 0.5 and len(v) > 40:
+            mismatch += 1
+    return checked >= 2 and mismatch >= max(2, checked // 2)
+
+
+def _table_from_grid(rows: list[list[str]], headers: list[str], strategy: str) -> dict | None:
+    width = len(headers)
+    out_rows: list[dict] = []
+    for cells in rows:
+        row = {
+            headers[i]: str(cells[i] if i < len(cells) and cells[i] is not None else "").strip()
+            for i in range(width)
+        }
+        if any(str(v).strip() for v in row.values()):
+            out_rows.append(row)
+    if not out_rows:
+        return None
+    return {"headers": list(headers), "rows": out_rows, "strategy": strategy}
+
+
+def _find_sum_triple(rows: list[list[str]], cols: list[int]) -> tuple[int, int, int] | None:
+    """在数值列中识别「综合指数 = 充值指数 + 广告指数」这类三列关系。"""
+    if len(cols) < 3:
+        return None
+    values: dict[int, list[float | None]] = {}
+    for i in cols:
+        values[i] = [_loose_number(r[i] if i < len(r) else "") for r in rows]
+    candidates: list[tuple[int, int, int, int]] = []
+    for c in cols:
+        for ai in range(len(cols)):
+            a = cols[ai]
+            if a == c:
+                continue
+            for bi in range(ai + 1, len(cols)):
+                b = cols[bi]
+                if b == c:
+                    continue
+                checked = ok = 0
+                for k in range(len(rows)):
+                    x, y, z = values[a][k], values[b][k], values[c][k]
+                    if x is None or y is None or z is None:
+                        continue
+                    checked += 1
+                    if abs((x + y) - z) <= max(0.01, abs(z) * 1e-6) and z >= max(x, y) - 0.01:
+                        ok += 1
+                if checked >= max(1, int(len(rows) * 0.5)) and ok >= max(1, int(checked * 0.6)):
+                    candidates.append((1 if c == max(a, b, c) else 0, c, min(a, b), max(a, b)))
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    _is_last, c, a, b = candidates[0]
+    return a, b, c
+
+
+def _infer_table_from_grid(parsed: list[list[str]]) -> dict | None:
+    """剪贴板无表头或列结构变化时，按单元格内容推断榜单各列。"""
+    rows = [r for r in parsed if any(str(c or "").strip() for c in r)]
+    if not rows:
+        return None
+    width = max(len(r) for r in rows)
+    if width < 2 or width > 40:
+        return None
+    rows = [[str(c or "").strip() for c in r] + [""] * (width - len(r)) for r in rows]
+    # 若首行像未识别的表头（与后续列类型明显不符），先丢弃再推断
+    if len(rows) >= 3:
+        rest_profiles = _column_profiles(rows[1:], width)
+        if _row_mismatches_profiles(rows[0], rest_profiles):
+            rows = rows[1:]
+    if not rows:
+        return None
+    profiles = _column_profiles(rows, width)
+    nonempty = [i for i, p in enumerate(profiles) if p["count"] > 0]
+    if len(nonempty) < 2:
+        return None
+
+    # 原 9 列模板快速通道，保持既有行为
+    if width == len(SHEET_CLIPBOARD_HEADERS) and len(rows) >= 2:
+        p = profiles
+        if (
+            p[0]["text_ratio"] >= 0.6
+            and p[3]["num_ratio"] >= 0.5
+            and p[4]["num_ratio"] >= 0.5
+            and p[5]["num_ratio"] >= 0.5
+            and p[2]["date_ratio"] >= 0.4
+            and p[6]["date_ratio"] >= 0.4
+            and p[8]["lang_ratio"] >= 0.4
+        ):
+            table = _table_from_grid(rows, list(SHEET_CLIPBOARD_HEADERS), "clipboard")
+            if table and _is_ranking_table(table):
+                return table
+
+    headers = [f"扩展列{i + 1}" for i in range(width)]
+    used: set[int] = set()
+
+    # 语言列
+    lang_cols = [i for i in nonempty if profiles[i]["lang_ratio"] >= 0.5]
+    if lang_cols:
+        idx = max(lang_cols, key=lambda i: profiles[i]["lang_ratio"])
+        headers[idx] = "语言"
+        used.add(idx)
+
+    # 日期列：上线时间通常变化，数据日期基本固定
+    date_cols = [i for i in nonempty if i not in used and profiles[i]["date_ratio"] >= 0.5]
+    if len(date_cols) == 1:
+        idx = date_cols[0]
+        if profiles[idx]["distinct"] <= max(1, int(len(rows) * 0.05)):
+            headers[idx] = "数据日期"
+        else:
+            headers[idx] = "剧上线时间"
+        used.add(idx)
+    elif len(date_cols) >= 2:
+        data_idx = min(date_cols, key=lambda i: (profiles[i]["distinct"], -i))
+        release_idx = max(
+            (i for i in date_cols if i != data_idx),
+            key=lambda i: profiles[i]["distinct"],
+        )
+        headers[data_idx] = "数据日期"
+        headers[release_idx] = "剧上线时间"
+        used.update((data_idx, release_idx))
+
+    # 数值列
+    num_cols = [i for i in nonempty if i not in used and profiles[i]["num_ratio"] >= 0.6]
+    rank_idx = None
+    for i in num_cols:
+        nums = [_loose_number(r[i]) for r in rows if str(r[i]).strip()]
+        if not nums or any(n is None for n in nums):
+            continue
+        if all(float(n).is_integer() and n >= 0 for n in nums) and len(set(nums)) == len(nums):
+            if min(nums) <= max(2, len(nums) * 0.05):
+                rank_idx = i
+                break
+    if rank_idx is not None:
+        headers[rank_idx] = "排名"
+        used.add(rank_idx)
+    numeric_idx = [i for i in num_cols if i != rank_idx]
+    assigned_num: dict[int, str] = {}
+    triple = _find_sum_triple(rows, numeric_idx)
+    if triple:
+        a, b, c = triple
+        assigned_num[a] = "充值指数"
+        assigned_num[b] = "广告指数"
+        assigned_num[c] = "综合指数"
+    else:
+        names = ["充值指数", "广告指数", "综合指数"]
+        for k, i in enumerate(numeric_idx):
+            if k < len(names):
+                assigned_num[i] = names[k]
+    for i, name in assigned_num.items():
+        headers[i] = name
+        used.add(i)
+
+    # 文本列：剧名优先取最靠前的高基数列，避免把简介/推广页当剧名
+    text_cols = [
+        i for i in nonempty
+        if i not in used and i not in assigned_num and profiles[i]["text_ratio"] >= 0.5
+    ]
+    if not text_cols:
+        return None
+    qualified = [
+        i for i in text_cols
+        if profiles[i]["distinct_ratio"] >= 0.3 and profiles[i]["avg_len"] >= 3
+    ]
+    strong = [i for i in qualified if profiles[i]["avg_len"] >= 5]
+    title_idx = (strong or qualified or text_cols)[0]
+    headers[title_idx] = "任务名称"
+    used.add(title_idx)
+
+    # 剧场/平台：优先取剧名后方的低基数短文本列
+    platform_candidates = []
+    for i in text_cols:
+        if i == title_idx or i in used:
+            continue
+        p = profiles[i]
+        if p["avg_len"] <= 40 and p["distinct_ratio"] <= 0.45:
+            platform_candidates.append(i)
+    after_title = [i for i in platform_candidates if i > title_idx]
+    if after_title:
+        platform_idx = after_title[0]
+    elif platform_candidates:
+        platform_idx = platform_candidates[0]
+    else:
+        short_cols = [
+            i for i in text_cols
+            if i != title_idx and i not in used
+            and profiles[i]["avg_len"] <= 24 and profiles[i]["distinct_ratio"] <= 0.75
+        ]
+        platform_idx = short_cols[0] if short_cols else None
+    if platform_idx is not None:
+        headers[platform_idx] = "剧场"
+        used.add(platform_idx)
+
+    # 推广页面：剩余的高基数长文本列
+    for i in text_cols:
+        if i == title_idx or i in used:
+            continue
+        p = profiles[i]
+        if p["avg_len"] >= 5 and p["distinct_ratio"] >= 0.4:
+            headers[i] = "电脑端推广页面"
+            used.add(i)
+            break
+
+    table = _table_from_grid(rows, headers, "clipboard-infer")
+    return table if table and _is_ranking_table(table) else None
+
+
+def _dedup_headers(raw_headers: list[str], width: int) -> list[str]:
+    headers: list[str] = []
+    used: dict[str, int] = {}
+    for i in range(width):
+        h = str(raw_headers[i] if i < len(raw_headers) and raw_headers[i] is not None else "").strip()
+        name = h or f"列{i + 1}"
+        if name in used:
+            used[name] += 1
+            name = f"{name}_{used[name]}"
+        else:
+            used[name] = 1
+        headers.append(name)
+    return headers
 
 
 def now_text() -> str:
@@ -254,47 +560,77 @@ def _pick_best_table(tables: list[dict]) -> dict | None:
 
 
 def _parse_tsv(text: str) -> dict | None:
-    lines = [ln for ln in str(text or "").replace("\r", "").split("\n") if ln.strip()]
-    if len(lines) < 1:
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not raw.strip():
         return None
-    parsed = [ln.split("\t") for ln in lines]
+    try:
+        reader = csv.reader(io.StringIO(raw), delimiter="\t")
+        parsed = [[(c or "").strip() for c in row] for row in reader]
+    except Exception:
+        parsed = [[(c or "").strip() for c in ln.split("\t")] for ln in raw.split("\n")]
+    parsed = [r for r in parsed if any(c for c in r)]
+    if not parsed:
+        return None
     width = max(len(r) for r in parsed)
     if width < 2:
         return None
     parsed = [r + [""] * (width - len(r)) for r in parsed]
-    first = [(c or "").strip() for c in parsed[0]]
-    if not _looks_like_header_row(first):
-        # 智能表全选复制只有数据行；仅当列数与官方模板完全一致时补回列头，避免把其它表误认成榜单
-        if width != len(SHEET_CLIPBOARD_HEADERS):
-            return None
-        parsed.insert(0, list(SHEET_CLIPBOARD_HEADERS))
-    else:
-        parsed[0] = first
-    raw_headers = [(parsed[0][i] if i < len(parsed[0]) else "").strip() for i in range(width)]
-    if not any(raw_headers):
-        return None
-    headers: list[str] = []
-    used: dict[str, int] = {}
-    for i, h in enumerate(raw_headers):
-        name = h or f"列{i + 1}"
-        if name in used:
-            used[name] += 1
-            name = f"{name}_{used[name]}"
-        else:
-            used[name] = 1
-        headers.append(name)
-    rows: list[dict] = []
-    for cells in parsed[1:]:
-        row = {headers[i]: (cells[i] if i < len(cells) else "").strip() for i in range(width)}
-        if any(str(v).strip() for v in row.values()):
-            rows.append(row)
-    if not rows:
-        return None
-    table = {"headers": headers, "rows": rows, "strategy": "clipboard"}
-    return table if _is_ranking_table(table) else None
+    first = parsed[0]
+    if _looks_like_header_row(first):
+        headers = _dedup_headers(first, width)
+        rows: list[dict] = []
+        for cells in parsed[1:]:
+            row = {headers[i]: (cells[i] if i < len(cells) else "").strip() for i in range(width)}
+            if any(str(v).strip() for v in row.values()):
+                rows.append(row)
+        if rows:
+            table = {"headers": headers, "rows": rows, "strategy": "clipboard"}
+            if _is_ranking_table(table):
+                return table
+    # 剪贴板无表头、列数变化或列头改名时，按列内容推断，兼容榜单视图调整列
+    inferred = _infer_table_from_grid(parsed)
+    return inferred if inferred and _is_ranking_table(inferred) else None
 
 
-def _extract_from_clipboard(page, context) -> dict | None:
+def _click_grid_cell(page) -> str:
+    for sel in (
+        '[role="gridcell"]',
+        '[role="cell"]',
+        ".grid-cell",
+        ".smartsheet-cell",
+        "td",
+        "table tr td",
+    ):
+        try:
+            loc = page.locator(sel).first
+            if loc.count() > 0:
+                loc.click(timeout=2000)
+                return sel
+        except Exception:
+            continue
+    try:
+        loc = page.locator("canvas").first
+        if loc.count() > 0:
+            box = loc.bounding_box()
+            if box and box.get("width", 0) > 10 and box.get("height", 0) > 10:
+                page.mouse.click(
+                    box["x"] + box["width"] * 0.5,
+                    box["y"] + box["height"] * 0.45,
+                )
+                return "canvas"
+    except Exception:
+        pass
+    for x, y in ((720, 420), (620, 380)):
+        try:
+            page.mouse.click(x, y)
+            return f"xy:{x},{y}"
+        except Exception:
+            continue
+    return ""
+
+
+def _extract_from_clipboard(page, context, diag: dict | None = None) -> dict | None:
+    d = diag if isinstance(diag, dict) else {}
     try:
         try:
             context.grant_permissions(
@@ -302,45 +638,57 @@ def _extract_from_clipboard(page, context) -> dict | None:
             )
         except Exception:
             pass
-        # 先点一个单元格，再全选复制；不同版本 UI 选择器都尝试一下
-        clicked = False
-        for sel in (
-            '[role="gridcell"]',
-            '[role="cell"]',
-            ".grid-cell",
-            ".smartsheet-cell",
-            "td",
-            "table tr td",
-        ):
-            try:
-                loc = page.locator(sel).first
-                if loc.count() > 0:
-                    loc.click(timeout=3000)
-                    clicked = True
-                    break
-            except Exception:
-                continue
-        if not clicked:
-            for x, y in ((720, 420), (620, 380)):
-                try:
-                    page.mouse.click(x, y)
-                    page.wait_for_timeout(250)
-                    clicked = True
-                    break
-                except Exception:
-                    continue
         try:
             page.evaluate("() => navigator.clipboard.writeText('')")
-        except Exception:
-            pass
-        page.keyboard.press("Control+A")
-        page.wait_for_timeout(300)
-        page.keyboard.press("Control+C")
-        page.wait_for_timeout(1500)
-        text = page.evaluate("() => navigator.clipboard.readText()")
-        got = _parse_tsv(text)
-        return got if got and _is_ranking_table(got) else None
-    except Exception:
+        except Exception as exc:
+            d["clip_clear_err"] = str(exc)[:60]
+        clicked = _click_grid_cell(page)
+        d["clip_click"] = clicked or "none"
+        if clicked:
+            page.wait_for_timeout(200)
+        # 先点一个单元格，再全选复制；失败时按 Esc 退出编辑态后重试一次
+        for attempt in range(2):
+            try:
+                if attempt == 1:
+                    try:
+                        page.keyboard.press("Escape")
+                    except Exception:
+                        pass
+                    page.wait_for_timeout(200)
+                    clicked = _click_grid_cell(page)
+                    if clicked:
+                        d["clip_click"] = clicked
+                        page.wait_for_timeout(200)
+                page.keyboard.press("Control+A")
+                page.wait_for_timeout(250 + attempt * 100)
+                page.keyboard.press("Control+C")
+                text = ""
+                deadline = time.time() + 3.0
+                while time.time() < deadline:
+                    page.wait_for_timeout(300)
+                    try:
+                        text = page.evaluate("() => navigator.clipboard.readText()") or ""
+                    except Exception as exc:
+                        d["clip_read_err"] = str(exc)[:60]
+                        continue
+                    if text.strip():
+                        break
+                if not text.strip():
+                    d["clip_empty_tries"] = int(d.get("clip_empty_tries", 0)) + 1
+                    continue
+                lines = [ln for ln in text.replace("\r", "").split("\n") if ln.strip()]
+                d["clip_len"] = len(text)
+                d["clip_rows"] = len(lines)
+                d["clip_width"] = max((ln.count("\t") + 1 for ln in lines), default=0)
+                d["clip_head"] = re.sub(r"\s+", " ", text.strip())[:80]
+                got = _parse_tsv(text)
+                if got and _is_ranking_table(got):
+                    return got
+            except Exception as exc:
+                d["clip_err"] = str(exc)[:80]
+        return None
+    except Exception as exc:
+        d["clip_fail"] = str(exc)[:80]
         return None
 
 
@@ -377,32 +725,136 @@ def _extract_from_dom(page) -> dict | None:
         return None
 
 
-def _is_login_wall(page) -> bool:
+LOGIN_URL_HINTS = ("wwlogin", "/login", "loginpage", "open.work.weixin", "passport", "/auth/")
+LOGIN_TEXT_HINTS = (
+    "企业身份登录", "切换个人身份登录", "扫码登录", "微信扫码登录", "登录后查看",
+    "请先登录", "请登录", "登录已过期", "登录已失效", "登录状态已失效", "登录态失效",
+    "重新登录", "登录失效", "会话已过期",
+)
+ACCESS_HINTS = (
+    ("无权限访问", "企业微信文档无权限访问"),
+    ("没有访问权限", "企业微信文档无权限访问"),
+    ("没有权限", "企业微信文档无权限访问"),
+    ("无权限", "企业微信文档无权限访问"),
+    ("权限不足", "企业微信文档权限不足"),
+    ("申请权限", "企业微信文档需要申请权限"),
+    ("访问受限", "企业微信文档访问受限"),
+    ("已被删除", "企业微信文档已被删除"),
+    ("文档不存在", "企业微信文档不存在"),
+    ("分享已失效", "企业微信文档分享链接已失效"),
+    ("链接已失效", "企业微信文档分享链接已失效"),
+    ("文档已失效", "企业微信文档已失效"),
+)
+
+
+def _clean_snippet(text, limit: int) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip()[:limit]
+
+
+def _page_text(page, limit: int = 2000) -> str:
     try:
-        if any(k in (page.url or "").lower() for k in ("wwlogin", "/login", "open.work.weixin")):
-            return True
-        text = (page.locator("body").inner_text(timeout=4000) or "").strip()
-        if "企业身份登录" in text or "切换个人身份登录" in text:
-            return True
-        if ("登录" in text or "扫码" in text) and len(text) < 180:
-            return True
+        text = page.evaluate(
+            "(limit) => ((document.body && document.body.innerText) || '').slice(0, limit)",
+            limit,
+        )
+        return _clean_snippet(text, limit)
+    except Exception:
+        try:
+            return _clean_snippet(page.locator("body").inner_text(timeout=3000), limit)
+        except Exception:
+            return ""
+
+
+def _page_access_problem(page) -> str:
+    try:
+        url = (page.url or "").lower()
+    except Exception:
+        url = ""
+    if any(k in url for k in LOGIN_URL_HINTS):
+        return "企业微信文档登录态已失效，需要重新登录"
+    text = _page_text(page)
+    for k in LOGIN_TEXT_HINTS:
+        if k in text:
+            return "企业微信文档登录态已失效，需要重新登录"
+    if len(text) < 200 and ("登录" in text or "扫码" in text):
+        return "企业微信文档登录态已失效，需要重新登录"
+    for k, label in ACCESS_HINTS:
+        if k in text:
+            return f"{label}，请检查分享链接权限（页面提示：{text[:50]}）"
+    return ""
+
+
+def _is_login_wall(page) -> bool:
+    return "登录" in _page_access_problem(page)
+
+
+def _page_info(page) -> dict:
+    info = {"url": "", "title": "", "body": "", "canvas": 0}
+    try:
+        info["url"] = page.url or ""
     except Exception:
         pass
-    return False
+    try:
+        info["title"] = page.title() or ""
+    except Exception:
+        pass
+    try:
+        got = page.evaluate(
+            """() => ({
+                canvas: document.querySelectorAll('canvas').length,
+                body: ((document.body && document.body.innerText) || '').slice(0, 1000)
+            })"""
+        ) or {}
+        info["canvas"] = int(got.get("canvas") or 0)
+        info["body"] = _clean_snippet(got.get("body") or "", 1000)
+    except Exception:
+        pass
+    return info
 
 
-def _save_debug(raw_items: list, tables: list) -> None:
+def _save_debug(raw_items: list, tables: list, extra: dict | None = None) -> None:
     try:
         DEBUG_PATH.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "saved_at": now_text(),
             "urls": [x.get("url") for x in raw_items],
             "raw": raw_items[:6],
-            "tables": [{"headers": t.get("headers"), "rows": (t.get("rows") or [])[:3]} for t in tables[:5]],
+            "tables": [
+                {"headers": t.get("headers"), "rows": (t.get("rows") or [])[:3]}
+                for t in tables[:5]
+            ],
         }
+        if extra:
+            payload.update(extra)
         DEBUG_PATH.write_text(json.dumps(payload, ensure_ascii=False)[:400000], encoding="utf-8")
     except Exception:
         pass
+
+
+def _failure_message(page, diag: dict, captured_tables: list[dict], dom_rows: int) -> str:
+    info = _page_info(page)
+    title = _clean_snippet(info.get("title"), 20) or "-"
+    body = _clean_snippet(info.get("body"), 70) or "(空)"
+    clip = (
+        f"{int(diag.get('clip_len') or 0)}字符/"
+        f"{int(diag.get('clip_rows') or 0)}行/"
+        f"{int(diag.get('clip_width') or 0)}列"
+    )
+    head = _clean_snippet(diag.get("clip_head"), 30)
+    if head:
+        clip += f"「{head}」"
+    api_desc = str(len(captured_tables))
+    if captured_tables:
+        th = captured_tables[-1].get("headers") or []
+        if th:
+            api_desc += "(" + "/".join(str(x)[:8] for x in th[:3]) + ")"
+    msg = (
+        "未识别到爆款短剧榜单表格（已忽略企业成员/联系人等非榜单数据）；"
+        f"诊断：页面={title}；正文={body}；canvas={info.get('canvas', 0)}；"
+        f"剪贴板={clip}；接口表={api_desc}；DOM={dom_rows}行；"
+        "已保存 .state/hitlist_debug.json"
+    )
+    return msg if len(msg) <= 345 else msg[:342] + "…"
 
 
 def _launch_collect(p, url: str, headless: bool, interactive: bool, debug: bool) -> dict | None:
@@ -419,6 +871,7 @@ def _launch_collect(p, url: str, headless: bool, interactive: bool, debug: bool)
     )
     captured_tables: list[dict] = []
     raw_items: list[dict] = []
+    diag: dict = {}
     try:
         def on_response(resp):
             try:
@@ -451,7 +904,8 @@ def _launch_collect(p, url: str, headless: bool, interactive: bool, debug: bool)
             raise RuntimeError(f"打开文档失败：{str(exc).splitlines()[0][:120]}")
         page.wait_for_timeout(4000)
 
-        if _is_login_wall(page):
+        problem = _page_access_problem(page)
+        if problem and "登录" in problem:
             if not headless and interactive:
                 log("检测到需要登录企业微信文档，请在打开的浏览器窗口完成登录（最长等待 10 分钟）…")
                 deadline = time.time() + 600
@@ -465,33 +919,45 @@ def _launch_collect(p, url: str, headless: bool, interactive: bool, debug: bool)
                 else:
                     raise RuntimeError("等待登录超时（10 分钟）")
                 page.wait_for_timeout(3000)
+                problem = _page_access_problem(page)
             else:
                 raise RuntimeError("登录态无效，需要人工登录企业微信文档")
+        if problem:
+            raise RuntimeError(problem)
 
         # 企业微信智能表的真实行只渲染在画布里，接口返回的成员/权限 JSON 不能当榜单；
         # 智能表页面优先通过全选复制拿到当前视图的完整 TSV。
         is_smartsheet = "smartsheet" in url.lower() or "doc.weixin.qq.com" in (page.url or "").lower()
         best = None
         if is_smartsheet:
-            deadline = time.time() + 20
+            deadline = time.time() + 25
             while time.time() < deadline:
                 try:
                     info = page.evaluate(
                         "() => ({canvas: document.querySelectorAll('canvas').length,"
                         " body: (document.body && document.body.innerText || '').length})"
                     )
+                    diag["canvas"] = int((info or {}).get("canvas") or 0)
                     if info and info.get("canvas", 0) >= 1 and info.get("body", 0) > 80:
                         break
                 except Exception:
                     pass
                 page.wait_for_timeout(1000)
-            page.wait_for_timeout(5000)
-            for _attempt in range(3):
-                got = _extract_from_clipboard(page, context)
+            page.wait_for_timeout(4500)
+            for attempt in range(4):
+                if attempt >= 2:
+                    problem = _page_access_problem(page)
+                    if problem:
+                        raise RuntimeError(problem)
+                got = _extract_from_clipboard(page, context, diag)
                 if got and _is_ranking_table(got):
                     best = got
                     break
-                page.wait_for_timeout(1500)
+                cand = _pick_best_table(captured_tables)
+                if cand:
+                    best = cand
+                    break
+                page.wait_for_timeout(1200)
         if best is None:
             deadline = time.time() + 15
             while time.time() < deadline:
@@ -500,22 +966,45 @@ def _launch_collect(p, url: str, headless: bool, interactive: bool, debug: bool)
                     best = cand
                     break
                 page.wait_for_timeout(1200)
+        dom_rows = 0
         if best is None:
             got = _extract_from_dom(page)
+            if got:
+                dom_rows = len(got.get("rows") or [])
+                if _is_ranking_table(got):
+                    best = got
+        if best is None:
+            problem = _page_access_problem(page)
+            if problem:
+                raise RuntimeError(problem)
+            got = _extract_from_clipboard(page, context, diag)
             if got and _is_ranking_table(got):
                 best = got
         if best is None:
-            got = _extract_from_clipboard(page, context)
-            if got and _is_ranking_table(got):
-                best = got
-        if best is None:
-            _save_debug(raw_items, captured_tables)
-            raise RuntimeError(
-                "未识别到爆款短剧榜单表格（已忽略企业成员/联系人等非榜单数据）；"
-                "可加 --debug 重新运行，并把 .state/hitlist_debug.json 发给技术支持"
-            )
+            try:
+                closed = page.is_closed()
+            except Exception:
+                closed = False
+            if closed:
+                raise RuntimeError("浏览器页面已被关闭")
+            page_info = _page_info(page)
+            extra = {
+                "diag": diag,
+                "page": {
+                    "url": page_info.get("url", ""),
+                    "title": page_info.get("title", ""),
+                    "body": page_info.get("body", "")[:800],
+                    "canvas": page_info.get("canvas", 0),
+                },
+            }
+            _save_debug(raw_items, captured_tables, extra)
+            try:
+                page.screenshot(path=str(DEBUG_PATH.with_suffix(".png")), full_page=False)
+            except Exception:
+                pass
+            raise RuntimeError(_failure_message(page, diag, captured_tables, dom_rows))
         if debug:
-            _save_debug(raw_items, captured_tables)
+            _save_debug(raw_items, captured_tables, {"diag": diag})
         return best
     finally:
         try:
